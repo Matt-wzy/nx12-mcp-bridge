@@ -178,6 +178,18 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     # ---- work coordinate system (工作坐标系：工序坐标系/对刀点) ---------------
     if method == "nx_get_wcs":
         return "nx_get_wcs"
+    if method == "nx_set_component_attribute":
+        # value tokens re-join into the value loader-side; the optional
+        # save=1 flag must be the LAST token (loader strips it from the tail)
+        tokens = [
+            "nx_set_component_attribute",
+            str(params["component"]),
+            str(params["name"]),
+            str(params["value"]),
+        ]
+        if params.get("save"):
+            tokens.append("save=1")
+        return " ".join(tokens)
     if method == "nx_set_wcs":
         mode = str(params["mode"])
         if mode == "reset":
@@ -1268,6 +1280,16 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "mode": str(resp.get("mode", "")),
             "abs": [float(v) for v in resp.get("abs") or []],
             "wcs": [float(v) for v in resp.get("wcs") or []],
+            "message": msg,
+        }
+    if method == "nx_set_component_attribute":
+        return {
+            "status": "success",
+            "component": str(resp.get("component", "")),
+            "part": str(resp.get("part", "")),
+            "name": str(resp.get("name", "")),
+            "value": str(resp.get("value", "")),
+            "saved": bool(resp.get("saved", False)),
             "message": msg,
         }
     if method == "nx_extrude":

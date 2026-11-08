@@ -470,6 +470,42 @@ class ToolSuccess(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
+class ComponentAttrResult(BaseModel):
+    """Result of nx_set_component_attribute (child-part attribute write,
+    read-back verified).
+
+    The attribute lands on the child PART (component prototype) - what
+    nx_list_assembly / nx_export_bom_csv read - not on the occurrence
+    instance. saved=True means the child .prt was written to disk (session
+    edits do not persist otherwise)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    component: str = ""
+    part: str = ""
+    name: str = ""
+    value: str = ""
+    saved: bool = False
+    message: str = ""
+
+
+class ImportAttrsResult(BaseModel):
+    """Result of nx_import_attributes_csv (CSV -> child-part attributes).
+
+    rows carry one entry per CSV line (component + attrs written, or the
+    error of a skipped row); unknown components are warnings, not failures -
+    the import continues with the rest. imported/failed count the outcomes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    imported: int = 0
+    failed: int = 0
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
+
+
 class OperationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

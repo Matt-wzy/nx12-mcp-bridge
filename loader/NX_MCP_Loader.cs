@@ -49,6 +49,11 @@
 //   nx_create_auxiliary_view <parent_view> <hx1> <hy1> <hx2> <hy2> <px> <py>  (辅助视图，试验性)
 //   nx_delete_view <view_id>                        (删除图纸视图，GTAC 路线 UF_OBJ_delete_object)
 //   nx_list_assembly                                (装配树拍平 -> BOM 行，工艺路线表数据源)
+//   nx_set_component_attribute <component> <name> <value...> [save=1]
+//                                                   (写子件原型部件属性——BOM/明细表
+//                                                    材料图号数据上游；按实例名或部件
+//                                                    文件名匹配，歧义拒绝；save=1 同时
+//                                                    保存子件 .prt)
 //   nx_add_component <child_prt> [name=..] [refset=..] [x=..] [y=..] [z=..] [layer=..]
 //                                                   (装配添加组件：把已有 prt 加为当前件组件，
 //                                                    ComponentAssembly.AddComponent 路线，
@@ -527,6 +532,8 @@ public static class NX_MCP_Loader
                 return CreateTitleBlock(parts);
             case "nx_set_attribute":
                 return SetAttributeCmd(parts);
+            case "nx_set_component_attribute":
+                return SetComponentAttribute(parts);
             case "nx_list_attributes":
                 return ListAttributes(parts);
             case "nx_create_sheet_border":
@@ -2552,6 +2559,155 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("set_attribute failed: " + e.Message);
+        }
+    }
+
+    // nx_set_component_attribute <component> <name> <value...> [save=1]
+    // Attribute writes land on the child PART (component.Prototype), NOT the
+    // occurrence instance - nx_list_assembly / nx_export_bom_csv read attrs
+    // from the prototype, so instance attributes would be invisible to the
+    // BOM. The part must be loaded in session (Prototype resolves only when
+    // loaded). save=1 additionally saves the child part (session edits do not
+    // reach the .prt file otherwise - the wave-link save lesson).
+    // Matching: exact instance name first, then part file basename (with or
+    // without .prt); ambiguous matches are rejected with the candidate list.
+    private static string SetComponentAttribute(string[] parts)
+    {
+        if (parts.Length < 4)
+            return ErrJson("usage: nx_set_component_attribute <component> <name> <value...> [save=1]");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            NXOpen.Assemblies.Component root = _part.ComponentAssembly.RootComponent;
+            if (root == null)
+                return ErrJson("part has no components (not an assembly)");
+
+            // options may trail: strip a trailing save=N token
+            bool save = false;
+            int end = parts.Length;
+            if (parts[end - 1].StartsWith("save=", StringComparison.OrdinalIgnoreCase))
+            {
+                save = parts[end - 1].Substring(5).Trim() == "1";
+                end--;
+            }
+            string target = parts[1].Trim();
+            string name = parts[2].Trim();
+            var sb = new StringBuilder();
+            for (int i = 3; i < end; i++)
+            {
+                if (i > 3) sb.Append(" ");
+                sb.Append(parts[i]);
+            }
+            string value = sb.ToString().Trim();
+
+            var all = new List<NXOpen.Assemblies.Component>();
+            CollectComponents(root, all);
+            var matches = new List<NXOpen.Assemblies.Component>();
+            foreach (NXOpen.Assemblies.Component c in all)
+            {
+                string cn = "";
+                try { cn = c.Name ?? ""; } catch { }
+                if (cn == target) { matches.Add(c); }
+            }
+            if (matches.Count == 0)
+            {
+                // fall back to part file basename (with or without .prt)
+                string t2 = target.EndsWith(".prt", StringComparison.OrdinalIgnoreCase)
+                    ? target : target + ".prt";
+                foreach (NXOpen.Assemblies.Component c in all)
+                {
+                    string p = "";
+                    try { p = (c.Prototype as NXOpen.BasePart) != null
+                        ? ((NXOpen.BasePart)c.Prototype).FullPath ?? "" : ""; } catch { }
+                    if (p.Length > 0 && p.EndsWith(t2, StringComparison.OrdinalIgnoreCase)
+                        && (p.Length == t2.Length || p[p.Length - t2.Length - 1] == '\\'
+                            || p[p.Length - t2.Length - 1] == '/'))
+                        matches.Add(c);
+                }
+            }
+            if (matches.Count == 0)
+            {
+                var known = new StringBuilder();
+                foreach (NXOpen.Assemblies.Component c in all)
+                {
+                    if (known.Length > 0) known.Append(", ");
+                    string cn = ""; try { cn = c.Name ?? c.DisplayName; } catch { }
+                    known.Append(cn);
+                }
+                return ErrJson("unknown component " + target
+                    + (known.Length > 0 ? " (components: " + known.ToString() + ")"
+                                        : " (assembly is empty)"));
+            }
+            if (matches.Count > 1)
+            {
+                // same instance name used twice is ambiguous even if the two
+                // instances share a prototype - refuse instead of guessing
+                var names = new List<string>();
+                foreach (NXOpen.Assemblies.Component c in matches)
+                {
+                    try { names.Add((c.Prototype as NXOpen.BasePart) != null
+                        ? ((NXOpen.BasePart)c.Prototype).FullPath : "?"); } catch { }
+                }
+                return ErrJson("component id " + target + " matches "
+                    + matches.Count + " instances (" + string.Join("; ", names.ToArray())
+                    + ") - disambiguate by part file path");
+            }
+
+            NXOpen.Assemblies.Component comp = matches[0];
+            NXOpen.BasePart proto = comp.Prototype as NXOpen.BasePart;
+            if (proto == null)
+                return ErrJson("component " + target + " part is not loaded in session"
+                    + " - attributes can only be written to loaded parts");
+
+            proto.SetUserAttribute(name, -1, value, NXOpen.Update.Option.Now);
+            // read-back self-verification
+            string rb;
+            try { rb = proto.GetStringUserAttribute(name, -1); }
+            catch (Exception ge)
+            {
+                return ErrJson("attribute write not confirmed on " + target
+                    + " (" + ge.Message + ")");
+            }
+            if (rb != value)
+                return ErrJson("attribute read-back mismatch on " + target
+                    + ": wrote " + value + ", read back " + rb);
+
+            bool saved = false;
+            if (save)
+            {
+                // enum members are literally named True/False (C# keywords,
+                // hence the @-escape; no TrueValue alias on NX12)
+                proto.Save(NXOpen.BasePart.SaveComponents.@True,
+                           NXOpen.BasePart.CloseAfterSave.@False);
+                saved = true;
+            }
+            return "{\"ok\":true,\"component\":\"" + Esc(target) + "\""
+                + ",\"part\":\"" + Esc(proto.FullPath ?? "") + "\""
+                + ",\"name\":\"" + Esc(name) + "\""
+                + ",\"value\":\"" + Esc(value) + "\""
+                + ",\"saved\":" + (saved ? "true" : "false")
+                + ",\"message\":\"set " + name + " = " + value + " on " + target
+                + (saved ? " (part saved)" : "") + "\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("set_component_attribute failed: " + e.Message);
+        }
+    }
+
+    private static void CollectComponents(NXOpen.Assemblies.Component comp,
+        List<NXOpen.Assemblies.Component> list)
+    {
+        NXOpen.Assemblies.Component[] children;
+        try { children = comp.GetChildren(); }
+        catch { return; }
+        if (children == null) return;
+        foreach (NXOpen.Assemblies.Component child in children)
+        {
+            list.Add(child);
+            CollectComponents(child, list);
         }
     }
 

@@ -801,3 +801,117 @@ async def test_map_point_passes_point_through():
         ("nx_map_point", {"mode": "a2w", "point": {"x": 10, "y": 5, "z": 20}})
     ]
     assert result.structured_content["wcs"] == [0.0, 0.0, 0.0]
+
+
+# ---- child-part attributes + CSV batch import (BOM 数据上游) -------------------
+
+
+def _component_attr_response() -> dict:
+    return {
+        "status": "success",
+        "component": "CLAMP_A",
+        "part": "C:/w/clamp_a.prt",
+        "name": "材料",
+        "value": "45钢",
+        "saved": False,
+        "message": "set 材料 = 45钢 on CLAMP_A",
+    }
+
+
+@pytest.mark.asyncio
+async def test_set_component_attribute_passes_through():
+    bridge = RecordingBridge(_component_attr_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_component_attribute",
+            {"component": "CLAMP_A", "name": "材料", "value": "45钢"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_set_component_attribute",
+         {"component": "CLAMP_A", "name": "材料", "value": "45钢", "save": False})
+    ]
+    assert result.structured_content["part"] == "C:/w/clamp_a.prt"
+
+
+@pytest.mark.asyncio
+async def test_import_attributes_csv_happy_path(tmp_path: Path):
+    bridge = RecordingBridge(_component_attr_response())
+    server = create_server(bridge)
+    csv_path = tmp_path / "attrs.csv"
+    # utf-8-sig + Chinese headers, the Excel-export shape
+    csv_path.write_bytes(
+        "component,材料,图号\r\nCLAMP_A,45钢,X-100\r\nPLATE,Q235,X-200\r\n".encode("utf-8-sig")
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_import_attributes_csv", {"path": str(csv_path)}
+        )
+
+    assert result.is_error is False
+    assert result.structured_content["imported"] == 2
+    assert result.structured_content["failed"] == 0
+    assert len(bridge.calls) == 4  # 2 rows x 2 attribute columns
+    assert bridge.calls[0] == (
+        "nx_set_component_attribute",
+        {"component": "CLAMP_A", "name": "材料", "value": "45钢", "save": False},
+    )
+    assert bridge.calls[3] == (
+        "nx_set_component_attribute",
+        {"component": "PLATE", "name": "图号", "value": "X-200", "save": False},
+    )
+
+
+@pytest.mark.asyncio
+async def test_import_attributes_csv_unknown_component_warns(tmp_path: Path):
+    import json
+
+    from mcp.server.mcpserver.exceptions import ToolError as MCPToolError
+
+    class RejectingBridge:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, method: str, params: dict):
+            self.calls.append((method, params))
+            err = NXToolError("NX_UNKNOWN_COMPONENT", "unknown component GHOST")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+    bridge = RejectingBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    csv_path = tmp_path / "attrs.csv"
+    csv_path.write_bytes(
+        "component,材料\r\nGHOST,45钢\r\n".encode("utf-8-sig")
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_import_attributes_csv", {"path": str(csv_path)}
+        )
+
+    # unknown components are warnings, not tool failures
+    assert result.is_error is False
+    assert result.structured_content["imported"] == 0
+    assert result.structured_content["failed"] == 1
+    assert "unknown component GHOST" in result.structured_content["rows"][0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_import_attributes_csv_bad_header_rejected(tmp_path: Path):
+    bridge = RecordingBridge(_component_attr_response())
+    server = create_server(bridge)
+    csv_path = tmp_path / "bad.csv"
+    csv_path.write_bytes("id,材料\r\nCLAMP_A,45钢\r\n".encode("utf-8-sig"))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_import_attributes_csv", {"path": str(csv_path)}
+        )
+
+    assert result.is_error
+    assert "NX_BAD_CSV_FORMAT" in result.content[0].text
+    assert bridge.calls == []

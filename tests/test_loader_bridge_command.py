@@ -1499,3 +1499,54 @@ def test_wcs_adapt_readback():
     assert adapted["abs"] == [10.0, 5.0, 20.0]
     assert adapted["wcs"] == [0.0, 0.0, 0.0]
     MapPointResult(**adapted)
+
+
+# ---- child-part attributes (BOM/明细表数据上游) --------------------------------
+
+
+def test_component_attr_wire_format():
+    assert (
+        _command(
+            "nx_set_component_attribute",
+            {"component": "CLAMP_A", "name": "材料", "value": "45钢"},
+        )
+        == "nx_set_component_attribute CLAMP_A 材料 45钢"
+    )
+    # multi-space values ride the wire as tokens and re-join loader-side
+    assert (
+        _command(
+            "nx_set_component_attribute",
+            {"component": "PLATE", "name": "note", "value": "a b c"},
+        )
+        == "nx_set_component_attribute PLATE note a b c"
+    )
+    # save flag must be the LAST token (loader strips it from the tail)
+    assert (
+        _command(
+            "nx_set_component_attribute",
+            {"component": "PLATE", "name": "图号", "value": "X-100", "save": True},
+        )
+        == "nx_set_component_attribute PLATE 图号 X-100 save=1"
+    )
+
+
+def test_component_attr_adapt_readback():
+    from nx_mcp.contracts import ComponentAttrResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_set_component_attribute",
+        {"component": "CLAMP_A", "name": "材料", "value": "45钢", "save": True},
+        {
+            "ok": True,
+            "component": "CLAMP_A",
+            "part": "C:/w/clamp_a.prt",
+            "name": "材料",
+            "value": "45钢",
+            "saved": True,
+            "message": "set 材料 = 45钢 on CLAMP_A (part saved)",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["saved"] is True
+    ComponentAttrResult(**adapted)

@@ -18,6 +18,8 @@ from nx_mcp.contracts import (
     AssemblyListResult,
     AttributeListResult,
     ComponentAddResult,
+    ComponentAttrResult,
+    ImportAttrsResult,
     DatumAxisResult,
     DatumPlaneResult,
     ExplosionListResult,
@@ -610,6 +612,10 @@ CERTIFIED_TOOL_NAMES = {
     "nx_create_title_block",
     "nx_set_attribute",
     "nx_list_attributes",
+    # 子件属性（BOM/明细表数据上游：属性写子件原型部件，list_assembly 直接可读；
+    # CSV 批量导入 Excel 属性表——材料/图号从表格批量进装配，纯 Python 侧循环）
+    "nx_set_component_attribute",
+    "nx_import_attributes_csv",
     # WAVE 链接 / 草图读取 / 尺寸改值（NX12 适配，2026-11 已在管道实测）
     "nx_create_wave_link",
     "nx_read_sketch",
@@ -1356,6 +1362,139 @@ def create_certified_server(
         nx_set_attribute, then export the card.
         """
         return AttributeListResult(**await call("nx_list_attributes", {}))
+
+    @mcp.tool()
+    async def nx_set_component_attribute(
+        component: str, name: str, value: str, save: bool = False
+    ) -> ComponentAttrResult:
+        """Set a string attribute on a CHILD PART of the assembly (BOM/明细表
+        data upstream).
+
+        ``component`` matches the instance name from nx_list_assembly (or the
+        part file basename); ambiguous matches are rejected. The attribute is
+        written to the child PART (prototype) - exactly what nx_list_assembly
+        and nx_export_bom_csv read - with read-back verification. save=True
+        also saves the child .prt file (session edits do not persist
+        otherwise). The write affects every instance of that part (qty>1
+        shares the prototype). Typical names: 材料 / 图号 / 名称.
+        """
+        return ComponentAttrResult(
+            **await call(
+                "nx_set_component_attribute",
+                {
+                    "component": component,
+                    "name": name,
+                    "value": value,
+                    "save": bool(save),
+                },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_import_attributes_csv(
+        path: str, save: bool = False
+    ) -> ImportAttrsResult:
+        """Batch-import part attributes from a CSV file (Excel 属性表批量进
+        装配 - the data upstream of nx_export_bom_csv / title blocks).
+
+        First column (or one named component/name/instance/零件/组件) is the
+        component id (instance name or part file basename from
+        nx_list_assembly); every remaining column becomes one string attribute
+        (header = attribute title, e.g. 材料/图号; empty cells are skipped).
+        utf-8-sig is read so Excel-exported Chinese files work. Unknown
+        components are warnings, not failures - the rest still imports.
+        save=True passes through to nx_set_component_attribute (writes child
+        .prt files to disk).
+        """
+        # pure-Python file tool convention (same as nx_export_bom_csv /
+        # nx_export_process_card): os.path.abspath, not workspace-resolved
+        csv_path = os.path.abspath(path)
+
+        def _bad_csv(message: str) -> MCPToolError:
+            err = NXToolError("NX_BAD_CSV_FORMAT", message)
+            return MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+
+        try:
+            with open(csv_path, "r", newline="", encoding="utf-8-sig") as fh:
+                reader = csv.DictReader(fh)
+                if not reader.fieldnames:
+                    raise _bad_csv("CSV file has no header row")
+                fieldnames = list(reader.fieldnames)
+                key_col = None
+                for cand in ("component", "name", "instance", "零件", "组件"):
+                    if cand in fieldnames:
+                        key_col = cand
+                        break
+                if key_col is None:
+                    raise _bad_csv(
+                        "CSV needs a component column (component/name/"
+                        "instance/零件/组件), got headers: " + ", ".join(fieldnames)
+                    )
+                attr_cols = [c for c in fieldnames if c != key_col and c]
+                if not attr_cols:
+                    raise _bad_csv(
+                        "CSV needs at least one attribute column besides " + key_col
+                    )
+                records: list[dict[str, str]] = []
+                for i, row in enumerate(reader, start=2):  # line 1 is the header
+                    comp = (row.get(key_col) or "").strip()
+                    if not comp:
+                        continue  # blank separator line
+                    attrs = {}
+                    for col in attr_cols:
+                        val = (row.get(col) or "").strip()
+                        if val:
+                            attrs[col] = val
+                    if not attrs:
+                        continue
+                    records.append({"component": comp, "attrs": attrs,
+                                    "line": i})
+        except OSError as ose:
+            err = NXToolError("NX_CSV_IO_ERROR", f"cannot read {csv_path}: {ose}")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+        imported = 0
+        failed = 0
+        rows: list[dict[str, Any]] = []
+        for rec in records:
+            entry: dict[str, Any] = {
+                "component": rec["component"],
+                "attrs": rec["attrs"],
+                "ok": False,
+                "error": "",
+            }
+            try:
+                for attr_name, attr_value in rec["attrs"].items():
+                    await call(
+                        "nx_set_component_attribute",
+                        {
+                            "component": rec["component"],
+                            "name": attr_name,
+                            "value": attr_value,
+                            "save": bool(save),
+                        },
+                    )
+                entry["ok"] = True
+                imported += 1
+            except MCPToolError as err:
+                # call() wraps NXToolError into MCPToolError with a JSON
+                # envelope in args[0] ({status/code/message/...})
+                failed += 1
+                try:
+                    entry["error"] = json.loads(err.args[0]).get("message", "")
+                except Exception:
+                    entry["error"] = str(err)
+            rows.append(entry)
+
+        message = (
+            "imported %d attribute row(s) from %s" % (imported, csv_path)
+        )
+        if failed:
+            message += "; %d row(s) failed" % failed
+        return ImportAttrsResult(
+            status="success", imported=imported, failed=failed,
+            rows=rows, message=message,
+        )
 
     @mcp.tool()
     async def nx_measure_distance(
