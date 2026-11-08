@@ -988,3 +988,120 @@ async def test_move_component_rejects_bad_rot_before_bridge():
     assert result.is_error
     assert "NX_BAD_WCS_PARAMS" in result.content[0].text
     assert bridge.calls == []
+
+
+# ---- sheet curves + annotation closed loop (2026-11-09 第十一班) ---------------
+
+
+@pytest.mark.asyncio
+async def test_draw_line_passes_through():
+    bridge = RecordingBridge({"status": "success", "tag": 1234,
+                              "message": "sheet line"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_line", {"x1": 10, "y1": 5, "x2": 110, "y2": 5})
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_draw_line", {"x1": 10, "y1": 5, "x2": 110, "y2": 5})]
+    assert result.structured_content["tag"] == 1234
+
+
+def _layout_bridge(annotations, views, sheet_length=420.0, sheet_height=297.0):
+    """Bridge answering read_annotations + read_view_borders in order."""
+
+    class LayoutBridge:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, method: str, params: dict):
+            self.calls.append((method, params))
+            if method == "nx_read_view_borders":
+                return {"status": "success", "sheet_length": sheet_length,
+                        "sheet_height": sheet_height, "views": views,
+                        "count": len(views), "message": ""}
+            if method == "nx_read_annotations":
+                return {"status": "success", "annotations": annotations,
+                        "count": len(annotations), "message": ""}
+            raise AssertionError("unexpected method " + method)
+
+    return LayoutBridge()
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_flags_out_of_sheet_and_overlap():
+    bridge = _layout_bridge(
+        [
+            {"tag": 1, "type": "dimension", "subtype": 3, "text": "45",
+             "origin": [410.0, 290.0],
+             "box": {"x": 415.0, "y": 288.0, "w": 10.0, "h": 4.0}},
+            # two clearly overlapping boxes
+            {"tag": 2, "type": "annotation", "subtype": 1, "text": "精铣此面",
+             "origin": [100.0, 200.0],
+             "box": {"x": 100.0, "y": 200.0, "w": 20.0, "h": 5.0}},
+            {"tag": 3, "type": "annotation", "subtype": 2, "text": "45",
+             "origin": [105.0, 201.0],
+             "box": {"x": 105.0, "y": 201.0, "w": 10.0, "h": 5.0}},
+            # clean annotation far away
+            {"tag": 4, "type": "annotation", "subtype": 1, "text": "其余",
+             "origin": [250.0, 60.0],
+             "box": {"x": 250.0, "y": 60.0, "w": 15.0, "h": 5.0}},
+        ],
+        [{"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]}],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    kinds = sorted(v["kind"] for v in sc["violations"])
+    assert kinds == ["out_of_sheet", "overlap"]
+    out = next(v for v in sc["violations"] if v["kind"] == "out_of_sheet")
+    assert out["tag"] == 1
+    ov = next(v for v in sc["violations"] if v["kind"] == "overlap")
+    assert ov["tags"] == [2, 3]
+    assert sc["annotations"] == 4 and sc["views"] == 1
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_clean_sheet_passes():
+    bridge = _layout_bridge(
+        [{"tag": 1, "type": "annotation", "subtype": 1, "text": "ok",
+          "origin": [100.0, 100.0],
+          "box": {"x": 100.0, "y": 100.0, "w": 15.0, "h": 5.0}}],
+        [{"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]}],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+
+    assert result.is_error is False
+    assert result.structured_content["violations"] == []
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_small_overlap_passes_threshold():
+    # 5x4 overlapping region = 20 mm2; default threshold 4 -> flagged; a
+    # 2x1 = 2 mm2 graze should NOT flag with the default threshold
+    bridge = _layout_bridge(
+        [
+            {"tag": 1, "type": "annotation", "subtype": 1, "text": "a",
+             "origin": [0.0, 0.0],
+             "box": {"x": 0.0, "y": 0.0, "w": 20.0, "h": 5.0}},
+            {"tag": 2, "type": "annotation", "subtype": 1, "text": "b",
+             "origin": [19.0, 4.0],
+             "box": {"x": 19.0, "y": 4.0, "w": 20.0, "h": 5.0}},
+        ],
+        [],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+
+    sc = result.structured_content
+    assert sc["violations"] == []  # 1x1 mm2 graze below threshold

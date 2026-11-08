@@ -527,6 +527,88 @@ class ComponentMoveResult(BaseModel):
     message: str = ""
 
 
+class CurveResult(BaseModel):
+    """Result of nx_draw_line / nx_draw_arc (sheet-space curve, read-back
+    verified).
+
+    tag is the NX object tag of the new curve - the id that
+    nx_delete_drawing_object consumes. Coordinates are SHEET coordinates of
+    the active drawing sheet; a curve that did not land where asked is a
+    loader error, never a success."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    tag: int = 0
+    message: str = ""
+
+
+class AnnotationListResult(BaseModel):
+    """Result of nx_read_annotations (every drafting annotation + dimension
+    with sheet origin and exact text bounding box).
+
+    tag feeds nx_move_annotation / layout fixes; text is the dimension main
+    text or note text ("" for symbol-type subtypes); box = upper-left corner
+    + width/height in sheet coordinates (null when NX reported no box)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    annotations: list[dict[str, Any]] = Field(default_factory=list)
+    count: int = 0
+    message: str = ""
+
+
+class ViewBordersResult(BaseModel):
+    """Result of nx_read_view_borders (sheet size + per-view border
+    rectangles in sheet coordinates).
+
+    borders = [cx, cy, dx, dy] as UF_DRAW_ask_view_borders reports (border
+    centre + diagonal corner); sheet_length/sheet_height are the sheet
+    dimensions in mm - the frame nx_check_drawing_layout tests against."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    sheet_length: float = 0.0
+    sheet_height: float = 0.0
+    views: list[dict[str, Any]] = Field(default_factory=list)
+    count: int = 0
+    message: str = ""
+
+
+class MoveAnnotationResult(BaseModel):
+    """Result of nx_move_annotation (non-associative annotation moved,
+    read-back verified)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    tag: int = 0
+    before: list[float] = Field(default_factory=list)
+    origin: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
+class LayoutCheckResult(BaseModel):
+    """Result of nx_check_drawing_layout (annotation quality closed loop).
+
+    violations carry one entry per finding (kind=out_of_sheet/overlap,
+    tags involved, sheet rectangle details) - an empty list means the
+    layout passed. overlap is a bbox-intersection test on NX's exact text
+    boxes (AskAnnotationTextBox), not a heuristic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    sheet_length: float = 0.0
+    sheet_height: float = 0.0
+    annotations: int = 0
+    views: int = 0
+    violations: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
+
+
 class OperationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

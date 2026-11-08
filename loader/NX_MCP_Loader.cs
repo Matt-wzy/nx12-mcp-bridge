@@ -59,6 +59,17 @@
 //                                                    增量旋转矩阵（行主序右手正交），
 //                                                    读回原点增量自校验；save=1 保存
 //                                                    装配)
+//   nx_draw_line <x1> <y1> <x2> <y2>       (图纸原生直线，落当前激活图纸；
+//                                           工艺符号/夹紧示意/简图的地基)
+//   nx_draw_arc <cx> <cy> <radius> <start_deg> <end_deg>
+//                                          (图纸原生圆弧，逆时针角度；整圆用 0 360)
+//   nx_delete_drawing_object <tag>         (删自己画的线/弧，类型检查只放 2/3/4)
+//   nx_read_annotations                    (枚举全部标注+尺寸：标签、文本、图纸原点、
+//                                           精确文本包围盒 AskAnnotationBox——
+//                                           标注质量闭环的数据源)
+//   nx_read_view_borders                   (图纸尺寸 + 各视图边界矩形（图纸坐标）)
+//   nx_move_annotation <tag> <x> <y>       (移动非关联标注到新原点，读回自校验；
+//                                           关联原点拒绝——NX 会吸回去)
 //   nx_add_component <child_prt> [name=..] [refset=..] [x=..] [y=..] [z=..] [layer=..]
 //                                                   (装配添加组件：把已有 prt 加为当前件组件，
 //                                                    ComponentAssembly.AddComponent 路线，
@@ -541,6 +552,18 @@ public static class NX_MCP_Loader
                 return SetComponentAttribute(parts);
             case "nx_move_component":
                 return MoveComponentCmd(parts);
+            case "nx_draw_line":
+                return DrawLine(parts);
+            case "nx_draw_arc":
+                return DrawArc(parts);
+            case "nx_delete_drawing_object":
+                return DeleteDrawingObject(parts);
+            case "nx_read_annotations":
+                return ReadAnnotations(parts);
+            case "nx_read_view_borders":
+                return ReadViewBorders(parts);
+            case "nx_move_annotation":
+                return MoveAnnotation(parts);
             case "nx_list_attributes":
                 return ListAttributes(parts);
             case "nx_create_sheet_border":
@@ -2855,6 +2878,354 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("move_component failed: " + e.Message);
+        }
+    }
+
+    // ---- drawing curves (图纸原生曲线) + annotation layout closed loop -------
+    // 图纸曲线: UF_CURVE_create_line/arc while a drawing sheet is the active
+    // display - the UF route creates the curve in the displayed space, i.e. on
+    // the sheet (live-verified). UFCurve+Line/Arc structs have MarshalAs on
+    // their Double[] fields (unlike SymbThreadData - probe evidence 2026-11-09).
+    // 标注闭环: UF_DRF_ask_origin / ask_annotation_box (exact text bbox, sheet
+    // coords) / ask_dimension_text read back; Annotation.AnnotationOrigin
+    // setter moves a non-associative annotation. Together with
+    // UF_DRAW_ask_view_borders + sheet Height/Length this feeds the
+    // Python-side nx_check_drawing_layout overlap/out-of-sheet checker.
+
+    private static double[] SheetIdentityMatrixTag(NXOpen.UF.UFSession uf, out Tag matrixTag)
+    {
+        // identity row-major matrix tag for sheet-space arcs (created per call,
+        // cached by NX on the part - cheap enough for symbol drawing volumes)
+        double[] m = new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        uf.Csys.CreateMatrix(m, out matrixTag);
+        return m;
+    }
+
+    // nx_draw_line <x1> <y1> <x2> <y2>  (图纸坐标，落当前激活图纸)
+    private static string DrawLine(string[] parts)
+    {
+        if (parts.Length < 5)
+            return ErrJson("usage: nx_draw_line <x1> <y1> <x2> <y2>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            GetSheetToUse();  // must have an active sheet to draw on
+            double[] xy = new double[4];
+            for (int i = 0; i < 4; i++)
+            {
+                if (!double.TryParse(parts[1 + i], NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out xy[i]))
+                    return ErrJson("coordinate " + i + " is not a number: " + parts[1 + i]);
+            }
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            NXOpen.UF.UFCurve.Line ld = new NXOpen.UF.UFCurve.Line();
+            ld.start_point = new double[] { xy[0], xy[1], 0.0 };
+            ld.end_point = new double[] { xy[2], xy[3], 0.0 };
+            Tag lineTag;
+            uf.Curve.CreateLine(ref ld, out lineTag);
+            if (lineTag == Tag.Null)
+                return ErrJson("UF_CURVE_create_line returned a null tag");
+            // read-back: the stored endpoints must match what was asked
+            NXOpen.UF.UFCurve.Line rb = new NXOpen.UF.UFCurve.Line();
+            uf.Curve.AskLineData(lineTag, out rb);
+            double err = 0.0;
+            if (rb.start_point == null || rb.end_point == null || rb.start_point.Length < 3)
+                return ErrJson("line read-back returned no coordinates");
+            err = Math.Max(err, Math.Abs(rb.start_point[0] - xy[0]) + Math.Abs(rb.start_point[1] - xy[1]));
+            err = Math.Max(err, Math.Abs(rb.end_point[0] - xy[2]) + Math.Abs(rb.end_point[1] - xy[3]));
+            if (err > 1e-6)
+                return ErrJson("line did not land where asked (err "
+                    + err.ToString("G3", CultureInfo.InvariantCulture) + ")");
+            return "{\"ok\":true,\"tag\":" + lineTag
+                + ",\"message\":\"sheet line ("
+                + V3(xy[0]) + "," + V3(xy[1]) + ")->(" + V3(xy[2]) + "," + V3(xy[3]) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("draw_line failed: " + e.Message);
+        }
+    }
+
+    // nx_draw_arc <cx> <cy> <radius> <start_deg> <end_deg>  (图纸坐标，逆时针角度)
+    private static string DrawArc(string[] parts)
+    {
+        if (parts.Length < 6)
+            return ErrJson("usage: nx_draw_arc <cx> <cy> <radius> <start_deg> <end_deg>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            GetSheetToUse();
+            double[] v = new double[5];
+            for (int i = 0; i < 5; i++)
+            {
+                if (!double.TryParse(parts[1 + i], NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out v[i]))
+                    return ErrJson("value " + i + " is not a number: " + parts[1 + i]);
+            }
+            if (v[2] <= 0.0)
+                return ErrJson("radius must be positive: " + parts[4]);
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            Tag matrixTag;
+            SheetIdentityMatrixTag(uf, out matrixTag);
+            NXOpen.UF.UFCurve.Arc ad = new NXOpen.UF.UFCurve.Arc();
+            ad.matrix_tag = matrixTag;
+            ad.start_angle = v[3] * Math.PI / 180.0;
+            ad.end_angle = v[4] * Math.PI / 180.0;
+            ad.arc_center = new double[] { v[0], v[1], 0.0 };
+            ad.radius = v[2];
+            Tag arcTag;
+            uf.Curve.CreateArc(ref ad, out arcTag);
+            if (arcTag == Tag.Null)
+                return ErrJson("UF_CURVE_create_arc returned a null tag");
+            // read-back: radius + centre must match (angles may come back as
+            // equivalent geometry after NX normalization - compare loosely)
+            NXOpen.UF.UFCurve.Arc rb = new NXOpen.UF.UFCurve.Arc();
+            uf.Curve.AskArcData(arcTag, out rb);
+            if (rb.arc_center == null || rb.arc_center.Length < 2)
+                return ErrJson("arc read-back returned no centre");
+            double cErr = Math.Abs(rb.arc_center[0] - v[0]) + Math.Abs(rb.arc_center[1] - v[1]);
+            double rErr = Math.Abs(rb.radius - v[2]);
+            if (cErr > 1e-6 || rErr > 1e-6)
+                return ErrJson("arc did not land where asked (centre err "
+                    + cErr.ToString("G3", CultureInfo.InvariantCulture) + ", radius err "
+                    + rErr.ToString("G3", CultureInfo.InvariantCulture) + ")");
+            return "{\"ok\":true,\"tag\":" + arcTag
+                + ",\"message\":\"sheet arc c=(" + V3(v[0]) + "," + V3(v[1]) + ") r=" + V3(v[2])
+                + " " + V3(v[3]) + ".." + V3(v[4]) + "deg\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("draw_arc failed: " + e.Message);
+        }
+    }
+
+    // nx_delete_drawing_object <tag> - delete a line/arc/conic previously
+    // drawn by nx_draw_line/nx_draw_arc (type-checked: only UF_line_type /
+    // UF_circle_type / UF_conic_type accepted, so a mistyped tag cannot kill
+    // a view or a model body)
+    private static string DeleteDrawingObject(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_delete_drawing_object <tag>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            int tagValue;
+            if (!int.TryParse(parts[1].Trim(), out tagValue) || tagValue <= 0)
+                return ErrJson("bad tag: " + parts[1]);
+            Tag tag = (Tag)tagValue;
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            int objType, objSubtype;
+            uf.Obj.AskTypeAndSubtype(tag, out objType, out objSubtype);
+            // UF_line_type=2, UF_circle_type=3, UF_conic_type=4 (uf_object_types.h)
+            if (objType != 2 && objType != 3 && objType != 4)
+                return ErrJson("tag " + tagValue + " is a type-" + objType
+                    + " object - only drawn lines/arcs (2/3/4) can be deleted here");
+            uf.Obj.DeleteObject(tag);  // throws NXException on failure
+            return OkJson("deleted", tagValue.ToString(), "deleted drawing curve tag " + tagValue);
+        }
+        catch (Exception e)
+        {
+            return ErrJson("delete_drawing_object failed: " + e.Message);
+        }
+    }
+
+    // nx_read_annotations - enumerate every drafting annotation (type 25) and
+    // dimension (type 26) in the part with sheet origin + exact text bounding
+    // box (UF_DRF_ask_origin / ask_annotation_box). Text read back for
+    // dimensions (GetDimensionText) and notes (SimpleDraftingAid.GetText);
+    // other subtypes report "" text. Feeds nx_check_drawing_layout.
+    private static string ReadAnnotations(string[] parts)
+    {
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            var items = new List<string>();
+            for (int type = 25; type <= 26; type++)
+            {
+                Tag cur = Tag.Null;
+                while (true)
+                {
+                    uf.Obj.CycleObjsInPart(_part.Tag, type, ref cur);
+                    if (cur == Tag.Null) break;
+                    int objType, objSubtype;
+                    try { uf.Obj.AskTypeAndSubtype(cur, out objType, out objSubtype); }
+                    catch { continue; }
+
+                    double[] org = new double[3];
+                    try { uf.Drf.AskOrigin(cur, org); } catch { org = null; }
+                    double[] box = new double[3];
+                    double blen = 0.0, bhei = 0.0;
+                    bool haveBox = false;
+                    try
+                    {
+                        uf.Drf.AskAnnotationTextBox(cur, box, out blen, out bhei);
+                        haveBox = true;
+                    }
+                    catch { }
+
+                    string text = "";
+                    try
+                    {
+                        NXOpen.TaggedObject obj = NXOpen.Utilities.NXObjectManager.Get(cur);
+                        NXOpen.Annotations.Dimension dim = obj as NXOpen.Annotations.Dimension;
+                        if (dim != null)
+                        {
+                            string[] main, dual;
+                            dim.GetDimensionText(out main, out dual);
+                            text = string.Join(" | ", main ?? new string[0]);
+                        }
+                        else
+                        {
+                            NXOpen.Annotations.SimpleDraftingAid sda =
+                                obj as NXOpen.Annotations.SimpleDraftingAid;
+                            if (sda != null)
+                            {
+                                string[] lines = sda.GetText();
+                                text = string.Join(" | ", lines ?? new string[0]);
+                            }
+                        }
+                    }
+                    catch { }
+
+                    string typeName = objType == 25 ? "annotation" : "dimension";
+                    var sb = new StringBuilder();
+                    sb.Append("{\"tag\":").Append(cur);
+                    sb.Append(",\"type\":\"").Append(typeName).Append("\"");
+                    sb.Append(",\"subtype\":").Append(objSubtype);
+                    sb.Append(",\"text\":\"").Append(Esc(text)).Append("\"");
+                    if (org != null && org.Length >= 2)
+                        sb.Append(",\"origin\":[").Append(V3(org[0])).Append(",").Append(V3(org[1])).Append("]");
+                    else
+                        sb.Append(",\"origin\":[]");
+                    if (haveBox && box != null && box.Length >= 2)
+                        sb.Append(",\"box\":{\"x\":").Append(V3(box[0]))
+                          .Append(",\"y\":").Append(V3(box[1]))
+                          .Append(",\"w\":").Append(V3(blen))
+                          .Append(",\"h\":").Append(V3(bhei)).Append("}");
+                    else
+                        sb.Append(",\"box\":null");
+                    items.Add(sb.ToString());
+                }
+            }
+            var all = new StringBuilder();
+            all.Append("{\"ok\":true,\"annotations\":[");
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (i > 0) all.Append(",");
+                all.Append(items[i]);
+            }
+            all.Append("],\"count\":").Append(items.Count);
+            all.Append(",\"result\":\"").Append(Esc("found " + items.Count + " annotation(s) on sheet")).Append("\"}");
+            return all.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("read_annotations failed: " + e.Message);
+        }
+    }
+
+    // nx_read_view_borders - sheet size + per-view border rectangle (sheet
+    // coords) for the active sheet; feeds nx_check_drawing_layout.
+    private static string ReadViewBorders(string[] parts)
+    {
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            DrawingSheet sheet = GetSheetToUse();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            var views = new List<string>();
+            foreach (DraftingView v in sheet.GetDraftingViews())
+            {
+                string nm = ""; try { nm = v.Name; } catch { }
+                string ji = ""; try { ji = v.JournalIdentifier; } catch { }
+                double[] borders = new double[4];
+                try { uf.Draw.AskViewBorders(v.Tag, borders); } catch { borders = null; }
+                var sb = new StringBuilder();
+                sb.Append("{\"journal_id\":\"").Append(Esc(ji)).Append("\"");
+                sb.Append(",\"name\":\"").Append(Esc(nm)).Append("\"");
+                if (borders != null && borders.Length >= 4)
+                    sb.Append(",\"borders\":[").Append(V3(borders[0])).Append(",")
+                      .Append(V3(borders[1])).Append(",").Append(V3(borders[2])).Append(",")
+                      .Append(V3(borders[3])).Append("]");
+                else
+                    sb.Append(",\"borders\":[]");
+                sb.Append("}");
+                views.Add(sb.ToString());
+            }
+            double h = 0.0, len = 0.0;
+            try { h = sheet.Height; len = sheet.Length; } catch { }
+            var all = new StringBuilder();
+            all.Append("{\"ok\":true,\"sheet_length\":").Append(V3(len));
+            all.Append(",\"sheet_height\":").Append(V3(h));
+            all.Append(",\"views\":[");
+            for (int i = 0; i < views.Count; i++)
+            {
+                if (i > 0) all.Append(",");
+                all.Append(views[i]);
+            }
+            all.Append("],\"count\":").Append(views.Count);
+            all.Append(",\"result\":\"").Append(Esc("sheet " + sheet.Name + " " + views.Count + " view(s)")).Append("\"}");
+            return all.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("read_view_borders failed: " + e.Message);
+        }
+    }
+
+    // nx_move_annotation <tag> <x> <y> - move a non-associative annotation to
+    // a new sheet origin (Annotation.AnnotationOrigin setter); associative
+    // origins are refused (NX would snap them back). Read-back verified.
+    private static string MoveAnnotation(string[] parts)
+    {
+        if (parts.Length < 4)
+            return ErrJson("usage: nx_move_annotation <tag> <x> <y>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            int tagValue;
+            if (!int.TryParse(parts[1].Trim(), out tagValue) || tagValue <= 0)
+                return ErrJson("bad tag: " + parts[1]);
+            double nx = 0.0, ny = 0.0;
+            if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out nx)
+                || !double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out ny))
+                return ErrJson("origin needs 2 numbers: nx_move_annotation <tag> <x> <y>");
+            NXOpen.TaggedObject obj = NXOpen.Utilities.NXObjectManager.Get((Tag)tagValue);
+            NXOpen.Annotations.Annotation ann = obj as NXOpen.Annotations.Annotation;
+            if (ann == null)
+                return ErrJson("tag " + tagValue + " is not an annotation");
+            bool assoc = false;
+            try { assoc = ann.HasAssociativeOrigin; } catch { }
+            if (assoc)
+                return ErrJson("annotation tag " + tagValue
+                    + " has an associative origin - NX snaps it back; delete and re-create instead");
+            Point3d oldO = ann.AnnotationOrigin;
+            ann.AnnotationOrigin = new Point3d(nx, ny, 0.0);
+            Point3d newO = ann.AnnotationOrigin;
+            double err = Math.Abs(newO.X - nx) + Math.Abs(newO.Y - ny);
+            if (err > 1e-6)
+                return ErrJson("annotation did not move as asked (err "
+                    + err.ToString("G3", CultureInfo.InvariantCulture) + ")");
+            return "{\"ok\":true,\"tag\":" + tagValue
+                + ",\"before\":[" + V3(oldO.X) + "," + V3(oldO.Y) + "]"
+                + ",\"origin\":[" + V3(newO.X) + "," + V3(newO.Y) + "]"
+                + ",\"message\":\"annotation " + tagValue + " moved to ("
+                + V3(newO.X) + "," + V3(newO.Y) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("move_annotation failed: " + e.Message);
         }
     }
 

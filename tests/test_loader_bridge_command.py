@@ -1593,3 +1593,86 @@ def test_move_component_adapt_readback():
     assert adapted["status"] == "success"
     assert adapted["origin"] == [10.0, 0.0, 0.0]
     ComponentMoveResult(**adapted)
+
+
+# ---- sheet curves + annotation closed loop (图纸曲线/标注闭环) -----------------
+
+
+def test_draw_line_arc_wire_format():
+    assert (
+        _command("nx_draw_line", {"x1": 10.0, "y1": 5.0, "x2": 110.0, "y2": 5.0})
+        == "nx_draw_line 10 5 110 5"
+    )
+    assert (
+        _command("nx_draw_arc", {"cx": 50.0, "cy": 60.0, "radius": 8.0,
+                                 "start_deg": 0.0, "end_deg": 360.0})
+        == "nx_draw_arc 50 60 8 0 360"
+    )
+    assert (
+        _command("nx_delete_drawing_object", {"tag": 1234})
+        == "nx_delete_drawing_object 1234"
+    )
+    assert (
+        _command("nx_move_annotation", {"tag": 567, "x": 100.5, "y": 20.0})
+        == "nx_move_annotation 567 100.5 20"
+    )
+    assert _command("nx_read_annotations", {}) == "nx_read_annotations"
+    assert _command("nx_read_view_borders", {}) == "nx_read_view_borders"
+
+
+def test_sheet_curve_adapt_readback():
+    from nx_mcp.contracts import (
+        AnnotationListResult,
+        CurveResult,
+        MoveAnnotationResult,
+        ViewBordersResult,
+    )
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_draw_line",
+        {"x1": 10, "y1": 5, "x2": 110, "y2": 5},
+        {"ok": True, "tag": 1234, "message": "sheet line"},
+    )
+    assert adapted["tag"] == 1234
+    CurveResult(**adapted)
+
+    adapted = _adapt(
+        "nx_read_annotations",
+        {},
+        {
+            "ok": True,
+            "count": 1,
+            "annotations": [{
+                "tag": 567, "type": "dimension", "subtype": 3,
+                "text": "45", "origin": [100.0, 20.0],
+                "box": {"x": 95.0, "y": 18.0, "w": 10.0, "h": 4.0},
+            }],
+            "result": "found 1",
+        },
+    )
+    assert adapted["annotations"][0]["box"]["w"] == 10.0
+    AnnotationListResult(**adapted)
+
+    adapted = _adapt(
+        "nx_read_view_borders",
+        {},
+        {
+            "ok": True, "sheet_length": 420.0, "sheet_height": 297.0,
+            "count": 1,
+            "views": [{"journal_id": "VIEW1", "name": "TOP@1",
+                       "borders": [100.0, 150.0, 200.0, 250.0]}],
+            "result": "sheet A3 1 view(s)",
+        },
+    )
+    assert adapted["sheet_length"] == 420.0
+    ViewBordersResult(**adapted)
+
+    adapted = _adapt(
+        "nx_move_annotation",
+        {"tag": 567, "x": 100, "y": 20},
+        {"ok": True, "tag": 567, "before": [90.0, 15.0],
+         "origin": [100.0, 20.0], "message": "moved"},
+    )
+    assert adapted["before"] == [90.0, 15.0]
+    MoveAnnotationResult(**adapted)

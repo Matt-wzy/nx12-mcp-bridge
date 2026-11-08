@@ -20,7 +20,12 @@ from nx_mcp.contracts import (
     ComponentAddResult,
     ComponentAttrResult,
     ComponentMoveResult,
+    AnnotationListResult,
+    CurveResult,
     ImportAttrsResult,
+    LayoutCheckResult,
+    MoveAnnotationResult,
+    ViewBordersResult,
     DatumAxisResult,
     DatumPlaneResult,
     ExplosionListResult,
@@ -560,6 +565,18 @@ CERTIFIED_TOOL_NAMES = {
     "nx_map_point",
     # 简单剖视图（UFUN CreateSimpleSxview 路线，工艺图纸核心刚需）
     "nx_create_section_view",
+    # 图纸原生曲线（UF_CURVE 直线/圆弧落激活图纸——工艺符号/夹紧示意/简图地基；
+    # UFCurve Line/Arc 结构体带 MarshalAs，探针实证无 SymbThreadData 式破损）
+    "nx_draw_line",
+    "nx_draw_arc",
+    "nx_delete_drawing_object",
+    # 标注质量闭环（读回原点+精确文本包围盒 AskAnnotationTextBox+视图边界；
+    # Python 侧重叠/出图框检测；nx_move_annotation 修正非关联标注——
+    # "标注→读回→自检→修正"循环）
+    "nx_read_annotations",
+    "nx_read_view_borders",
+    "nx_move_annotation",
+    "nx_check_drawing_layout",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
     "nx_add_section_segment",
     # 删图纸视图（改图前必用）
@@ -2850,6 +2867,149 @@ def create_certified_server(
         Coordinates are of the displayed part."""
         _check_xyz(point, "point")
         return MapPointResult(**await call("nx_map_point", {"mode": mode, "point": point}))
+
+    @mcp.tool()
+    async def nx_draw_line(x1: float, y1: float, x2: float, y2: float) -> CurveResult:
+        """Draw a straight LINE on the active drawing sheet (图纸原生直线).
+
+        Coordinates are sheet coordinates (same frame nx_read_view_borders /
+        nx_read_annotations report). This is the foundation of 工艺简图:
+        positioning/clamping symbol geometry, hatching patches, sketch
+        outlines on process drawings. The curve is read back (endpoints must
+        land where asked); the response tag feeds nx_delete_drawing_object.
+        Visual acceptance: export the sheet with nx_export_pdf and inspect.
+        """
+        return CurveResult(**await call(
+            "nx_draw_line", {"x1": x1, "y1": y1, "x2": x2, "y2": y2}))
+
+    @mcp.tool()
+    async def nx_draw_arc(
+        cx: float, cy: float, radius: float,
+        start_deg: float = 0.0, end_deg: float = 360.0,
+    ) -> CurveResult:
+        """Draw a circular ARC on the active drawing sheet (图纸原生圆弧).
+
+        Sheet coordinates; angles are degrees counter-clockwise from +X;
+        start=0 end=360 draws a full circle. Read-back verified (centre +
+        radius); response tag feeds nx_delete_drawing_object."""
+        return CurveResult(**await call(
+            "nx_draw_arc",
+            {"cx": cx, "cy": cy, "radius": radius,
+             "start_deg": start_deg, "end_deg": end_deg}))
+
+    @mcp.tool()
+    async def nx_delete_drawing_object(tag: int) -> OperationResult:
+        """Delete a curve previously drawn by nx_draw_line / nx_draw_arc.
+
+        Type-guarded: only UF line/arc/conic objects (types 2/3/4) are
+        accepted, so a wrong tag cannot delete a view or a model body."""
+        return OperationResult(**await call(
+            "nx_delete_drawing_object", {"tag": int(tag)}))
+
+    @mcp.tool()
+    async def nx_read_annotations() -> AnnotationListResult:
+        """Read back EVERY drafting annotation and dimension in the part
+        (标注质量闭环 - 数据面).
+
+        Per annotation: NX object tag (feeds nx_move_annotation), type,
+        subtype, text (dimension main text / note text; "" for symbols), the
+        sheet-space origin, and the EXACT text bounding box from
+        UF_DRF_ask_annotation_box (upper-left + width/height in sheet
+        coordinates) - the box that makes overlap detection precise instead
+        of heuristic. Pair with nx_read_view_borders + nx_check_drawing_layout."""
+        return AnnotationListResult(**await call("nx_read_annotations", {}))
+
+    @mcp.tool()
+    async def nx_read_view_borders() -> ViewBordersResult:
+        """Read back the active sheet's dimensions and every drafting view's
+        border rectangle (标注质量闭环 - 视图面).
+
+        borders = [cx, cy, dx, dy] as UF reports (border centre + diagonal
+        corner in sheet coordinates); sheet_length/sheet_height in mm are the
+        frame the layout checker tests against."""
+        return ViewBordersResult(**await call("nx_read_view_borders", {}))
+
+    @mcp.tool()
+    async def nx_move_annotation(tag: int, x: float, y: float) -> MoveAnnotationResult:
+        """Move a NON-associative annotation to a new sheet origin (标注质量
+        闭环 - 修正面).
+
+        Read-back verified. Annotations with an associative origin are
+        refused (NX snaps them back - delete and re-create instead). Get the
+        tag from nx_read_annotations; verify the fix with
+        nx_check_drawing_layout."""
+        return MoveAnnotationResult(**await call(
+            "nx_move_annotation", {"tag": int(tag), "x": x, "y": y}))
+
+    @mcp.tool()
+    async def nx_check_drawing_layout(
+        min_overlap_area: float = 4.0,
+    ) -> LayoutCheckResult:
+        """Quality gate for a generated drawing: detect annotations that fall
+        OUTSIDE the sheet and annotations whose exact text boxes OVERLAP
+        (标注质量闭环 - 检查面).
+
+        Reads annotations (exact text bounding boxes) and view borders via
+        the loader, then checks in Python:
+        - kind=out_of_sheet: annotation box crosses the sheet frame;
+        - kind=overlap: two annotation boxes intersect with area greater
+          than min_overlap_area (mm², default 4 - boxes merely touching do
+          not flag).
+        An empty violations list means the layout passed. Fix findings with
+        nx_move_annotation (or re-create), then re-check. Run BEFORE
+        nx_export_pdf so a human never sees a broken layout first."""
+        borders = ViewBordersResult(**await call("nx_read_view_borders", {}))
+        annots = AnnotationListResult(**await call("nx_read_annotations", {}))
+        violations: list[dict[str, Any]] = []
+        sheet_l = borders.sheet_length
+        sheet_h = borders.sheet_height
+
+        boxed: list[dict[str, Any]] = []
+        for a in annots.annotations:
+            box = a.get("box")
+            if not box:
+                continue
+            x, y = float(box["x"]), float(box["y"])
+            w, h = float(box["w"]), float(box["h"])
+            boxed.append({"a": a, "x": x, "y": y, "w": w, "h": h})
+            if sheet_l > 0 and sheet_h > 0 and (
+                x < 0 or y < 0 or x + w > sheet_l or y + h > sheet_h
+            ):
+                violations.append({
+                    "kind": "out_of_sheet",
+                    "tag": int(a.get("tag", 0)),
+                    "text": str(a.get("text", "")),
+                    "box": {"x": x, "y": y, "w": w, "h": h},
+                    "sheet": {"length": sheet_l, "height": sheet_h},
+                })
+
+        for i in range(len(boxed)):
+            for j in range(i + 1, len(boxed)):
+                a1, a2 = boxed[i], boxed[j]
+                ix = max(a1["x"], a2["x"])
+                iy = max(a1["y"], a2["y"])
+                ix2 = min(a1["x"] + a1["w"], a2["x"] + a2["w"])
+                iy2 = min(a1["y"] + a1["h"], a2["y"] + a2["h"])
+                if ix2 > ix and iy2 > iy:
+                    area = (ix2 - ix) * (iy2 - iy)
+                    if area > float(min_overlap_area):
+                        violations.append({
+                            "kind": "overlap",
+                            "tags": [int(a1["a"].get("tag", 0)),
+                                     int(a2["a"].get("tag", 0))],
+                            "texts": [str(a1["a"].get("text", "")),
+                                      str(a2["a"].get("text", ""))],
+                            "area_mm2": round(area, 2),
+                        })
+
+        message = "layout check: %d annotation(s), %d view(s), %d violation(s)" % (
+            annots.count, borders.count, len(violations))
+        return LayoutCheckResult(
+            status="success",
+            sheet_length=sheet_l, sheet_height=sheet_h,
+            annotations=annots.count, views=borders.count,
+            violations=violations, message=message,
+        )
 
     if enable_experimental:
         from nx_mcp.experimental import add_experimental_tools

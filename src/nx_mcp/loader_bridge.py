@@ -230,6 +230,29 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if params.get("save"):
             tokens.append("save=1")
         return " ".join(tokens)
+    # ---- drawing curves + annotation closed loop (图纸曲线/标注闭环) ----------
+    if method == "nx_draw_line":
+        return " ".join([
+            "nx_draw_line",
+            _fmt(float(params["x1"])), _fmt(float(params["y1"])),
+            _fmt(float(params["x2"])), _fmt(float(params["y2"])),
+        ])
+    if method == "nx_draw_arc":
+        return " ".join([
+            "nx_draw_arc",
+            _fmt(float(params["cx"])), _fmt(float(params["cy"])),
+            _fmt(float(params["radius"])),
+            _fmt(float(params["start_deg"])), _fmt(float(params["end_deg"])),
+        ])
+    if method == "nx_delete_drawing_object":
+        return "nx_delete_drawing_object %d" % int(params["tag"])
+    if method in ("nx_read_annotations", "nx_read_view_borders"):
+        return method
+    if method == "nx_move_annotation":
+        return " ".join([
+            "nx_move_annotation", str(int(params["tag"])),
+            _fmt(float(params["x"])), _fmt(float(params["y"])),
+        ])
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1313,6 +1336,36 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "origin": [float(v) for v in resp.get("origin") or []],
             "orientation": [float(v) for v in resp.get("orientation") or []],
             "saved": bool(resp.get("saved", False)),
+            "message": msg,
+        }
+    if method in ("nx_draw_line", "nx_draw_arc"):
+        return {
+            "status": "success",
+            "tag": int(resp.get("tag", 0)),
+            "message": msg,
+        }
+    if method == "nx_read_annotations":
+        return {
+            "status": "success",
+            "annotations": [dict(a) for a in resp.get("annotations") or []],
+            "count": int(resp.get("count", 0)),
+            "message": msg,
+        }
+    if method == "nx_read_view_borders":
+        return {
+            "status": "success",
+            "sheet_length": float(resp.get("sheet_length", 0.0)),
+            "sheet_height": float(resp.get("sheet_height", 0.0)),
+            "views": [dict(v) for v in resp.get("views") or []],
+            "count": int(resp.get("count", 0)),
+            "message": msg,
+        }
+    if method == "nx_move_annotation":
+        return {
+            "status": "success",
+            "tag": int(resp.get("tag", 0)),
+            "before": [float(v) for v in resp.get("before") or []],
+            "origin": [float(v) for v in resp.get("origin") or []],
             "message": msg,
         }
     if method == "nx_extrude":
