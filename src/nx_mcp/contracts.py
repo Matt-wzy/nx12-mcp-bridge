@@ -423,6 +423,45 @@ class DatumAxisResult(BaseModel):
     message: str = ""
 
 
+class WcsFrameResult(BaseModel):
+    """Result of nx_get_wcs / nx_set_wcs (work coordinate system, read-back
+    verified).
+
+    origin + x_axis/y_axis/z_axis are the WCS frame in ABSOLUTE coordinates
+    (axes unit, right-handed, z = cross(x,y)); z is the machining orientation
+    (对刀/工序 Z). For nx_set_wcs the frame is what NX read back AFTER the
+    move - a WCS that did not land where asked is a loader error, never a
+    success. mode echoes the set form (""/"get" for nx_get_wcs)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    mode: str = ""
+    origin: list[float] = Field(default_factory=list)
+    x_axis: list[float] = Field(default_factory=list)
+    y_axis: list[float] = Field(default_factory=list)
+    z_axis: list[float] = Field(default_factory=list)
+    visible: bool = True
+    message: str = ""
+
+
+class MapPointResult(BaseModel):
+    """Result of nx_map_point (UF_CSYS_map_point, round-trip verified).
+
+    abs and wcs are the SAME point expressed in the displayed part's absolute
+    coordinate system and in its work coordinate system (对刀点换算). mode is
+    the asked direction (a2w = absolute->WCS, w2a = WCS->absolute); the result
+    contains both expressions regardless of direction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    mode: str = ""
+    abs: list[float] = Field(default_factory=list)
+    wcs: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
 class ToolSuccess(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

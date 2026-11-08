@@ -29,6 +29,7 @@ from nx_mcp.contracts import (
     HoleListResult,
     InterferenceResult,
     ListLayersResult,
+    MapPointResult,
     MassPropertiesResult,
     MeasureAngleResult,
     NXToolError,
@@ -45,6 +46,7 @@ from nx_mcp.contracts import (
     StatusResult,
     StockResult,
     TableResult,
+    WcsFrameResult,
 )
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
@@ -458,6 +460,17 @@ def _bad_datum_axis(message: str) -> MCPToolError:
     raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
 
 
+def _bad_wcs(message: str) -> MCPToolError:
+    err = NXToolError("NX_BAD_WCS_PARAMS", message)
+    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+
+def _check_xyz(point: dict[str, float] | None, what: str) -> None:
+    for key in ("x", "y", "z"):
+        if not isinstance(point, dict) or key not in point:
+            _bad_wcs(f"{what} must be a dict with x/y/z keys (missing {key!r})")
+
+
 CERTIFIED_TOOL_NAMES = {
     "nx_status",
     "nx_create_part",
@@ -536,6 +549,12 @@ CERTIFIED_TOOL_NAMES = {
     "nx_create_datum_plane",
     # 固定基准轴（两点 / 点+方向，找正/装夹基准——车削轴线、孔轴线）
     "nx_create_datum_axis",
+    # 工作坐标系（工序坐标系/对刀点：读、设、绝对<->WCS 点换算；车削/四轴
+    # 工序找正常用。NXOpen Part.WCS 路线 + UF_CSYS_map_point（往返自校验）；
+    # UF CSYS 包装已反射探针，Double[] 干净无 SymbThreadData 式 marshal 破损）
+    "nx_get_wcs",
+    "nx_set_wcs",
+    "nx_map_point",
     # 简单剖视图（UFUN CreateSimpleSxview 路线，工艺图纸核心刚需）
     "nx_create_section_view",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
@@ -2577,6 +2596,85 @@ def create_certified_server(
         else:
             raise _bad_datum_axis("mode must be 'p2' (two points) or 'od' (origin + direction)")
         return DatumAxisResult(**await call("nx_create_datum_axis", params))
+
+    @mcp.tool()
+    async def nx_get_wcs() -> WcsFrameResult:
+        """Read the work coordinate system (工作坐标系): origin and the three
+        unit axis directions expressed in ABSOLUTE coordinates, plus visibility.
+        z_axis is the machining orientation (对刀/工序 Z). Companion to
+        nx_set_wcs / nx_map_point; also the read-back used to verify a set."""
+        return WcsFrameResult(**await call("nx_get_wcs", {}))
+
+    @mcp.tool()
+    async def nx_set_wcs(
+        mode: Literal["o", "om", "oz", "plane", "axis", "reset"],
+        origin: dict[str, float] | None = None,
+        matrix: dict[str, float] | None = None,
+        zaxis: dict[str, float] | None = None,
+        plane_id: str = "",
+        axis_id: str = "",
+    ) -> WcsFrameResult:
+        """Set the work coordinate system (工序坐标系/对刀点设置, read-back
+        verified).
+
+        mode="o" needs origin={x,y,z} (translate, orientation kept);
+        mode="om" needs origin + matrix={xx,xy,xz,yx,yy,yz,zx,zy,zz} (rows =
+        local axes in absolute coords, right-handed orthonormal, rounded
+        input tolerated to 1e-4); mode="oz" needs origin + zaxis={x,y,z}
+        (machining Z direction, x/y derived via a stable up vector);
+        mode="plane" needs plane_id="PLANE_<n>" (align onto a registered
+        datum plane frame); mode="axis" needs axis_id="AXIS_<n>" + origin
+        (Z along the datum axis - turning / 4-axis setups); mode="reset"
+        restores the absolute coordinate system. The response echoes the
+        frame NX read back AFTER the move - a WCS that did not land where
+        asked is an error, not a success."""
+        params: dict[str, Any] = {"mode": mode}
+        if mode == "reset":
+            pass
+        elif mode == "plane":
+            if not str(plane_id or "").strip():
+                _bad_wcs("mode='plane' needs plane_id='PLANE_<n>'")
+            params["plane_id"] = str(plane_id).strip()
+        elif mode == "axis":
+            if not str(axis_id or "").strip():
+                _bad_wcs("mode='axis' needs axis_id='AXIS_<n>'")
+            _check_xyz(origin, "origin")
+            params["axis_id"] = str(axis_id).strip()
+            params["origin"] = origin
+        elif mode == "o":
+            _check_xyz(origin, "origin")
+            params["origin"] = origin
+        elif mode == "om":
+            _check_xyz(origin, "origin")
+            for key in ("xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"):
+                if not isinstance(matrix, dict) or key not in matrix:
+                    _bad_wcs(f"mode='om' needs matrix={{xx,xy,xz,yx,yy,yz,zx,zy,zz}} (missing {key!r})")
+            params["origin"] = origin
+            params["matrix"] = matrix
+        elif mode == "oz":
+            _check_xyz(origin, "origin")
+            _check_xyz(zaxis, "zaxis")
+            params["origin"] = origin
+            params["zaxis"] = zaxis
+        else:
+            _bad_wcs("mode must be one of o, om, oz, plane, axis, reset")
+        return WcsFrameResult(**await call("nx_set_wcs", params))
+
+    @mcp.tool()
+    async def nx_map_point(
+        mode: Literal["a2w", "w2a"],
+        point: dict[str, float],
+    ) -> MapPointResult:
+        """Map a point between the absolute coordinate system and the work
+        coordinate system (对刀点换算：模型绝对坐标 <-> 工序 WCS 坐标).
+
+        mode="a2w" maps absolute -> WCS (the common direction: model point in,
+        tool-setting coordinates out); mode="w2a" maps WCS -> absolute.
+        point={x,y,z}. The response returns BOTH expressions (abs / wcs) of
+        the same point, verified by mapping back (round trip within 1e-9).
+        Coordinates are of the displayed part."""
+        _check_xyz(point, "point")
+        return MapPointResult(**await call("nx_map_point", {"mode": mode, "point": point}))
 
     if enable_experimental:
         from nx_mcp.experimental import add_experimental_tools

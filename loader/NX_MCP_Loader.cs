@@ -116,6 +116,19 @@
 //                        | od <ox> <oy> <oz> <dx> <dy> <dz>
 //                                          (固定基准轴：两点 / 点+方向（自动归一化），
 //                                           找正/装夹基准——车削轴线、孔轴线)
+//   nx_get_wcs                             (读工作坐标系：原点+三轴方向（绝对坐标
+//                                           表达）+可见性；工序坐标系/对刀点读数)
+//   nx_set_wcs o <ox> <oy> <oz>            (平移 WCS 保持姿态——对刀点/工序原点)
+//   nx_set_wcs om <o..> <xx xy xz yx yy yz zx zy zz>
+//                                          (原点+全 3x3 行主序矩阵（行=局部 XYZ 轴），
+//                                           右手正交归一才受理)
+//   nx_set_wcs oz <o..> <zx zy zz>         (原点+Z 轴（自动归一化），X/Y 稳定
+//                                           up 向量 Gram-Schmidt 导出——铣面法向)
+//   nx_set_wcs plane PLANE_<n>             (WCS 对齐已注册基准面自身框架)
+//   nx_set_wcs axis AXIS_<n> <ox> <oy> <oz>(Z 沿已注册基准轴，原点给定——车削/四轴)
+//   nx_set_wcs reset                       (复位绝对坐标系)
+//   nx_map_point a2w|w2a <x> <y> <z>       (UF_CSYS_map_point 绝对<->WCS 点换算，
+//                                           对刀点坐标计算；往返自校验)
 //   nx_create_stock <box|cyl> [body_id] [allow=a] [axis=x|y|z] [dia=d] [len=l] [ra=r] [aa=r]
 //                                    (毛坯生成：包络体 bbox 加工余量 box=长方体/cyl=圆柱
 //                                     棒料（径向盖 bbox 对角线，dia= 可传标准棒料直径），
@@ -565,6 +578,12 @@ public static class NX_MCP_Loader
                 return CreateDatumPlane(parts);
             case "nx_create_datum_axis":
                 return CreateDatumAxis(parts);
+            case "nx_get_wcs":
+                return GetWcs(parts);
+            case "nx_set_wcs":
+                return SetWcs(parts);
+            case "nx_map_point":
+                return MapPointCmd(parts);
             case "nx_probe_uisel":
                 return ProbeUiSelection();
             case "nx_read_sketch":
@@ -5335,6 +5354,378 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("create_datum_axis failed: " + e.Message);
+        }
+    }
+
+    // ---- work coordinate system (工作坐标系：工序坐标系/对刀点) ---------------
+    // Route: NXOpen Part.WCS (reflection-probed NX12: Part.WCS exists, WCS has
+    // SetOriginAndMatrix(Point3d, Matrix3x3) / CoordinateSystem / Origin /
+    // Visibility; CoordinateSystem.GetDirections(out x, out y) reports the x/y
+    // directions, z = cross(x,y)). The UF CSYS wrapper was also probed and is
+    // marshal-clean (plain Double[] arrays, explicit out, no SymbThreadData-
+    // style struct rot) - UF is only used for MapPoint, which NXOpen does not
+    // offer on NX12. Matrix convention: Matrix3x3 ROWS are the local axes in
+    // absolute coordinates (same convention as CreateFixedDatumPlane).
+
+    private static double Len3(double[] v)
+    {
+        return Math.Sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    }
+
+    private static double Dot3(double[] a, double[] b)
+    {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+
+    private static bool TryNum3(string[] parts, int idx, double[] v)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            double d;
+            if (!double.TryParse(parts[idx + i], NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out d))
+                return false;
+            v[i] = d;
+        }
+        return true;
+    }
+
+    // om form: 9 numbers fill the three axis rows (xx xy xz | yx yy yz | zx zy zz)
+    private static bool TryNum9Axes(string[] parts, int idx,
+        out double[] ax, out double[] ay, out double[] az)
+    {
+        ax = new double[3]; ay = new double[3]; az = new double[3];
+        for (int i = 0; i < 9; i++)
+        {
+            double d;
+            if (!double.TryParse(parts[idx + i], NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out d))
+                return false;
+            if (i < 3) ax[i] = d; else if (i < 6) ay[i - 3] = d; else az[i - 6] = d;
+        }
+        return true;
+    }
+
+    // Read the current WCS frame (origin + orthonormal local axes). Returns
+    // null on success, an error message otherwise. z is derived as cross(x,y).
+    private static string ReadWcsFrame(out double[] org,
+        out double[] ax, out double[] ay, out double[] az)
+    {
+        org = new double[] { 0.0, 0.0, 0.0 };
+        ax = new double[] { 1.0, 0.0, 0.0 };
+        ay = new double[] { 0.0, 1.0, 0.0 };
+        az = new double[] { 0.0, 0.0, 1.0 };
+        WCS wcs = _part == null ? null : _part.WCS;
+        if (wcs == null) return "active part reports no WCS";
+        CartesianCoordinateSystem cs = wcs.CoordinateSystem;
+        if (cs == null) return "WCS reports no coordinate system object";
+        Vector3d xd, yd;
+        cs.GetDirections(out xd, out yd);
+        double xl = Math.Sqrt(xd.X * xd.X + xd.Y * xd.Y + xd.Z * xd.Z);
+        double yl = Math.Sqrt(yd.X * yd.X + yd.Y * yd.Y + yd.Z * yd.Z);
+        if (xl < 1e-9 || yl < 1e-9)
+            return "WCS reports degenerate axis directions";
+        ax = new double[] { xd.X / xl, xd.Y / xl, xd.Z / xl };
+        ay = new double[] { yd.X / yl, yd.Y / yl, yd.Z / yl };
+        double dxy = Dot3(ax, ay);
+        if (Math.Abs(dxy) > 1e-6)
+            return "WCS readback is not orthonormal (x.y="
+                + dxy.ToString("G3", CultureInfo.InvariantCulture) + ")";
+        az = Cross(ax, ay);
+        double zl = Len3(az);
+        if (zl < 1e-9) return "WCS axes are degenerate";
+        for (int i = 0; i < 3; i++) az[i] /= zl;
+        Point3d o = cs.Origin;
+        org = new double[] { o.X, o.Y, o.Z };
+        return null;
+    }
+
+    private static Matrix3x3 MatrixFromAxes(double[] ax, double[] ay, double[] az)
+    {
+        Matrix3x3 m = new Matrix3x3();
+        m.Xx = ax[0]; m.Xy = ax[1]; m.Xz = ax[2];
+        m.Yx = ay[0]; m.Yy = ay[1]; m.Yz = ay[2];
+        m.Zx = az[0]; m.Zy = az[1]; m.Zz = az[2];
+        return m;
+    }
+
+    // Verify the WCS actually landed where asked: origin within tol and every
+    // local axis agreeing (dot >= 1-tol). Returns null or an error message.
+    private static string VerifyWcsLanded(double[] org,
+        double[] ax, double[] ay, double[] az, double tol)
+    {
+        double[] ro, rx, ry, rz;
+        string err = ReadWcsFrame(out ro, out rx, out ry, out rz);
+        if (err != null) return err;
+        double oErr = Math.Sqrt(
+            (ro[0] - org[0]) * (ro[0] - org[0])
+            + (ro[1] - org[1]) * (ro[1] - org[1])
+            + (ro[2] - org[2]) * (ro[2] - org[2]));
+        double dxa = 1.0 - Dot3(rx, ax);
+        double dya = 1.0 - Dot3(ry, ay);
+        double dza = 1.0 - Dot3(rz, az);
+        if (oErr > tol || dxa > tol || dya > tol || dza > tol)
+            return "WCS did not land where asked (origin err "
+                + oErr.ToString("G3", CultureInfo.InvariantCulture)
+                + ", axis err " + Math.Max(dxa, Math.Max(dya, dza)).ToString("G3",
+                    CultureInfo.InvariantCulture) + ")";
+        return null;
+    }
+
+    // nx_get_wcs - read the work coordinate system (工序坐标系/对刀点读数):
+    // origin + x/y/z unit axes in absolute coordinates + visibility.
+    private static string GetWcs(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            double[] org, ax, ay, az;
+            string err = ReadWcsFrame(out org, out ax, out ay, out az);
+            if (err != null) return ErrJson(err);
+            WCS wcs = _part.WCS;
+            return "{\"ok\":true,\"origin\":[" + V3(org[0]) + "," + V3(org[1]) + "," + V3(org[2]) + "]"
+                + ",\"x_axis\":[" + V3(ax[0]) + "," + V3(ax[1]) + "," + V3(ax[2]) + "]"
+                + ",\"y_axis\":[" + V3(ay[0]) + "," + V3(ay[1]) + "," + V3(ay[2]) + "]"
+                + ",\"z_axis\":[" + V3(az[0]) + "," + V3(az[1]) + "," + V3(az[2]) + "]"
+                + ",\"visible\":" + (wcs.Visibility ? "true" : "false")
+                + ",\"message\":\"WCS origin=(" + V3(org[0]) + "," + V3(org[1]) + "," + V3(org[2])
+                + ") z_axis=(" + V3(az[0]) + "," + V3(az[1]) + "," + V3(az[2]) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("get_wcs failed: " + e.Message);
+        }
+    }
+
+    // nx_set_wcs o <ox> <oy> <oz>                    - translate, keep orientation
+    // nx_set_wcs om <o..> <xx xy xz yx yy yz zx zy zz> - origin + full 3x3 (rows
+    //           = axes, right-handed orthonormal; rounded input tolerated to 1e-4)
+    // nx_set_wcs oz <o..> <zx zy zz>                 - origin + Z axis (x/y derived
+    //           via stable up-vector Gram-Schmidt, same recipe as datum plane pn)
+    // nx_set_wcs plane PLANE_<n>                     - onto a registered datum plane
+    // nx_set_wcs axis AXIS_<n> <ox> <oy> <oz>        - Z along a registered datum
+    //           axis at the given origin (turning / 4-axis setup)
+    // nx_set_wcs reset                               - back to the absolute CSYS
+    private static string SetWcs(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_set_wcs o <ox> <oy> <oz>"
+                + " | nx_set_wcs om <o..> <xx xy xz yx yy yz zx zy zz>"
+                + " | nx_set_wcs oz <o..> <zx zy zz>"
+                + " | nx_set_wcs plane PLANE_<n>"
+                + " | nx_set_wcs axis AXIS_<n> <ox> <oy> <oz>"
+                + " | nx_set_wcs reset");
+        try
+        {
+            string mode = parts[1].Trim().ToLowerInvariant();
+            double[] org = new double[] { 0.0, 0.0, 0.0 };
+            double[] ax, ay, az;
+            double tol = 1e-6;  // we computed the frame ourselves (o/oz/axis/plane/reset)
+
+            if (mode == "reset")
+            {
+                ax = new double[] { 1.0, 0.0, 0.0 };
+                ay = new double[] { 0.0, 1.0, 0.0 };
+                az = new double[] { 0.0, 0.0, 1.0 };
+            }
+            else if (mode == "o")
+            {
+                org = new double[3];
+                if (parts.Length < 5 || !TryNum3(parts, 2, org))
+                    return ErrJson("o form needs 3 numbers: nx_set_wcs o <ox> <oy> <oz>");
+                double[] oKeep;  // keep current orientation
+                string err = ReadWcsFrame(out oKeep, out ax, out ay, out az);
+                if (err != null) return ErrJson(err);
+            }
+            else if (mode == "om")
+            {
+                org = new double[3];
+                if (parts.Length < 14 || !TryNum3(parts, 2, org)
+                    || !TryNum9Axes(parts, 5, out ax, out ay, out az))
+                    return ErrJson("om form needs 12 numbers: nx_set_wcs om"
+                        + " <ox> <oy> <oz> <xx> <xy> <xz> <yx> <yy> <yz> <zx> <zy> <zz>");
+                // caller-supplied matrix: validate orthonormal right-handed
+                // before touching NX (rounded input tolerated to 1e-4)
+                tol = 1e-4;
+                double la = Len3(ax), lb = Len3(ay), lc = Len3(az);
+                if (la < 1e-9 || lb < 1e-9 || lc < 1e-9)
+                    return ErrJson("om matrix has a degenerate axis (lengths "
+                        + la.ToString("G3", CultureInfo.InvariantCulture) + "/"
+                        + lb.ToString("G3", CultureInfo.InvariantCulture) + "/"
+                        + lc.ToString("G3", CultureInfo.InvariantCulture) + ")");
+                for (int i = 0; i < 3; i++) { ax[i] /= la; ay[i] /= lb; az[i] /= lc; }
+                double dxy = Math.Abs(Dot3(ax, ay));
+                double dxz = Math.Abs(Dot3(ax, az));
+                double dyz = Math.Abs(Dot3(ay, az));
+                if (dxy > tol || dxz > tol || dyz > tol)
+                    return ErrJson("om matrix axes are not orthogonal (|x.y|="
+                        + dxy.ToString("G3", CultureInfo.InvariantCulture)
+                        + " |x.z|=" + dxz.ToString("G3", CultureInfo.InvariantCulture)
+                        + " |y.z|=" + dyz.ToString("G3", CultureInfo.InvariantCulture) + ")");
+                double det = Dot3(ax, Cross(ay, az));
+                if (Math.Abs(det - 1.0) > 1e-4)
+                    return ErrJson("om matrix must be right-handed (det="
+                        + det.ToString("G6", CultureInfo.InvariantCulture) + ")");
+            }
+            else if (mode == "oz")
+            {
+                org = new double[3];
+                double[] z = new double[3];
+                if (parts.Length < 8 || !TryNum3(parts, 2, org) || !TryNum3(parts, 5, z))
+                    return ErrJson("oz form needs 6 numbers:"
+                        + " nx_set_wcs oz <ox> <oy> <oz> <zx> <zy> <zz>");
+                double zl = Len3(z);
+                if (zl < 1e-9)
+                    return ErrJson("z axis is degenerate (length "
+                        + zl.ToString("E2", CultureInfo.InvariantCulture) + ")");
+                for (int i = 0; i < 3; i++) z[i] /= zl;
+                // stable up-vector Gram-Schmidt (same recipe as datum plane pn)
+                double[] up = Math.Abs(z[2]) > 0.9
+                    ? new double[] { 0.0, 1.0, 0.0 } : new double[] { 0.0, 0.0, 1.0 };
+                ax = Cross(up, z);
+                double xl = Len3(ax);
+                if (xl < 1e-9) return ErrJson("x axis derivation failed");
+                for (int i = 0; i < 3; i++) ax[i] /= xl;
+                ay = Cross(z, ax);
+                az = z;
+            }
+            else if (mode == "plane")
+            {
+                if (parts.Length < 3)
+                    return ErrJson("plane form needs a PLANE_<n> id:"
+                        + " nx_set_wcs plane PLANE_<n>");
+                string pid = parts[2].Trim().ToUpperInvariant();
+                PlaneFrame pf;
+                if (!_planeFrames.TryGetValue(pid, out pf))
+                {
+                    string known = _planeFrames.Count > 0
+                        ? " (registered planes: " + string.Join(", ", new List<string>(_planeFrames.Keys).ToArray()) + ")"
+                        : " (no planes registered this session - create one with nx_create_datum_plane)";
+                    return ErrJson("unknown plane " + pid + known);
+                }
+                org = new double[] { pf.O[0], pf.O[1], pf.O[2] };
+                ax = new double[] { pf.X[0], pf.X[1], pf.X[2] };
+                ay = new double[] { pf.Y[0], pf.Y[1], pf.Y[2] };
+                az = new double[] { pf.Z[0], pf.Z[1], pf.Z[2] };
+            }
+            else if (mode == "axis")
+            {
+                if (parts.Length < 6)
+                    return ErrJson("axis form needs an AXIS_<n> id and an origin:"
+                        + " nx_set_wcs axis AXIS_<n> <ox> <oy> <oz>");
+                string aid = parts[2].Trim().ToUpperInvariant();
+                DatumAxis da;
+                if (!_axes.TryGetValue(aid, out da))
+                {
+                    string known = _axes.Count > 0
+                        ? " (registered axes: " + string.Join(", ", new List<string>(_axes.Keys).ToArray()) + ")"
+                        : " (no axes registered this session - create one with nx_create_datum_axis)";
+                    return ErrJson("unknown axis " + aid + known);
+                }
+                org = new double[3];
+                if (!TryNum3(parts, 3, org))
+                    return ErrJson("axis form needs an origin:"
+                        + " nx_set_wcs axis AXIS_<n> <ox> <oy> <oz>");
+                Vector3d d = da.Direction;
+                double[] z = UnitVec(d.X, d.Y, d.Z);
+                if (z == null)
+                    return ErrJson("datum axis reports a degenerate direction");
+                double[] up = Math.Abs(z[2]) > 0.9
+                    ? new double[] { 0.0, 1.0, 0.0 } : new double[] { 0.0, 0.0, 1.0 };
+                ax = Cross(up, z);
+                double xl = Len3(ax);
+                if (xl < 1e-9) return ErrJson("x axis derivation failed");
+                for (int i = 0; i < 3; i++) ax[i] /= xl;
+                ay = Cross(z, ax);
+                az = z;
+            }
+            else
+            {
+                return ErrJson("mode must be o, om, oz, plane, axis or reset: " + parts[1]);
+            }
+
+            _part.WCS.SetOriginAndMatrix(
+                new Point3d(org[0], org[1], org[2]), MatrixFromAxes(ax, ay, az));
+
+            string verr = VerifyWcsLanded(org, ax, ay, az, tol);
+            if (verr != null) return ErrJson(verr);
+
+            return "{\"ok\":true,\"mode\":\"" + Esc(mode) + "\""
+                + ",\"origin\":[" + V3(org[0]) + "," + V3(org[1]) + "," + V3(org[2]) + "]"
+                + ",\"x_axis\":[" + V3(ax[0]) + "," + V3(ax[1]) + "," + V3(ax[2]) + "]"
+                + ",\"y_axis\":[" + V3(ay[0]) + "," + V3(ay[1]) + "," + V3(ay[2]) + "]"
+                + ",\"z_axis\":[" + V3(az[0]) + "," + V3(az[1]) + "," + V3(az[2]) + "]"
+                + ",\"message\":\"WCS set (" + Esc(mode) + ")"
+                + " origin=(" + V3(org[0]) + "," + V3(org[1]) + "," + V3(org[2]) + ")"
+                + " z_axis=(" + V3(az[0]) + "," + V3(az[1]) + "," + V3(az[2]) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("set_wcs failed: " + e.Message);
+        }
+    }
+
+    private static double[] UnitVec(double x, double y, double z)
+    {
+        double l = Math.Sqrt(x * x + y * y + z * z);
+        if (l < 1e-12) return null;
+        return new double[] { x / l, y / l, z / l };
+    }
+
+    // nx_map_point a2w|w2a <x> <y> <z> - UF_CSYS_map_point between the absolute
+    // CSYS of the displayed part and its WCS (对刀点换算: 模型绝对坐标与工序
+    // WCS 坐标互转). Constants from uf_csys.h: UF_CSYS_ROOT_COORDS=1 (ABS of
+    // the displayed part), UF_CSYS_ROOT_WCS_COORDS=3 (WCS of the displayed
+    // part). Self-verified by mapping the result back - the round trip must
+    // reproduce the input within 1e-9.
+    private static string MapPointCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 5)
+            return ErrJson("usage: nx_map_point a2w|w2a <x> <y> <z>");
+        try
+        {
+            string mode = parts[1].Trim().ToLowerInvariant();
+            if (mode != "a2w" && mode != "w2a")
+                return ErrJson("mode must be a2w (absolute->WCS) or w2a (WCS->absolute): "
+                    + parts[1]);
+            double[] pt = new double[3];
+            if (!TryNum3(parts, 2, pt))
+                return ErrJson("point needs 3 numbers: nx_map_point " + mode + " <x> <y> <z>");
+            const int ufCsysRoot = 1;      // UF_CSYS_ROOT_COORDS (uf_csys.h)
+            const int ufCsysRootWcs = 3;   // UF_CSYS_ROOT_WCS_COORDS
+            int from = mode == "a2w" ? ufCsysRoot : ufCsysRootWcs;
+            int to = mode == "a2w" ? ufCsysRootWcs : ufCsysRoot;
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            // .NET wrapper: output arrays are [Out]-attributed by-value arrays -
+            // pass preallocated buffers, NOT out parameters (same convention as
+            // Modl.AskBoundingBox)
+            double[] mapped = new double[3];
+            uf.Csys.MapPoint(from, pt, to, mapped);
+            double[] back = new double[3];
+            uf.Csys.MapPoint(to, mapped, from, back);
+            double rtErr = 0.0;
+            for (int i = 0; i < 3; i++)
+                rtErr = Math.Max(rtErr, Math.Abs(back[i] - pt[i]));
+            if (rtErr > 1e-9)
+                return ErrJson("map_point round-trip failed (err "
+                    + rtErr.ToString("G3", CultureInfo.InvariantCulture) + ")");
+            double[] abs = mode == "a2w" ? pt : mapped;
+            double[] wcs = mode == "a2w" ? mapped : pt;
+            return "{\"ok\":true,\"mode\":\"" + Esc(mode) + "\""
+                + ",\"abs\":[" + V3(abs[0]) + "," + V3(abs[1]) + "," + V3(abs[2]) + "]"
+                + ",\"wcs\":[" + V3(wcs[0]) + "," + V3(wcs[1]) + "," + V3(wcs[2]) + "]"
+                + ",\"message\":\"map_point " + Esc(mode)
+                + " abs=(" + V3(abs[0]) + "," + V3(abs[1]) + "," + V3(abs[2]) + ")"
+                + " wcs=(" + V3(wcs[0]) + "," + V3(wcs[1]) + "," + V3(wcs[2]) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("map_point failed: " + e.Message);
         }
     }
 

@@ -1398,3 +1398,104 @@ def test_mirror_wire_format_planes():
         _command("nx_mirror", {"body_id": "BODY_1", "plane": "PLANE_3", "offset": -2.5})
         == "nx_mirror BODY_1 PLANE_3 -2.5"
     )
+
+
+# ---- work coordinate system (工作坐标系：工序坐标系/对刀点) -------------------
+
+
+def test_get_wcs_wire_format():
+    assert _command("nx_get_wcs", {}) == "nx_get_wcs"
+
+
+def test_set_wcs_wire_format_all_modes():
+    o = {"x": 10.0, "y": 5.0, "z": 20.0}
+    assert _command("nx_set_wcs", {"mode": "reset"}) == "nx_set_wcs reset"
+    assert (
+        _command("nx_set_wcs", {"mode": "o", "origin": o})
+        == "nx_set_wcs o 10 5 20"
+    )
+    assert (
+        _command("nx_set_wcs", {"mode": "om", "origin": o, "matrix": {
+            "xx": 1, "xy": 0, "xz": 0, "yx": 0, "yy": 1, "yz": 0,
+            "zx": 0, "zy": 0, "zz": 1}})
+        == "nx_set_wcs om 10 5 20 1 0 0 0 1 0 0 0 1"
+    )
+    assert (
+        _command("nx_set_wcs", {"mode": "oz", "origin": o,
+                                "zaxis": {"x": 1.0, "y": 1.0, "z": 0.0}})
+        == "nx_set_wcs oz 10 5 20 1 1 0"
+    )
+    assert (
+        _command("nx_set_wcs", {"mode": "plane", "plane_id": "PLANE_3"})
+        == "nx_set_wcs plane PLANE_3"
+    )
+    assert (
+        _command("nx_set_wcs", {"mode": "axis", "axis_id": "AXIS_2",
+                                "origin": o})
+        == "nx_set_wcs axis AXIS_2 10 5 20"
+    )
+
+
+def test_map_point_wire_format():
+    assert (
+        _command("nx_map_point",
+                 {"mode": "a2w", "point": {"x": 1.5, "y": -2.0, "z": 3.25}})
+        == "nx_map_point a2w 1.5 -2 3.25"
+    )
+
+
+def test_wcs_adapt_readback():
+    from nx_mcp.contracts import MapPointResult, WcsFrameResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_get_wcs",
+        {},
+        {
+            "ok": True,
+            "origin": [10.0, 5.0, 20.0],
+            "x_axis": [1.0, 0.0, 0.0],
+            "y_axis": [0.0, 1.0, 0.0],
+            "z_axis": [0.0, 0.0, 1.0],
+            "visible": True,
+            "message": "WCS origin=(10,5,20)",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["mode"] == "get"
+    assert adapted["z_axis"] == [0.0, 0.0, 1.0]
+    assert adapted["visible"] is True
+    WcsFrameResult(**adapted)
+
+    adapted = _adapt(
+        "nx_set_wcs",
+        {"mode": "oz", "origin": {"x": 10, "y": 5, "z": 20},
+         "zaxis": {"x": 1, "y": 1, "z": 0}},
+        {
+            "ok": True,
+            "mode": "oz",
+            "origin": [10.0, 5.0, 20.0],
+            "x_axis": [0.7071067811865476, -0.7071067811865476, 0.0],
+            "y_axis": [0.0, 0.0, 1.0],
+            "z_axis": [0.7071067811865476, 0.7071067811865476, 0.0],
+            "visible": True,
+            "message": "WCS set (oz)",
+        },
+    )
+    assert adapted["mode"] == "oz"
+    WcsFrameResult(**adapted)
+
+    adapted = _adapt(
+        "nx_map_point",
+        {"mode": "a2w", "point": {"x": 10, "y": 5, "z": 20}},
+        {
+            "ok": True,
+            "mode": "a2w",
+            "abs": [10.0, 5.0, 20.0],
+            "wcs": [0.0, 0.0, 0.0],
+            "message": "map_point a2w",
+        },
+    )
+    assert adapted["abs"] == [10.0, 5.0, 20.0]
+    assert adapted["wcs"] == [0.0, 0.0, 0.0]
+    MapPointResult(**adapted)

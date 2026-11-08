@@ -657,3 +657,147 @@ async def test_datum_axis_rejects_unknown_mode_at_schema():
 
     assert result.is_error
     assert bridge.calls == []
+
+
+# ---- work coordinate system (2026-11-09 第十班：工序坐标系/对刀点) ------------
+
+
+def _wcs_bridge_response(mode: str = "oz") -> dict:
+    return {
+        "status": "success",
+        "mode": mode,
+        "origin": [10.0, 5.0, 20.0],
+        "x_axis": [0.7071067811865476, -0.7071067811865476, 0.0],
+        "y_axis": [0.0, 0.0, 1.0],
+        "z_axis": [0.7071067811865476, 0.7071067811865476, 0.0],
+        "visible": True,
+        "message": "WCS set (%s)" % mode,
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_wcs_calls_bridge():
+    bridge = RecordingBridge(_wcs_bridge_response("get"))
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_get_wcs", {})
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_get_wcs", {})]
+    assert result.structured_content["z_axis"][2] == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,params",
+    [
+        ("o", {"origin": {"x": 10, "y": 5, "z": 20}}),
+        ("om", {"origin": {"x": 10, "y": 5, "z": 20},
+                "matrix": {"xx": 1, "xy": 0, "xz": 0, "yx": 0, "yy": 1, "yz": 0,
+                           "zx": 0, "zy": 0, "zz": 1}}),
+        ("oz", {"origin": {"x": 10, "y": 5, "z": 20},
+                "zaxis": {"x": 1, "y": 1, "z": 0}}),
+        ("plane", {"plane_id": "PLANE_3"}),
+        ("axis", {"axis_id": "AXIS_2", "origin": {"x": 10, "y": 5, "z": 20}}),
+        ("reset", {}),
+    ],
+)
+async def test_set_wcs_all_modes_pass_through(mode, params):
+    bridge = RecordingBridge(_wcs_bridge_response(mode))
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_wcs", {"mode": mode, **params})
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_set_wcs", {"mode": mode, **params})]
+    assert result.structured_content["mode"] == mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"mode": "o"},
+        {"mode": "o", "origin": {"x": 10, "y": 5}},
+        {"mode": "om", "origin": {"x": 10, "y": 5, "z": 20}},
+        {"mode": "om", "origin": {"x": 10, "y": 5, "z": 20},
+         "matrix": {"xx": 1, "yy": 1, "zz": 1}},
+        {"mode": "oz", "origin": {"x": 10, "y": 5, "z": 20}},
+        {"mode": "oz", "origin": {"x": 10, "y": 5, "z": 20}, "zaxis": {}},
+        {"mode": "plane"},
+        {"mode": "plane", "plane_id": ""},
+        {"mode": "axis", "origin": {"x": 10, "y": 5, "z": 20}},
+        {"mode": "axis", "axis_id": ""},
+        {"mode": "axis", "axis_id": "AXIS_2", "origin": {"x": 10, "z": 20}},
+    ],
+)
+async def test_set_wcs_rejects_incomplete_params_before_bridge(params):
+    bridge = RecordingBridge(_wcs_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_set_wcs", params)
+
+    assert result.is_error
+    assert "NX_BAD_WCS_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_set_wcs_rejects_unknown_mode_at_schema():
+    # mode is a Literal - unknown modes never reach the tool body
+    bridge = RecordingBridge(_wcs_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_wcs", {"mode": "flip", "origin": {"x": 0, "y": 0, "z": 0}})
+
+    assert result.is_error
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"mode": "a2w", "point": {"x": 1, "y": 2}},
+        {"mode": "a2w", "point": {}},
+        {"mode": "w2a", "point": {"x": 1, "z": 3}},
+    ],
+)
+async def test_map_point_rejects_incomplete_params_before_bridge(params):
+    bridge = RecordingBridge({"status": "success", "mode": "a2w",
+                              "abs": [0.0, 0.0, 0.0], "wcs": [0.0, 0.0, 0.0],
+                              "message": ""})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_map_point", params)
+
+    assert result.is_error
+    assert "NX_BAD_WCS_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_map_point_passes_point_through():
+    bridge = RecordingBridge({"status": "success", "mode": "a2w",
+                              "abs": [10.0, 5.0, 20.0], "wcs": [0.0, 0.0, 0.0],
+                              "message": "map_point a2w"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_map_point",
+            {"mode": "a2w", "point": {"x": 10, "y": 5, "z": 20}},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_map_point", {"mode": "a2w", "point": {"x": 10, "y": 5, "z": 20}})
+    ]
+    assert result.structured_content["wcs"] == [0.0, 0.0, 0.0]

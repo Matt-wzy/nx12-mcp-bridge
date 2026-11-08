@@ -175,6 +175,37 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
                 _fmt(float(d["x"])), _fmt(float(d["y"])), _fmt(float(d["z"])),
             ]
         return " ".join(tokens)
+    # ---- work coordinate system (工作坐标系：工序坐标系/对刀点) ---------------
+    if method == "nx_get_wcs":
+        return "nx_get_wcs"
+    if method == "nx_set_wcs":
+        mode = str(params["mode"])
+        if mode == "reset":
+            return "nx_set_wcs reset"
+        if mode == "plane":
+            return "nx_set_wcs plane " + str(params["plane_id"])
+        o = params["origin"]
+        org = [_fmt(float(o["x"])), _fmt(float(o["y"])), _fmt(float(o["z"]))]
+        if mode == "o":
+            return " ".join(["nx_set_wcs", "o"] + org)
+        if mode == "om":
+            m = params["matrix"]
+            mat = [_fmt(float(m[k])) for k in
+                   ("xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz")]
+            return " ".join(["nx_set_wcs", "om"] + org + mat)
+        if mode == "oz":
+            z = params["zaxis"]
+            return " ".join(["nx_set_wcs", "oz"] + org
+                            + [_fmt(float(z["x"])), _fmt(float(z["y"])), _fmt(float(z["z"]))])
+        if mode == "axis":
+            return " ".join(["nx_set_wcs", "axis", str(params["axis_id"])] + org)
+        return " ".join(["nx_set_wcs", mode])  # unknown mode fails in certified
+    if method == "nx_map_point":
+        p = params["point"]
+        return " ".join([
+            "nx_map_point", str(params["mode"]),
+            _fmt(float(p["x"])), _fmt(float(p["y"])), _fmt(float(p["z"])),
+        ])
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1207,6 +1238,36 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "mode": str(resp.get("mode", "")),
             "origin": [float(v) for v in resp.get("origin") or []],
             "direction": [float(v) for v in resp.get("direction") or []],
+            "message": msg,
+        }
+    if method == "nx_get_wcs":
+        return {
+            "status": "success",
+            "mode": "get",
+            "origin": [float(v) for v in resp.get("origin") or []],
+            "x_axis": [float(v) for v in resp.get("x_axis") or []],
+            "y_axis": [float(v) for v in resp.get("y_axis") or []],
+            "z_axis": [float(v) for v in resp.get("z_axis") or []],
+            "visible": bool(resp.get("visible", True)),
+            "message": msg,
+        }
+    if method == "nx_set_wcs":
+        return {
+            "status": "success",
+            "mode": str(resp.get("mode", "")),
+            "origin": [float(v) for v in resp.get("origin") or []],
+            "x_axis": [float(v) for v in resp.get("x_axis") or []],
+            "y_axis": [float(v) for v in resp.get("y_axis") or []],
+            "z_axis": [float(v) for v in resp.get("z_axis") or []],
+            "visible": bool(resp.get("visible", True)),
+            "message": msg,
+        }
+    if method == "nx_map_point":
+        return {
+            "status": "success",
+            "mode": str(resp.get("mode", "")),
+            "abs": [float(v) for v in resp.get("abs") or []],
+            "wcs": [float(v) for v in resp.get("wcs") or []],
             "message": msg,
         }
     if method == "nx_extrude":
