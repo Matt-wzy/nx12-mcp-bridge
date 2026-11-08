@@ -127,6 +127,21 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if params.get("reset"):
             tokens.append("reset=1")
         return " ".join(tokens)
+    # ---- layer management (图层管理：毛坯层/成品层显示切换) -------------------
+    if method == "nx_set_layer":
+        return "nx_set_layer %s %d" % (
+            str(params.get("body_id", "")),
+            int(params.get("layer", 0)),
+        )
+    if method == "nx_list_layers":
+        return "nx_list_layers"
+    if method == "nx_set_layer_status":
+        # status arrives as the UF_LAYER integer 1..4 (name resolution with
+        # zh/EN aliases happens in certified._layer_status_int)
+        return "nx_set_layer_status %d %d" % (
+            int(params.get("layer", 0)),
+            int(params.get("status", 0)),
+        )
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1072,6 +1087,71 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "mode": str(resp.get("mode", "")),
             "count": int(resp.get("count", len(targets))),
             "targets": targets,
+            "message": msg,
+        }
+    if method == "nx_set_layer":
+        targets = []
+        for t in resp.get("targets") or []:
+            if isinstance(t, dict):
+                targets.append(
+                    {
+                        "body_id": str(t.get("body_id", "")),
+                        "name": str(t.get("name", "")),
+                        "tag": int(t.get("tag", 0)),
+                        "before": int(t.get("before", -1)),
+                        "after": int(t.get("after", -1)),
+                        "changed": bool(t.get("changed", False)),
+                    }
+                )
+        return {
+            "status": "success",
+            "layer": int(resp.get("layer", 0)),
+            "mode": str(resp.get("mode", "")),
+            "count": int(resp.get("count", len(targets))),
+            "target_layer_status": int(resp.get("target_layer_status", 0)),
+            "target_layer_status_name": str(resp.get("target_layer_status_name", "")),
+            "note": str(resp.get("note", "")),
+            "targets": targets,
+            "message": msg,
+        }
+    if method == "nx_list_layers":
+        rows = []
+        for r in resp.get("rows") or []:
+            if isinstance(r, dict):
+                bodies = []
+                for b in r.get("bodies") or []:
+                    if isinstance(b, dict):
+                        bodies.append(
+                            {
+                                "body_id": str(b.get("body_id", "")),
+                                "name": str(b.get("name", "")),
+                                "tag": int(b.get("tag", 0)),
+                            }
+                        )
+                rows.append(
+                    {
+                        "layer": int(r.get("layer", 0)),
+                        "status": int(r.get("status", 0)),
+                        "status_name": str(r.get("status_name", "")),
+                        "count": int(r.get("count", len(bodies))),
+                        "bodies": bodies,
+                    }
+                )
+        return {
+            "status": "success",
+            "work_layer": int(resp.get("work_layer", 0)),
+            "row_count": int(resp.get("row_count", len(rows))),
+            "rows": rows,
+            "message": msg,
+        }
+    if method == "nx_set_layer_status":
+        return {
+            "status": "success",
+            "layer": int(resp.get("layer", 0)),
+            "layer_status": int(resp.get("layer_status", 0)),
+            "layer_status_name": str(resp.get("layer_status_name", "")),
+            "before": int(resp.get("before", -1)),
+            "work_layer": int(resp.get("work_layer", 0)),
             "message": msg,
         }
     if method == "nx_extrude":

@@ -95,6 +95,16 @@
 //                                     体级/面级 UF_OBJ_set_color，面回读 before/after；
 //                                     reset=1 面恢复继承体色。工艺可视化：
 //                                     加工面/夹持面着色 + 截图入工序卡)
+//   nx_set_layer <body_id|all> <layer>     (把实体移到图层 1..256（毛坯层/成品层
+//                                           分层管理）；body_id=会话注册 id 或
+//                                           all=全部实体；逐体 before/after 回读)
+//   nx_list_layers                         (图层清单：工作层 + 各层状态
+//                                           (1=工作 2=可选 3=仅可见 4=不可见)
+//                                           + 实体按层分桶，只列有内容/非默认层)
+//   nx_set_layer_status <layer> <1..4>     (整层显示控制：4=隐藏/2=可选——毛坯层
+//                                           与成品层显示切换的原语；1=设为工作层
+//                                           (UF 语义：原工作层自动降为可选)；
+//                                           状态名在 Python 侧映射，Loader 只收 1..4)
 //   nx_create_stock <box|cyl> [body_id] [allow=a] [axis=x|y|z] [dia=d] [len=l] [ra=r] [aa=r]
 //                                    (毛坯生成：包络体 bbox 加工余量 box=长方体/cyl=圆柱
 //                                     棒料（径向盖 bbox 对角线，dia= 可传标准棒料直径），
@@ -502,6 +512,12 @@ public static class NX_MCP_Loader
                 return FaceProvenance(parts);
             case "nx_set_color":
                 return SetColor(parts);
+            case "nx_set_layer":
+                return SetLayer(parts);
+            case "nx_list_layers":
+                return ListLayersCmd(parts);
+            case "nx_set_layer_status":
+                return SetLayerStatus(parts);
             case "nx_probe_uisel":
                 return ProbeUiSelection();
             case "nx_read_sketch":
@@ -4703,6 +4719,272 @@ public static class NX_MCP_Loader
         {
             return ErrJson("set_color failed: " + e.Message);
         }
+    }
+
+    // nx_set_layer <body_id|all> <layer>
+    // Process layer management (毛坯层/成品层): move solid bodies to a layer
+    // (1..256) so stock/finished visibility can be toggled per layer via
+    // nx_set_layer_status. Targets: a registered body id (BODY_<n>, created
+    // in-session) or the literal "all" = every solid body in the work part
+    // (covers opened parts whose bodies were never registered). Write tool,
+    // so no silent "first body" fallback on a typo'd id - same discipline as
+    // nx_set_color. Route: UF Obj.SetLayerAllowHidden (plain UF_OBJ_set_layer
+    // refuses hidden/blanked objects; this accepts both). Every target echoes
+    // before/after via UF Obj.AskDisplayProperties (the same DispProps route
+    // the nx_set_color color echo uses) - a move that did not take is an
+    // error, not a success. The response also echoes the TARGET layer's
+    // status: NX does not unblank on move, so "moved to hidden layer" carries
+    // an explicit note instead of the body silently vanishing from view.
+    private static string SetLayer(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_set_layer <body_id|all> <layer>");
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            int layer;
+            if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out layer)
+                || layer < 1 || layer > 256)
+                return ErrJson("layer must be an integer 1..256: " + parts[2]);
+
+            var targets = new List<Body>();
+            var ids = new List<string>();
+            bool all = parts[1].Trim().ToLowerInvariant() == "all";
+            if (all)
+            {
+                foreach (Body b in _part.Bodies)
+                {
+                    if (!b.IsSolidBody) continue;
+                    targets.Add(b);
+                    string id = "";
+                    foreach (var kv in _bodies) if (kv.Value.Tag == b.Tag) { id = kv.Key; break; }
+                    ids.Add(id);
+                }
+                if (targets.Count == 0)
+                    return ErrJson("no solid body in work part (nothing to move)");
+            }
+            else
+            {
+                string who = parts[1].Trim();
+                Body body;
+                if (!_bodies.TryGetValue(who, out body))
+                    return ErrJson("unknown body id: " + who
+                        + " (not registered; use a BODY_<n> id from this session or \"all\")");
+                targets.Add(body);
+                ids.Add(who);
+            }
+
+            var sb = new StringBuilder();
+            int changed = 0;
+            // target-layer status echo: moving to a HIDDEN layer makes the
+            // bodies invisible (NX semantics - move does not unblank), so the
+            // response names the state and the note says how to show it
+            int tgtStatus = 2;
+            try { uf.Layer.AskStatus(layer, out tgtStatus); } catch { }
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (i > 0) sb.Append(",");
+                NXOpen.UF.UFObj.DispProps before, after;
+                uf.Obj.AskDisplayProperties(targets[i].Tag, out before);
+                uf.Obj.SetLayerAllowHidden(targets[i].Tag, layer);
+                uf.Obj.AskDisplayProperties(targets[i].Tag, out after);
+                bool ok = after.layer == layer;
+                if (ok) changed++;
+                sb.Append("{\"body_id\":\"").Append(Esc(ids[i]))
+                  .Append("\",\"name\":\"").Append(Esc(DisplayName(targets[i])))
+                  .Append("\",\"tag\":").Append(targets[i].Tag)
+                  .Append(",\"before\":").Append(before.layer)
+                  .Append(",\"after\":").Append(after.layer)
+                  .Append(",\"changed\":").Append(ok ? "true" : "false")
+                  .Append("}");
+            }
+            if (changed == 0)
+                return ErrJson("no target moved (read-back mismatch); targets: " + sb.ToString());
+            string note = tgtStatus == 4
+                ? "layer " + layer + " is hidden - bodies moved but INVISIBLE;"
+                  + " nx_set_layer_status " + layer + " selectable to show them"
+                : "";
+            return "{\"ok\":true,\"layer\":" + layer
+                + ",\"mode\":\"" + (all ? "all" : "body") + "\""
+                + ",\"count\":" + changed
+                + ",\"target_layer_status\":" + tgtStatus
+                + ",\"target_layer_status_name\":\"" + LayerStatusName(tgtStatus) + "\""
+                + ",\"note\":\"" + Esc(note) + "\""
+                + ",\"targets\":[" + sb.ToString() + "]"
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("set_layer failed: " + e.Message);
+        }
+    }
+
+    // nx_list_layers
+    // Layer inventory for the 毛坯层/成品层 workflow: work layer, per-layer
+    // status and solid-body bucketing. Status = the UF_LAYER status integers
+    // (1=work 2=selectable(active) 3=reference(visible-only) 4=hidden(blank));
+    // names are resolved here in English only (source compiles under ANSI) -
+    // the bilingual display names live Python-side. Body layers read through
+    // UF Obj.AskDisplayProperties, the same route the write tools echo with,
+    // so list and set cannot disagree. Row filter (live evidence, fresh zh
+    // NX12 part: layers 2..256 are BORN hidden(4), not selectable): skip only
+    // layers that are empty AND hidden - they carry zero information. Empty
+    // layers in an active state (work/selectable/reference) still show, so an
+    // unblank-then-empty layer remains visible in the inventory.
+    private static string ListLayersCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            int work = 0;
+            try { uf.Layer.AskWorkLayer(out work); } catch { }
+
+            var byLayer = new SortedDictionary<int, List<Body>>();
+            foreach (Body b in _part.Bodies)
+            {
+                if (!b.IsSolidBody) continue;
+                NXOpen.UF.UFObj.DispProps dp;
+                try { uf.Obj.AskDisplayProperties(b.Tag, out dp); }
+                catch { continue; }
+                List<Body> bucket;
+                if (!byLayer.TryGetValue(dp.layer, out bucket))
+                {
+                    bucket = new List<Body>();
+                    byLayer[dp.layer] = bucket;
+                }
+                bucket.Add(b);
+            }
+
+            var rows = new StringBuilder();
+            int rowCount = 0;
+            for (int l = 1; l <= 256; l++)
+            {
+                List<Body> bucket;
+                byLayer.TryGetValue(l, out bucket);
+                int nb = bucket == null ? 0 : bucket.Count;
+                int st = 2;
+                try { uf.Layer.AskStatus(l, out st); } catch { }
+                // empty + hidden = no objects, nothing displayable: skip
+                // (fresh NX12 parts are born with layers 2..256 hidden)
+                if (nb == 0 && st == 4) continue;
+                if (rowCount > 0) rows.Append(",");
+                rowCount++;
+                rows.Append("{\"layer\":").Append(l)
+                  .Append(",\"status\":").Append(st)
+                  .Append(",\"status_name\":\"").Append(LayerStatusName(st)).Append("\"")
+                  .Append(",\"count\":").Append(nb)
+                  .Append(",\"bodies\":[");
+                if (bucket != null)
+                {
+                    bool first = true;
+                    foreach (Body b in bucket)
+                    {
+                        if (!first) rows.Append(",");
+                        first = false;
+                        string id = "";
+                        foreach (var kv in _bodies) if (kv.Value.Tag == b.Tag) { id = kv.Key; break; }
+                        rows.Append("{\"body_id\":\"").Append(Esc(id))
+                          .Append("\",\"name\":\"").Append(Esc(DisplayName(b)))
+                          .Append("\",\"tag\":").Append(b.Tag)
+                          .Append("}");
+                    }
+                }
+                rows.Append("]}");
+            }
+            return "{\"ok\":true,\"work_layer\":" + work
+                + ",\"row_count\":" + rowCount
+                + ",\"rows\":[" + rows.ToString() + "]"
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("list_layers failed: " + e.Message);
+        }
+    }
+
+    // nx_set_layer_status <layer> <status>
+    // Whole-layer display control - the 毛坯层/成品层 显示切换 primitive:
+    // status 4 blanks the layer (everything on it disappears), status 2
+    // brings it back. UF_LAYER_set_status semantics: status 1 makes the
+    // layer the work layer (the previous work layer drops to selectable;
+    // the .NET UF wrapper has no UF_LAYER_set_work_layer - this is the only
+    // work-layer route). NX refuses to blank the work layer, so pre-check
+    // and say so instead of relaying the raw UF error. Read-back:
+    // AskStatus before/after - a status change that did not take is an
+    // error, not a success. Status names resolve Python-side; the loader
+    // only accepts the integers 1..4.
+    private static string SetLayerStatus(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_set_layer_status <layer> <status 1..4>"
+                + " (1=work 2=selectable 3=reference 4=hidden)");
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            int layer, status;
+            if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out layer)
+                || layer < 1 || layer > 256)
+                return ErrJson("layer must be an integer 1..256: " + parts[1]);
+            if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out status)
+                || status < 1 || status > 4)
+                return ErrJson("status must be an integer 1..4"
+                    + " (1=work 2=selectable 3=reference 4=hidden): " + parts[2]);
+
+            int before, work = 0;
+            uf.Layer.AskStatus(layer, out before);
+            try { uf.Layer.AskWorkLayer(out work); } catch { }
+            if (status == 4 && (before == 1 || work == layer))
+                return ErrJson("refusing to blank the work layer " + layer
+                    + " (make another layer the work layer first,"
+                    + " then blank this one)");
+
+            uf.Layer.SetStatus(layer, status);
+            int after;
+            uf.Layer.AskStatus(layer, out after);
+            if (after != status)
+                return ErrJson("layer status did not take (read-back " + after
+                    + " != " + status + ")");
+            int newWork = work;
+            try { uf.Layer.AskWorkLayer(out newWork); } catch { }
+            return "{\"ok\":true,\"layer\":" + layer
+                + ",\"layer_status\":" + after
+                + ",\"layer_status_name\":\"" + LayerStatusName(after) + "\""
+                + ",\"before\":" + before
+                + ",\"work_layer\":" + newWork
+                + ",\"message\":\"layer " + layer + " -> " + LayerStatusName(after) + "\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("set_layer_status failed: " + e.Message);
+        }
+    }
+
+    // UF_LAYER status integers -> display name (English only here; the zh
+    // UI terms 工作的/可选/仅可见/不可见 are resolved Python-side).
+    private static string LayerStatusName(int s)
+    {
+        switch (s)
+        {
+            case 1: return "work";
+            case 2: return "selectable";
+            case 3: return "reference";
+            case 4: return "hidden";
+            default: return "status" + s;
+        }
+    }
+
+    // Display name for a body: Name if set, else JournalIdentifier (the same
+    // convention nx_list_bodies uses), never null.
+    private static string DisplayName(NXObject o)
+    {
+        string n = "";
+        try { n = o.Name; } catch { }
+        if (string.IsNullOrEmpty(n)) { try { n = o.JournalIdentifier; } catch { } }
+        return n ?? "";
     }
 
     // Reflection probe: what does this NX build expose for reading the

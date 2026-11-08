@@ -25,6 +25,7 @@ from nx_mcp.contracts import (
     FeatureSuppressResult,
     HoleListResult,
     InterferenceResult,
+    ListLayersResult,
     MassPropertiesResult,
     MeasureAngleResult,
     NXToolError,
@@ -36,6 +37,8 @@ from nx_mcp.contracts import (
     SaveAsResult,
     SelectionResult,
     SetColorResult,
+    SetLayerResult,
+    SetLayerStatusResult,
     StatusResult,
     StockResult,
     TableResult,
@@ -82,6 +85,34 @@ def _color_spec(color: str) -> str:
     if alias and alias.lower() not in spec.lower().split("|"):
         return spec + "|" + alias
     return spec
+
+
+# 图层状态中英别名 -> UF_LAYER 状态整数（Loader 源码按 ANSI 代码页编译，
+# 中文字面量只能放这边）。NX 界面用词：1=工作的 2=可选 3=仅可见 4=不可见。
+_LAYER_STATUS_ALIASES = {
+    "work": 1, "工作": 1, "工作层": 1,
+    "selectable": 2, "active": 2, "可选": 2, "可选层": 2,
+    "reference": 3, "visible_only": 3, "仅可见": 3, "仅可见层": 3,
+    "hidden": 4, "blank": 4, "不可见": 4, "不可见层": 4,
+}
+
+
+def _layer_status_int(status: str) -> int:
+    """Layer status name (EN/zh alias) or raw integer 1..4 -> UF status int."""
+    s = str(status).strip().lower()
+    if s in _LAYER_STATUS_ALIASES:
+        return _LAYER_STATUS_ALIASES[s]
+    try:
+        n = int(s)
+    except ValueError:
+        n = -1
+    if 1 <= n <= 4:
+        return n
+    raise NXToolError(
+        "NX_BAD_LAYER_STATUS",
+        "unknown layer status: %r (accepted: work/工作, selectable/可选, "
+        "reference/仅可见, hidden/不可见, or 1..4)" % status,
+    )
 
 
 # GB/T 1182 中文名 -> Loader 英文枚举名（Loader 源码按 ANSI 代码页编译，
@@ -463,6 +494,12 @@ CERTIFIED_TOOL_NAMES = {
     # 显示着色（颜色索引/颜色名；体级/面级 before/after 回读自校验；
     # 工艺可视化：加工面/夹持面着色 + 截图入工序卡，与溯源/点选组合）
     "nx_set_color",
+    # 图层管理（毛坯层/成品层显示切换：体挪层 SetLayerAllowHidden + 整层
+    # 显示控制 UF_LAYER_set_status 1..4；无 SetWorkLayer 包装，工作层切换
+    # 走 SetStatus 的 UF 语义；写工具 before/after 回读自校验）
+    "nx_set_layer",
+    "nx_list_layers",
+    "nx_set_layer_status",
     # 简单剖视图（UFUN CreateSimpleSxview 路线，工艺图纸核心刚需）
     "nx_create_section_view",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
@@ -2367,6 +2404,62 @@ def create_certified_server(
         if reset:
             params["reset"] = True
         return SetColorResult(**await call("nx_set_color", params))
+
+    @mcp.tool()
+    async def nx_set_layer(body_id: str, layer: int) -> SetLayerResult:
+        """Move a solid body to a layer (1..256) - process layer management.
+
+        body_id is a registered id (BODY_<n> from this session, e.g. from
+        nx_extrude / nx_list_bodies) or the literal "all" to move every solid
+        body in the work part (works on opened parts too). Read-back verified
+        per target (before/after layer echo) - a move that did not take is an
+        error, not a success. 毛坯/成品 分层流程: nx_create_stock -> move the
+        stock body to its own layer (e.g. 101), finished part to 10, then
+        toggle visibility per layer with nx_set_layer_status without touching
+        the model. NX does NOT unblank on move: the response echoes the target
+        layer's status and a hidden target layer adds a note (bodies moved but
+        INVISIBLE - call nx_set_layer_status <layer> selectable to show them).
+        Hidden/blanked bodies move fine (UF SetLayerAllowHidden route; plain
+        UF_OBJ_set_layer refuses hidden objects).
+        """
+        return SetLayerResult(
+            **await call("nx_set_layer", {"body_id": body_id, "layer": layer})
+        )
+
+    @mcp.tool()
+    async def nx_list_layers() -> ListLayersResult:
+        """Layer inventory: work layer + per-layer status and solid bodies.
+
+        Status uses the UF_LAYER integers echoed with names: 1=work
+        2=selectable 3=reference (visible-only) 4=hidden. Rows cover only
+        layers that carry bodies or a non-default status (selectable+empty is
+        skipped), so the payload stays compact. Bodies carry their registered
+        body_id (empty for bodies of opened parts - feed "all" to nx_set_layer
+        for those). Pair with nx_set_layer (move bodies) and nx_set_layer_status
+        (show/hide a whole layer).
+        """
+        return ListLayersResult(**await call("nx_list_layers", {}))
+
+    @mcp.tool()
+    async def nx_set_layer_status(layer: int, status: str) -> SetLayerStatusResult:
+        """Show/hide a whole layer (毛坯层/成品层 display switch primitive).
+
+        status: work(工作) / selectable(可选) / reference(仅可见) /
+        hidden(不可见) - or the raw integer 1..4. hidden blanks the layer
+        (everything on it disappears from view, e.g. the 毛坯 once the 成品 is
+        checked); selectable brings it back; work also makes the layer the
+        work layer (the previous work layer drops to selectable - the .NET UF
+        wrapper has no separate work-layer setter, UF_LAYER_set_status is the
+        only route). The work layer cannot be blanked (NX rule, rejected with
+        a hint). Read-back verified: echoes before/after status + the work
+        layer after the change.
+        """
+        return SetLayerStatusResult(
+            **await call(
+                "nx_set_layer_status",
+                {"layer": layer, "status": _layer_status_int(status)},
+            )
+        )
 
     if enable_experimental:
         from nx_mcp.experimental import add_experimental_tools

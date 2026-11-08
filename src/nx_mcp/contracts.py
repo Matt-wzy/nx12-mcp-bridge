@@ -291,6 +291,99 @@ class SetColorResult(BaseModel):
     message: str = ""
 
 
+class LayerBodyRef(BaseModel):
+    """One solid body on a layer (body_id as registered this session, if any;
+    bodies of opened parts have no registry id and carry an empty body_id)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body_id: str = ""
+    name: str = ""
+    tag: int = 0
+
+
+class LayerTarget(BaseModel):
+    """One moved body with before/after layer read-back (change verified)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body_id: str = ""
+    name: str = ""
+    tag: int = 0
+    before: int = -1
+    after: int = -1
+    changed: bool = False
+
+
+class SetLayerResult(BaseModel):
+    """Result of nx_set_layer (body -> layer move, read-back verified).
+
+    layer is the target layer 1..256; mode is "body" or "all"; every target
+    echoes before/after layer read back from NX (count counts targets whose
+    after == layer; 0 would have been a loader error). target_layer_status
+    echoes the target layer's UF status - when it is 4 (hidden) the bodies
+    moved but stay INVISIBLE (NX does not unblank on move) and note says how
+    to show them (nx_set_layer_status)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    layer: int = 0
+    mode: str = ""
+    count: int = 0
+    target_layer_status: int = 0
+    target_layer_status_name: str = ""
+    note: str = ""
+    targets: list[LayerTarget] = Field(default_factory=list)
+    message: str = ""
+
+
+class LayerRow(BaseModel):
+    """One layer in the nx_list_layers inventory (non-default layers only).
+
+    status is the UF_LAYER integer 1=work 2=selectable 3=reference 4=hidden
+    with the English status_name echo; count/bodies bucket the solid bodies
+    living on the layer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    layer: int = 0
+    status: int = 0
+    status_name: str = ""
+    count: int = 0
+    bodies: list[LayerBodyRef] = Field(default_factory=list)
+
+
+class ListLayersResult(BaseModel):
+    """Result of nx_list_layers (work layer + per-layer status/bodies)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    work_layer: int = 0
+    row_count: int = 0
+    rows: list[LayerRow] = Field(default_factory=list)
+    message: str = ""
+
+
+class SetLayerStatusResult(BaseModel):
+    """Result of nx_set_layer_status (whole-layer display state change).
+
+    layer_status is the UF_LAYER integer after the change (1=work
+    2=selectable 3=reference 4=hidden); before echoes the prior state and
+    work_layer the work layer AFTER the change (a work change moves it)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    layer: int = 0
+    layer_status: int = 0
+    layer_status_name: str = ""
+    before: int = -1
+    work_layer: int = 0
+    message: str = ""
+
+
 class ToolSuccess(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

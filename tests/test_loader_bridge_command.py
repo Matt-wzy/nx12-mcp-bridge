@@ -1098,3 +1098,167 @@ def test_save_part_as_wire_format():
         _command("nx_save_part_as", {"path": "C:/w/OP10.prt"})
         == "nx_save_part_as C:/w/OP10.prt"
     )
+
+
+# ---- layer management (图层管理：毛坯层/成品层显示切换) -----------------------
+
+
+def test_set_layer_wire_format():
+    assert (
+        _command("nx_set_layer", {"body_id": "BODY_1", "layer": 10})
+        == "nx_set_layer BODY_1 10"
+    )
+    # "all" rides the wire verbatim; loader resolves it to every solid body
+    assert (
+        _command("nx_set_layer", {"body_id": "all", "layer": 101})
+        == "nx_set_layer all 101"
+    )
+
+
+def test_set_layer_status_wire_format():
+    # status arrives as the UF_LAYER integer 1..4 (names resolve Python-side)
+    assert (
+        _command("nx_set_layer_status", {"layer": 101, "status": 4})
+        == "nx_set_layer_status 101 4"
+    )
+
+
+def test_layer_status_name_resolution():
+    import pytest
+
+    from nx_mcp.certified import _layer_status_int
+
+    # EN names
+    assert _layer_status_int("work") == 1
+    assert _layer_status_int("selectable") == 2
+    assert _layer_status_int("active") == 2
+    assert _layer_status_int("reference") == 3
+    assert _layer_status_int("hidden") == 4
+    assert _layer_status_int("blank") == 4
+    # zh UI terms (中文字面量只能放 Python 侧)
+    assert _layer_status_int("工作") == 1
+    assert _layer_status_int("可选") == 2
+    assert _layer_status_int("仅可见") == 3
+    assert _layer_status_int("不可见") == 4
+    # raw integers 1..4 pass through
+    assert _layer_status_int("3") == 3
+    # everything else is a clean tool error, not a loader round-trip
+    from nx_mcp.runtime import NXToolError
+
+    with pytest.raises(NXToolError):
+        _layer_status_int("visible")
+    with pytest.raises(NXToolError):
+        _layer_status_int("0")
+    with pytest.raises(NXToolError):
+        _layer_status_int("5")
+
+
+def test_adapt_set_layer_readback():
+    from nx_mcp.contracts import SetLayerResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_set_layer",
+        {"body_id": "BODY_1", "layer": 10},
+        {
+            "ok": True,
+            "layer": 10,
+            "mode": "body",
+            "count": 1,
+            "target_layer_status": 4,
+            "target_layer_status_name": "hidden",
+            "note": "layer 10 is hidden - bodies moved but INVISIBLE;"
+                    " nx_set_layer_status 10 selectable to show them",
+            "targets": [
+                {"body_id": "BODY_1", "name": "Block", "tag": 100,
+                 "before": 1, "after": 10, "changed": True},
+            ],
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["layer"] == 10
+    assert adapted["mode"] == "body"
+    assert adapted["count"] == 1
+    assert adapted["target_layer_status"] == 4
+    assert "INVISIBLE" in adapted["note"]
+    assert adapted["targets"][0]["changed"] is True
+    assert adapted["targets"][0]["after"] == 10
+    # the adapted dict must satisfy the MCP result contract exactly
+    SetLayerResult(**adapted)
+
+    adapted2 = _adapt(
+        "nx_set_layer",
+        {"body_id": "all", "layer": 101},
+        {
+            "ok": True,
+            "layer": 101,
+            "mode": "all",
+            "count": 2,
+            "target_layer_status": 2,
+            "target_layer_status_name": "selectable",
+            "note": "",
+            "targets": [
+                {"body_id": "", "name": "STOCK", "tag": 300,
+                 "before": 1, "after": 101, "changed": True},
+                {"body_id": "BODY_1", "name": "Block", "tag": 100,
+                 "before": 1, "after": 101, "changed": True},
+            ],
+        },
+    )
+    assert adapted2["mode"] == "all"
+    assert adapted2["note"] == ""
+    SetLayerResult(**adapted2)
+
+
+def test_adapt_list_layers_rows():
+    from nx_mcp.contracts import ListLayersResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_list_layers",
+        {},
+        {
+            "ok": True,
+            "work_layer": 1,
+            "row_count": 2,
+            "rows": [
+                {"layer": 1, "status": 2, "status_name": "selectable",
+                 "count": 1,
+                 "bodies": [{"body_id": "BODY_1", "name": "Block", "tag": 100}]},
+                {"layer": 101, "status": 4, "status_name": "hidden",
+                 "count": 1,
+                 "bodies": [{"body_id": "", "name": "STOCK", "tag": 300}]},
+            ],
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["work_layer"] == 1
+    assert adapted["row_count"] == 2
+    assert adapted["rows"][1]["status_name"] == "hidden"
+    assert adapted["rows"][0]["bodies"][0]["body_id"] == "BODY_1"
+    ListLayersResult(**adapted)
+
+
+def test_adapt_set_layer_status_readback():
+    from nx_mcp.contracts import SetLayerStatusResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_set_layer_status",
+        {"layer": 101, "status": 4},
+        {
+            "ok": True,
+            "layer": 101,
+            "layer_status": 4,
+            "layer_status_name": "hidden",
+            "before": 2,
+            "work_layer": 1,
+            "message": "layer 101 -> hidden",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["layer_status"] == 4
+    assert adapted["layer_status_name"] == "hidden"
+    assert adapted["before"] == 2
+    assert adapted["work_layer"] == 1
+    SetLayerStatusResult(**adapted)
