@@ -66,6 +66,7 @@ python runner.py build <frozen-plan.json> <out.json> [--drawing <drawing.json>] 
 python runner.py verify <executable-plan.json> --report <attempt-report.json>
                        [--drawing <drawing.json>] [--tol 0.05] [--extra review|fail]
                        [--workspace DIR] [--out verify-result.json]
+python runner.py abandon-task --workspace DIR --yes [--reason "text"]
 python runner.py test  #（等价：运行 tests/test_plan_resolution.py）
 ```
 
@@ -78,6 +79,14 @@ python runner.py test  #（等价：运行 tests/test_plan_resolution.py）
 - `verify`：run 成功后的**读回审计**（需 NX 在线）。从 executable plan 自身推导
   期望几何，经 Loader 读回实际模型并比对；不修改任何冻结契约。详见下文
   [读回校验（verify 子命令）](#读回校验verify-子命令)。
+- `abandon-task`：把卡死的工作区活动 Mode B 任务标记为 `abandoned`（终态），
+  释放被它永久阻塞的 `--new-task`（此前只能手改 `.mode-b-active-task.json`）。
+  `gate_a_blocked` / `repair_pending` / `failed` 的活动记录都会阻塞；语义已死的
+  任务永远到不了 completed。不带 `--yes` 只报告状态（exit 1）不动作；带 `--yes`
+  写入 `abandoned` + `abandoned_at_utc` + `abandon_reason`，任务清单文件保留
+  供事后审计。abandoned 任务不可被 run/validate 复活（registry 更新侧有守卫），
+  只能 `--new-task` 重开。workspace 解析：`--workspace` > runtime-config
+  `workspace_root` > `NX_MCP_WORKSPACE`，不从 cwd 猜。
 
 ### 读回校验（verify 子命令）
 

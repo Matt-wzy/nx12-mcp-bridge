@@ -113,6 +113,20 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             str(params.get("body_id", "")),
             int(params.get("face_index", 0)),
         )
+    # ---- display color control (工艺可视化：加工面/夹持面着色) ----------------
+    if method == "nx_set_color":
+        tokens = ["nx_set_color", str(params["color"]), str(params["body_id"])]
+        face_index = params.get("face_index", None)
+        if face_index is not None and int(face_index) >= 0:
+            tokens.append("face=" + str(int(face_index)))
+        faces_csv = str(params.get("faces", "") or "").strip()
+        if faces_csv:
+            tokens.append("face=" + faces_csv)
+        if params.get("all_faces"):
+            tokens.append("all_faces=1")
+        if params.get("reset"):
+            tokens.append("reset=1")
+        return " ".join(tokens)
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1033,6 +1047,31 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "owner_count": int(resp.get("owner_count", 0)),
             "made_by": owners,
             "owner_err": str(resp.get("owner_err", "")),
+            "message": msg,
+        }
+    if method == "nx_set_color":
+        targets = []
+        for t in resp.get("targets") or []:
+            if isinstance(t, dict):
+                targets.append(
+                    {
+                        "kind": str(t.get("kind", "")),
+                        "index": int(t.get("index", -1)),
+                        "tag": int(t.get("tag", 0)),
+                        "before": int(t.get("before", -1)),
+                        "after": int(t.get("after", -1)),
+                        "changed": bool(t.get("changed", False)),
+                    }
+                )
+        return {
+            "status": "success",
+            "color": int(resp.get("color", 0)),
+            "color_name": str(resp.get("color_name", "")),
+            "rgb": [float(v) for v in resp.get("rgb") or []],
+            "body_id": str(resp.get("body_id", params.get("body_id", ""))),
+            "mode": str(resp.get("mode", "")),
+            "count": int(resp.get("count", len(targets))),
+            "targets": targets,
             "message": msg,
         }
     if method == "nx_extrude":

@@ -90,6 +90,11 @@
 //   nx_export_pdf <path> [ALL|sheet]  (ALL = 全部图纸页导出到一个多页 PDF)
 //   nx_export_iges <path>             (IGES 导出，DexManager.IgesCreator 路线，
 //                                      仅供老 CAM/CMM 对接；实体 only)
+//   nx_set_color <color> <body_id> [face=0,2,5] [all_faces=1] [reset=1]
+//                                    (显示着色：颜色索引 1..216 或颜色名(查 NX 色表)；
+//                                     体级/面级 UF_OBJ_set_color，面回读 before/after；
+//                                     reset=1 面恢复继承体色。工艺可视化：
+//                                     加工面/夹持面着色 + 截图入工序卡)
 //   nx_create_stock <box|cyl> [body_id] [allow=a] [axis=x|y|z] [dia=d] [len=l] [ra=r] [aa=r]
 //                                    (毛坯生成：包络体 bbox 加工余量 box=长方体/cyl=圆柱
 //                                     棒料（径向盖 bbox 对角线，dia= 可传标准棒料直径），
@@ -495,6 +500,8 @@ public static class NX_MCP_Loader
                 return GetSelection();
             case "nx_face_provenance":
                 return FaceProvenance(parts);
+            case "nx_set_color":
+                return SetColor(parts);
             case "nx_probe_uisel":
                 return ProbeUiSelection();
             case "nx_read_sketch":
@@ -4483,6 +4490,219 @@ public static class NX_MCP_Loader
           .Append(",\"owner_err\":\"").Append(Esc(err)).Append("\"")
           .Append("}");
         return sb.ToString();
+    }
+
+    // nx_set_color <color> <body_id> [face=0,2,5] [all_faces=1] [reset=1]
+    // Display-color control for process visualization: paint machined/clamped/
+    // datum faces or whole bodies (加工面/夹持面着色，配 nx_screenshot 入工序卡；
+    // 与 nx_face_provenance/nx_get_selection 组合：溯源/点选 → 着色).
+    // <color> = NX color index (1..216) or color NAME resolved against the part
+    // color table via UF_DISP.AskColor (case-insensitive first match, e.g. Red).
+    // Body-level: UF Obj.SetColor on the body tag. Face-level: per-face
+    // UF Obj.SetColor (Face is NOT a DisplayableObject - no Face.Color in
+    // .NET). reset=1 paints faces back to the body's CURRENT color ("inherit";
+    // UF has no color unset) and ignores <color>. Every target echoes
+    // before/after read back via UF Obj.AskDisplayProperties so a silent
+    // no-op cannot masquerade as success (别只信 created, 经验总结档案).
+    private static string SetColor(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_set_color <color> <body_id> [face=0,2,5] [all_faces=1] [reset=1]");
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+
+            // resolve <color>: index, or name via the NX color table
+            string cspec = parts[1].Trim();
+            int color = 0;
+            string colorName = "";
+            double[] colorRgb = null;
+            int parsed;
+            if (int.TryParse(cspec, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+            {
+                if (parsed < 1 || parsed > 216)
+                    return ErrJson("color index out of range 1..216: " + cspec);
+                color = parsed;
+            }
+            else
+            {
+                // zh NX builds localize only the core palette (红色/蓝色/...),
+                // the rest keep English names; callers may pass multiple
+                // candidates separated by '|' (Python side appends the alias).
+                int count = 0;
+                try { uf.Disp.AskColorCount(out count); } catch { }
+                if (count <= 0 || count > 1000) count = 216;
+                string[] candidates = cspec.Split('|');
+                double[] rgb = new double[3];
+                foreach (string cand in candidates)
+                {
+                    string want = cand.Trim().ToLowerInvariant();
+                    if (want.Length == 0) continue;
+                    for (int i = 1; i <= count; i++)
+                    {
+                        string nm = null;
+                        try { uf.Disp.AskColor(i, 0, out nm, rgb); }
+                        catch { continue; }
+                        if (!string.IsNullOrEmpty(nm)
+                            && nm.Trim().ToLowerInvariant() == want)
+                        {
+                            color = i;
+                            colorName = nm.Trim();
+                            colorRgb = new double[] { rgb[0], rgb[1], rgb[2] };
+                            break;
+                        }
+                    }
+                    if (color > 0) break;
+                }
+                if (color <= 0)
+                    return ErrJson("color name not found in NX color table: " + cspec);
+            }
+            if (colorRgb == null || string.IsNullOrEmpty(colorName))
+            {
+                try
+                {
+                    string nm = null;
+                    double[] rgb = new double[3];
+                    uf.Disp.AskColor(color, 0, out nm, rgb);
+                    colorName = string.IsNullOrEmpty(nm) ? "" : nm.Trim();
+                    colorRgb = new double[] { rgb[0], rgb[1], rgb[2] };
+                }
+                catch { }
+            }
+
+            Body body;
+            // write tool: no silent fallback - GetBody's "first solid body"
+            // convention must not recolor the WRONG body on a typo'd id.
+            // Registered ids only (nx_list_bodies/nx_extrude populate them);
+            // message tells the caller how to fix it.
+            if (!_bodies.TryGetValue(parts[2], out body))
+                return ErrJson("unknown body id: " + parts[2]
+                    + " (not registered; run nx_list_bodies first)");
+
+            // parse options
+            List<int> faceIdx = new List<int>();
+            bool allFaces = false, reset = false;
+            for (int i = 3; i < parts.Length; i++)
+            {
+                string p = parts[i];
+                int eq = p.IndexOf('=');
+                if (eq <= 0) return ErrJson("bad option: " + p);
+                string key = p.Substring(0, eq).Trim().ToLowerInvariant();
+                string val = p.Substring(eq + 1).Trim();
+                if (key == "face")
+                {
+                    foreach (int fi in ParseIndices(val)) faceIdx.Add(fi);
+                }
+                else if (key == "all_faces") { allFaces = val == "1"; }
+                else if (key == "reset") { reset = val == "1"; }
+                else return ErrJson("unknown option: " + p);
+            }
+
+            Face[] faces = null;
+            if (faceIdx.Count > 0 || allFaces || reset)
+            {
+                try { faces = body.GetFaces(); }
+                catch (Exception e) { return ErrJson("GetFaces failed: " + e.Message); }
+            }
+            // reset without explicit targets inherits for ALL faces
+            if (reset && faceIdx.Count == 0) allFaces = true;
+            if (allFaces)
+            {
+                faceIdx = new List<int>();
+                for (int i = 0; i < faces.Length; i++) faceIdx.Add(i);
+            }
+            if (faceIdx.Count > 256)
+                return ErrJson("too many faces (" + faceIdx.Count + "); cap is 256 - split the call");
+
+            // reset paints faces with the body's current color
+            if (reset)
+            {
+                NXOpen.UF.UFObj.DispProps bp;
+                uf.Obj.AskDisplayProperties(body.Tag, out bp);
+                color = bp.color;
+                if (color <= 0)
+                    return ErrJson("body has no usable color for reset (read " + color + ")");
+            }
+
+            var sb = new StringBuilder();
+            int changed = 0;
+            // body-level apply only when no face targets were requested
+            if (faces == null)
+            {
+                NXOpen.UF.UFObj.DispProps before, after;
+                uf.Obj.AskDisplayProperties(body.Tag, out before);
+                uf.Obj.SetColor(body.Tag, color);
+                uf.Obj.AskDisplayProperties(body.Tag, out after);
+                bool ok = after.color == color;
+                if (ok) changed++;
+                sb.Append("{\"kind\":\"body\",\"index\":-1,\"tag\":").Append(body.Tag)
+                  .Append(",\"before\":").Append(before.color)
+                  .Append(",\"after\":").Append(after.color)
+                  .Append(",\"changed\":").Append(ok ? "true" : "false")
+                  .Append("}");
+            }
+            else
+            {
+                bool first = true;
+                // body current color kept in the echo for context
+                NXOpen.UF.UFObj.DispProps bprops;
+                uf.Obj.AskDisplayProperties(body.Tag, out bprops);
+                sb.Append("{\"kind\":\"body\",\"index\":-1,\"tag\":").Append(body.Tag)
+                  .Append(",\"before\":").Append(bprops.color)
+                  .Append(",\"after\":").Append(bprops.color)
+                  .Append(",\"changed\":false}");
+                first = false;
+                foreach (int fi in faceIdx)
+                {
+                    if (fi < 0 || fi >= faces.Length)
+                        return ErrJson("face index out of range 0.."
+                            + (faces.Length - 1) + ": " + fi);
+                }
+                foreach (int fi in faceIdx)
+                {
+                    Face f = faces[fi];
+                    NXOpen.UF.UFObj.DispProps before;
+                    uf.Obj.AskDisplayProperties(f.Tag, out before);
+                    uf.Obj.SetColor(f.Tag, color);
+                    NXOpen.UF.UFObj.DispProps after;
+                    uf.Obj.AskDisplayProperties(f.Tag, out after);
+                    bool ok = after.color == color;
+                    if (ok) changed++;
+                    if (!first) sb.Append(",");
+                    first = false;
+                    sb.Append("{\"kind\":\"face\",\"index\":").Append(fi)
+                      .Append(",\"tag\":").Append(f.Tag)
+                      .Append(",\"before\":").Append(before.color)
+                      .Append(",\"after\":").Append(after.color)
+                      .Append(",\"changed\":").Append(ok ? "true" : "false")
+                      .Append("}");
+                }
+            }
+
+            if (changed == 0)
+                return ErrJson("no target changed color (read-back mismatch); "
+                    + "targets: " + sb.ToString());
+
+            var head = new StringBuilder();
+            head.Append("{\"ok\":true,\"color\":").Append(color)
+              .Append(",\"color_name\":\"").Append(Esc(colorName)).Append("\"");
+            if (colorRgb != null)
+                head.Append(",\"rgb\":[")
+                  .Append(colorRgb[0].ToString("0.###", CultureInfo.InvariantCulture)).Append(",")
+                  .Append(colorRgb[1].ToString("0.###", CultureInfo.InvariantCulture)).Append(",")
+                  .Append(colorRgb[2].ToString("0.###", CultureInfo.InvariantCulture)).Append("]");
+            head.Append(",\"body_id\":\"").Append(Esc(parts[2])).Append("\"")
+              .Append(",\"mode\":\"").Append(reset ? "reset" : (faces == null ? "body" : "faces")).Append("\"")
+              .Append(",\"count\":").Append(changed)
+              .Append(",\"targets\":[").Append(sb.ToString()).Append("]")
+              .Append("}");
+            return head.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("set_color failed: " + e.Message);
+        }
     }
 
     // Reflection probe: what does this NX build expose for reading the

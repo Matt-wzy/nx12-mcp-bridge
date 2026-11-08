@@ -1911,8 +1911,14 @@ def load_mode_b_active_registry(workspace_root: str) -> dict | None:
     return registry
 
 
+_MODE_B_TERMINAL_LIFECYCLE_STATES = ("completed", "abandoned")
+
+
 def _mode_b_registry_is_active(registry: dict) -> bool:
-    return str(registry.get("lifecycle_state") or "active") != "completed"
+    return (
+        str(registry.get("lifecycle_state") or "active")
+        not in _MODE_B_TERMINAL_LIFECYCLE_STATES
+    )
 
 
 def _mode_b_registry_record(
@@ -1984,6 +1990,16 @@ def update_mode_b_active_registry(
         != os.path.abspath(task_path)
     ):
         raise PlanError("Mode B active-task registry lineage mismatch")
+    if (
+        str(registry.get("lifecycle_state") or "active") == "abandoned"
+        and lifecycle_state != "abandoned"
+    ):
+        raise PlanError(
+            "Mode B task "
+            + str(registry.get("mode_b_task_id"))
+            + " was abandoned and cannot be resurrected by run/validate; "
+            "start over with --new-task"
+        )
     updated = _mode_b_registry_record(
         task_path,
         state,
@@ -2015,7 +2031,11 @@ def require_mode_b_active_registry(
     ):
         raise PlanError("Mode B active-task registry lineage mismatch")
     if not _mode_b_registry_is_active(registry):
-        raise PlanError("Mode B task is already completed")
+        raise PlanError(
+            "Mode B task is already terminal ("
+            + str(registry.get("lifecycle_state") or "active")
+            + ")"
+        )
 
 
 def create_mode_b_task(
@@ -4287,6 +4307,77 @@ def _cmd_validate_drawing(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+def _cmd_abandon_task(args: argparse.Namespace) -> int:
+    """Mark the workspace's dead active Mode B task abandoned (ops-gap fix).
+
+    A gate_a_blocked / repair_pending / failed task blocks --new-task until it
+    reaches `completed`; a semantically dead task (drawing was changed under a
+    frozen lineage, wrong interpretation) can never complete, and hand-editing
+    `.mode-b-active-task.json` was the only escape. This subcommand records an
+    explicit, auditable terminal state `abandoned` in the registry, keeps the
+    task manifest untouched for post-mortems, and refuses to act without
+    --yes. Abandoned tasks cannot be resurrected by run/validate (guarded in
+    update_mode_b_active_registry); start over with --new-task.
+    """
+    explicit = str(getattr(args, "workspace", None) or "")
+    configured = (
+        explicit
+        or str(load_runtime_config().get("workspace_root") or "")
+        or str(os.environ.get("NX_MCP_WORKSPACE") or "")
+    )
+    if not configured:
+        raise PlanError(
+            "abandon-task requires --workspace (or runtime-config "
+            "workspace_root / NX_MCP_WORKSPACE); it never guesses from cwd"
+        )
+    workspace_root = os.path.abspath(configured)
+    result: dict[str, Any] = {
+        "workspace": workspace_root,
+        "action": "none",
+        "ok": True,
+        "registry": None,
+        "note": "",
+    }
+    registry = load_mode_b_active_registry(workspace_root)
+    if isinstance(registry, dict):
+        result["registry"] = {
+            "mode_b_task_id": registry.get("mode_b_task_id"),
+            "task_root": registry.get("task_root"),
+            "lifecycle_state": str(registry.get("lifecycle_state") or "active"),
+            "drawing_path": registry.get("drawing_path"),
+        }
+    if not isinstance(registry, dict):
+        result["note"] = "no active-task registry in this workspace; nothing to abandon"
+    elif not _mode_b_registry_is_active(registry):
+        result["note"] = (
+            "active-task registry is already terminal ("
+            + str(registry.get("lifecycle_state") or "active")
+            + "); nothing to abandon"
+        )
+    elif not bool(getattr(args, "yes", False)):
+        result["ok"] = False
+        result["action"] = "refused"
+        result["note"] = (
+            "refusing to abandon the active task without --yes; re-run with "
+            "--yes --reason <text> to release it (task manifest is kept)"
+        )
+    else:
+        reason = str(getattr(args, "reason", "") or "").strip() or "unspecified"
+        updated = dict(registry)
+        updated["lifecycle_state"] = "abandoned"
+        updated["abandoned_at_utc"] = _now_iso()
+        updated["abandon_reason"] = reason
+        _write_json_atomic(mode_b_active_registry_path(workspace_root), updated)
+        result["action"] = "abandoned"
+        result["registry"]["lifecycle_state"] = "abandoned"
+        result["note"] = (
+            "task marked abandoned; --new-task is unblocked; the task manifest "
+            "at " + str(registry.get("task_root")) + " is kept for audit"
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["ok"] else 1
+
+
 def _load_plan(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         plan = json.load(f)
@@ -5161,6 +5252,20 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--out", default=None,
                     help="write the verify result JSON here")
     pv.set_defaults(func=_cmd_verify)
+
+    pa = sub.add_parser(
+        "abandon-task",
+        help="mark the workspace's dead active Mode B task abandoned "
+             "(releases --new-task; requires --yes)")
+    pa.add_argument("--workspace", default=None,
+                    help="workspace root (default: runtime-config "
+                         "workspace_root / NX_MCP_WORKSPACE)")
+    pa.add_argument("--yes", action="store_true",
+                    help="required to actually abandon; without it the "
+                         "command only reports state")
+    pa.add_argument("--reason", default="",
+                    help="why the task is being abandoned (recorded in the registry)")
+    pa.set_defaults(func=_cmd_abandon_task)
 
     args = p.parse_args(argv)
     if inspect.iscoroutinefunction(args.func):

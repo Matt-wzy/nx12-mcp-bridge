@@ -36,6 +36,8 @@ __all__ = [
     "SaveAsResult",
     "SelectionResult",
     "SelectedEntity",
+    "SetColorResult",
+    "ColorTarget",
     "StockResult",
     "StatusResult",
     "TableResult",
@@ -251,6 +253,41 @@ class FaceProvenanceResult(BaseModel):
     owner_count: int = 0
     made_by: list[FeatureOwner] = Field(default_factory=list)
     owner_err: str = ""
+    message: str = ""
+
+
+class ColorTarget(BaseModel):
+    """One recolored object with before/after read-back (change verified)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = ""
+    index: int = -1
+    tag: int = 0
+    before: int = -1
+    after: int = -1
+    changed: bool = False
+
+
+class SetColorResult(BaseModel):
+    """Result of nx_set_color (display-color control, read-back verified).
+
+    color is the resolved NX color index; color_name/rgb are NX's own table
+    read-back for that index (AskColor), so name mapping is evidence-based,
+    not hardcoded. Every target echoes before/after display color; count
+    counts targets whose after == color (0 would have been a loader error).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    color: int = 0
+    color_name: str = ""
+    rgb: list[float] = Field(default_factory=list)
+    body_id: str = ""
+    mode: str = ""
+    count: int = 0
+    targets: list[ColorTarget] = Field(default_factory=list)
     message: str = ""
 
 

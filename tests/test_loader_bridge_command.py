@@ -742,6 +742,112 @@ def test_face_provenance_wire_format():
     )
 
 
+def test_set_color_wire_format():
+    # body-level: bare color + body id
+    assert (
+        _command("nx_set_color", {"color": "186", "body_id": "BODY_1"})
+        == "nx_set_color 186 BODY_1"
+    )
+    # color name passes through verbatim (loader resolves against NX table)
+    assert (
+        _command("nx_set_color", {"color": "Red", "body_id": "BODY_1"})
+        == "nx_set_color Red BODY_1"
+    )
+    # single face
+    assert (
+        _command(
+            "nx_set_color",
+            {"color": "Red", "body_id": "BODY_1", "face_index": 3},
+        )
+        == "nx_set_color Red BODY_1 face=3"
+    )
+    # face CSV + all_faces + reset
+    assert (
+        _command(
+            "nx_set_color",
+            {"color": "Red", "body_id": "BODY_1", "faces": "0,2,5"},
+        )
+        == "nx_set_color Red BODY_1 face=0,2,5"
+    )
+    assert (
+        _command(
+            "nx_set_color",
+            {"color": "Red", "body_id": "BODY_1", "all_faces": True},
+        )
+        == "nx_set_color Red BODY_1 all_faces=1"
+    )
+    assert (
+        _command(
+            "nx_set_color",
+            {"color": "Red", "body_id": "BODY_1", "face_index": 1, "reset": True},
+        )
+        == "nx_set_color Red BODY_1 face=1 reset=1"
+    )
+    # face_index=None must not emit face=0
+    assert (
+        _command("nx_set_color", {"color": "7", "body_id": "BODY_2"})
+        == "nx_set_color 7 BODY_2"
+    )
+
+
+def test_set_color_bilingual_name_spec():
+    # zh NX builds localize only the core palette; the Python side appends the
+    # bilingual alias as a '|'-candidate (evidence-based map, see certified.py)
+    from nx_mcp.certified import _color_spec
+
+    assert _color_spec("Red") == "Red|红色"
+    assert _color_spec("red") == "red|红色"
+    assert _color_spec("红色") == "红色|red"
+    assert _color_spec("Lime") == "Lime"  # non-core colors keep English names
+    assert _color_spec("186") == "186"  # numeric passes through untouched
+    assert _color_spec("Red|红色") == "Red|红色"  # alias already present
+    # and the '|' spec rides the wire verbatim
+    assert (
+        _command("nx_set_color", {"color": "Red|红色", "body_id": "BODY_1"})
+        == "nx_set_color Red|红色 BODY_1"
+    )
+
+
+def test_adapt_set_color_readback():
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_set_color",
+        {"color": "Red", "body_id": "BODY_1"},
+        {
+            "ok": True,
+            "color": 186,
+            "color_name": "Red",
+            "rgb": [1.0, 0.0, 0.0],
+            "body_id": "BODY_1",
+            "mode": "faces",
+            "count": 2,
+            "targets": [
+                {"kind": "body", "index": -1, "tag": 100,
+                 "before": 7, "after": 7, "changed": False},
+                {"kind": "face", "index": 3, "tag": 555,
+                 "before": 7, "after": 186, "changed": True},
+            ],
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["color"] == 186
+    assert adapted["color_name"] == "Red"
+    assert adapted["rgb"] == [1.0, 0.0, 0.0]
+    assert adapted["count"] == 2
+    assert adapted["targets"][1]["changed"] is True
+    assert adapted["targets"][1]["after"] == 186
+    # empty targets tolerated (kept for loader-error symmetry)
+    adapted2 = _adapt(
+        "nx_set_color",
+        {"color": "7", "body_id": "BODY_1"},
+        {"ok": True, "color": 7, "color_name": "Green", "rgb": [],
+         "body_id": "BODY_1", "mode": "body", "count": 1, "targets": []},
+    )
+    assert adapted2["mode"] == "body"
+    assert adapted2["targets"] == []
+
+
 def test_adapt_get_selection_normalizes_entities():
     from nx_mcp.loader_bridge import _adapt
 

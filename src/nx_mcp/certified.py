@@ -35,6 +35,7 @@ from nx_mcp.contracts import (
     Point2D,
     SaveAsResult,
     SelectionResult,
+    SetColorResult,
     StatusResult,
     StockResult,
     TableResult,
@@ -52,6 +53,35 @@ class Point3D(BaseModel):
 
 class BridgeCaller(Protocol):
     async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]: ...
+
+
+# 颜色名中英对照（证据实测 2026-11-09 zh NX12 色表：仅核心色被本地化——
+# 白色1/黄色6/青色31/绿色36/橙色78/褐色125/紫色164/红色186/蓝色211/黑色216，
+# 其余颜色保留英文名如 'Pale Lemon'。键值双向，Python 侧拼 "名|别名" 传给
+# Loader，中英任一命中即可——zh 构建中文命中，en 构建英文命中。
+# 中文字面量只能放这边（Loader 按 ANSI 代码页编译）。
+_COLOR_NAME_ALIASES = {
+    "red": "红色", "红色": "red",
+    "green": "绿色", "绿色": "green",
+    "blue": "蓝色", "蓝色": "blue",
+    "yellow": "黄色", "黄色": "yellow",
+    "cyan": "青色", "青色": "cyan",
+    "white": "白色", "白色": "white",
+    "black": "黑色", "黑色": "black",
+    "orange": "橙色", "橙色": "orange",
+    "brown": "褐色", "褐色": "brown",
+    "purple": "紫色", "紫色": "purple",
+}
+
+def _color_spec(color: str) -> str:
+    """Build the loader color spec: names get their bilingual alias appended
+    as a '|'-candidate (zh NX builds localize only the core palette); numeric
+    indices pass through untouched."""
+    spec = str(color).strip()
+    alias = _COLOR_NAME_ALIASES.get(spec.lower())
+    if alias and alias.lower() not in spec.lower().split("|"):
+        return spec + "|" + alias
+    return spec
 
 
 # GB/T 1182 中文名 -> Loader 英文枚举名（Loader 源码按 ANSI 代码页编译，
@@ -430,6 +460,9 @@ CERTIFIED_TOOL_NAMES = {
     # 面溯源 made_by（face_index 与 nx_list_faces 同索引空间 → 特征名/类型；
     # 用户点选面后 AI 直接定位生成它的特征）
     "nx_face_provenance",
+    # 显示着色（颜色索引/颜色名；体级/面级 before/after 回读自校验；
+    # 工艺可视化：加工面/夹持面着色 + 截图入工序卡，与溯源/点选组合）
+    "nx_set_color",
     # 简单剖视图（UFUN CreateSimpleSxview 路线，工艺图纸核心刚需）
     "nx_create_section_view",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
@@ -2294,6 +2327,46 @@ def create_certified_server(
                 {"body_id": body_id, "face_index": face_index},
             )
         )
+
+    @mcp.tool()
+    async def nx_set_color(
+        color: str,
+        body_id: str,
+        face_index: int | None = None,
+        faces: str | None = None,
+        all_faces: bool = False,
+        reset: bool = False,
+    ) -> SetColorResult:
+        """Recolor a body or faces (process visualization: mark machined faces).
+
+        color is an NX color index (1..216) or a color NAME - names resolve
+        against the NX color table and the response echoes the resolved index
+        + name + RGB, so no hardcoded palette is trusted. Core colors accept
+        both English and Chinese (red/红色, blue/蓝色, green/绿色, yellow/黄色,
+        cyan/青色, white/白色, black/黑色, orange/橙色, brown/褐色, purple/紫色
+        - zh NX builds localize only these ten; the rest keep English names,
+        e.g. "Lime"). Targets: body_id only -> whole body; face_index (one)
+        or faces ("0,2,5" CSV, same GetFaces() indexing as nx_list_faces) ->
+        per-face color (Face is not a DisplayableObject, so this is the only
+        face-level route); all_faces=True -> every face; reset=True -> faces
+        painted back to the body's current color ("inherit"; UF has no color
+        unset, reset without face targets covers all faces). Every target
+        echoes before/after display color read back from NX - a recolor that
+        did not take is an error, not a success. Typical process flow: color
+        machined faces red, then nx_screenshot for the 工序卡. Pair with
+        nx_face_provenance (color by owning feature) or nx_get_selection
+        (color what the user picked).
+        """
+        params: dict[str, Any] = {"color": _color_spec(color), "body_id": body_id}
+        if face_index is not None:
+            params["face_index"] = face_index
+        if faces:
+            params["faces"] = faces
+        if all_faces:
+            params["all_faces"] = True
+        if reset:
+            params["reset"] = True
+        return SetColorResult(**await call("nx_set_color", params))
 
     if enable_experimental:
         from nx_mcp.experimental import add_experimental_tools

@@ -1713,6 +1713,115 @@ def test_axial_range_order_has_same_canonical_design_hash():
     )
 
 
+# --------------------------------------------------------------------------
+# abandon-task (ops gap: dead active task blocks --new-task forever)
+# --------------------------------------------------------------------------
+def test_abandon_task_requires_yes_and_reports_without_it(tmp_path=None):
+    import tempfile
+    from types import SimpleNamespace
+    directory = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
+    R.create_mode_b_task_with_registry(
+        _thread_drawing(), os.path.join(directory, "drawing.json"), directory
+    )
+    code, result = _capture_json_command(
+        R._cmd_abandon_task,
+        SimpleNamespace(workspace=directory, yes=False, reason=""),
+    )
+    assert code == 1
+    assert result["action"] == "refused"
+    assert result["ok"] is False
+    assert "--yes" in result["note"]
+    # refusal leaves the task active
+    registry = R.load_mode_b_active_registry(directory)
+    assert R._mode_b_registry_is_active(registry)
+
+
+def test_abandon_task_releases_new_task_and_is_auditable(tmp_path=None):
+    import tempfile
+    from types import SimpleNamespace
+    directory = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
+    first_path, first = R.create_mode_b_task_with_registry(
+        _thread_drawing(), os.path.join(directory, "drawing.json"), directory
+    )
+    code, result = _capture_json_command(
+        R._cmd_abandon_task,
+        SimpleNamespace(workspace=directory, yes=True, reason="drawing changed"),
+    )
+    assert code == 0
+    assert result["action"] == "abandoned"
+    assert result["registry"]["lifecycle_state"] == "abandoned"
+    registry = R.load_mode_b_active_registry(directory)
+    assert registry["lifecycle_state"] == "abandoned"
+    assert registry["abandoned_at_utc"]
+    assert registry["abandon_reason"] == "drawing changed"
+    assert not R._mode_b_registry_is_active(registry)
+    # task manifest kept for audit
+    assert os.path.isfile(first_path)
+    # continuing the abandoned task via --task-root is refused
+    try:
+        R.require_mode_b_active_registry(
+            first_path, R.load_mode_b_task(first_path), directory
+        )
+        assert False, "abandoned task must not be continuable"
+    except R.PlanError as exc:
+        assert "terminal" in str(exc)
+    # --new-task unblocked
+    second_path, second = R.create_mode_b_task_with_registry(
+        _thread_drawing(), os.path.join(directory, "next.json"), directory
+    )
+    assert second["mode_b_task_id"] != first["mode_b_task_id"]
+
+
+def test_abandon_task_cannot_be_resurrected_by_run(tmp_path=None):
+    import tempfile
+    from types import SimpleNamespace
+    directory = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
+    task_path, state = R.create_mode_b_task_with_registry(
+        _thread_drawing(), os.path.join(directory, "drawing.json"), directory
+    )
+    _capture_json_command(
+        R._cmd_abandon_task,
+        SimpleNamespace(workspace=directory, yes=True, reason="dead"),
+    )
+    try:
+        R.record_mode_b_attempt(task_path, state, 0, "success")
+        assert False, "abandoned task must not be resurrectable"
+    except R.PlanError as exc:
+        assert "abandoned" in str(exc)
+    registry = R.load_mode_b_active_registry(directory)
+    assert registry["lifecycle_state"] == "abandoned"
+
+
+def test_abandon_task_noop_when_nothing_active(tmp_path=None):
+    import tempfile
+    from types import SimpleNamespace
+    root = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
+    empty = os.path.join(root, "empty")
+    os.makedirs(empty, exist_ok=True)
+    code, result = _capture_json_command(
+        R._cmd_abandon_task,
+        SimpleNamespace(workspace=empty, yes=True, reason=""),
+    )
+    assert code == 0
+    assert result["action"] == "none"
+    assert "no active-task registry" in result["note"]
+
+    # terminal (completed) registry also reads as nothing-to-abandon
+    done = os.path.join(root, "done")
+    os.makedirs(done, exist_ok=True)
+    first_path, first = R.create_mode_b_task_with_registry(
+        _thread_drawing(), os.path.join(done, "drawing.json"), done
+    )
+    R.record_mode_b_attempt(first_path, first, 0, "success")
+    code, result = _capture_json_command(
+        R._cmd_abandon_task,
+        SimpleNamespace(workspace=done, yes=True, reason=""),
+    )
+    assert code == 0
+    assert result["action"] == "none"
+    assert "already terminal" in result["note"]
+
+
 def test_reverse_and_forward_thread_execution_are_canonically_equivalent(tmp_path=None):
     import tempfile
     directory = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
