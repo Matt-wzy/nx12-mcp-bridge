@@ -18,6 +18,7 @@ from nx_mcp.contracts import (
     AssemblyListResult,
     AttributeListResult,
     ComponentAddResult,
+    DatumAxisResult,
     DatumPlaneResult,
     ExplosionListResult,
     ExplosionResult,
@@ -452,6 +453,11 @@ def _resolve_plane(plane: str) -> str:
     return key
 
 
+def _bad_datum_axis(message: str) -> MCPToolError:
+    err = NXToolError("NX_BAD_DATUM_AXIS_PARAMS", message)
+    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+
 CERTIFIED_TOOL_NAMES = {
     "nx_status",
     "nx_create_part",
@@ -528,6 +534,8 @@ CERTIFIED_TOOL_NAMES = {
     # 基准面（装夹/对刀基准、划线基准；Part.Datums.CreateFixedDatumPlane
     # 直接工厂路，正交规范形内置构造；Origin/Normal 回读自校验）
     "nx_create_datum_plane",
+    # 固定基准轴（两点 / 点+方向，找正/装夹基准——车削轴线、孔轴线）
+    "nx_create_datum_axis",
     # 简单剖视图（UFUN CreateSimpleSxview 路线，工艺图纸核心刚需）
     "nx_create_section_view",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
@@ -2536,6 +2544,39 @@ def create_certified_server(
             if flip:
                 params["flip"] = True
         return DatumPlaneResult(**await call("nx_create_datum_plane", params))
+
+    @mcp.tool()
+    async def nx_create_datum_axis(
+        mode: Literal["p2", "od"],
+        point1: dict[str, float] | None = None,
+        point2: dict[str, float] | None = None,
+        origin: dict[str, float] | None = None,
+        direction: dict[str, float] | None = None,
+    ) -> DatumAxisResult:
+        """Create a fixed datum axis (基准轴 - alignment / setup datum).
+
+        mode="p2" needs point1={x,y,z} + point2={x,y,z} (axis through two
+        points, they must differ); mode="od" needs origin={x,y,z} +
+        direction={x,y,z} (direction auto-normalized, near-zero rejected).
+        Route: Part.Datums.CreateFixedDatumAxis. The response echoes the
+        read-back direction (unit, either sign) and NX's own reference point
+        on the line - an axis that did not land where asked is an error, not
+        a success. Registered as AXIS_<n>. 找正/装夹基准：车削轴线、孔轴线。
+        """
+        params: dict[str, Any] = {"mode": mode}
+        if mode == "p2":
+            if not point1 or not point2:
+                raise _bad_datum_axis("mode='p2' needs point1={x,y,z} and point2={x,y,z}")
+            params["point1"] = point1
+            params["point2"] = point2
+        elif mode == "od":
+            if not origin or not direction:
+                raise _bad_datum_axis("mode='od' needs origin={x,y,z} and direction={x,y,z}")
+            params["origin"] = origin
+            params["direction"] = direction
+        else:
+            raise _bad_datum_axis("mode must be 'p2' (two points) or 'od' (origin + direction)")
+        return DatumAxisResult(**await call("nx_create_datum_axis", params))
 
     if enable_experimental:
         from nx_mcp.experimental import add_experimental_tools

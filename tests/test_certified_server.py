@@ -579,3 +579,81 @@ async def test_plane_args_reject_malformed_ids_before_bridge(tool, params):
     assert result.is_error
     assert "NX_BAD_PLANE_PARAMS" in result.content[0].text
     assert bridge.calls == []
+
+
+# ---- datum axis (2026-11-09 第九班第二批) -----------------------------------
+
+
+def _datum_axis_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "axis_id": "AXIS_1",
+        "name": "AXIS_1",
+        "tag": 600,
+        "mode": "p2",
+        "origin": [0.0, 0.0, 0.0],
+        "direction": [0.0, 0.0, 1.0],
+        "message": "datum axis AXIS_1 created",
+    }
+
+
+@pytest.mark.asyncio
+async def test_datum_axis_passes_points_through():
+    bridge = RecordingBridge(_datum_axis_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_datum_axis",
+            {"mode": "p2", "point1": {"x": 0, "y": 0, "z": 0},
+             "point2": {"x": 0, "y": 0, "z": 50}},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        (
+            "nx_create_datum_axis",
+            {"mode": "p2", "point1": {"x": 0, "y": 0, "z": 0},
+             "point2": {"x": 0, "y": 0, "z": 50}},
+        )
+    ]
+    assert result.structured_content["axis_id"] == "AXIS_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"mode": "p2"},
+        {"mode": "p2", "point1": {"x": 0, "y": 0, "z": 0}},
+        {"mode": "od", "origin": {"x": 0, "y": 0, "z": 0}},
+        {"mode": "od", "direction": {"x": 1, "y": 0, "z": 0}},
+    ],
+)
+async def test_datum_axis_rejects_incomplete_params_before_bridge(params):
+    bridge = RecordingBridge(_datum_axis_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_create_datum_axis", params)
+
+    assert result.is_error
+    assert "NX_BAD_DATUM_AXIS_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_datum_axis_rejects_unknown_mode_at_schema():
+    # mode is a Literal - unknown modes never reach the tool body
+    bridge = RecordingBridge(_datum_axis_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_datum_axis",
+            {"mode": "pn", "origin": {"x": 0, "y": 0, "z": 0},
+             "direction": {"x": 1, "y": 0, "z": 0}},
+        )
+
+    assert result.is_error
+    assert bridge.calls == []

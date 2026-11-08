@@ -403,6 +403,26 @@ class DatumPlaneResult(BaseModel):
     message: str = ""
 
 
+class DatumAxisResult(BaseModel):
+    """Result of nx_create_datum_axis (fixed datum axis, read-back verified).
+
+    axis_id is the session registration (AXIS_<n>); direction is the unit
+    read-back from NX (parallel either sign) and origin is NX's own reference
+    point ON the asked line, not necessarily the asked endpoint - a line that
+    did not land where asked is a loader error, never a success."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    axis_id: str = ""
+    name: str = ""
+    tag: int = 0
+    mode: str = ""
+    origin: list[float] = Field(default_factory=list)
+    direction: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
 class ToolSuccess(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

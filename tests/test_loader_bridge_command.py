@@ -1323,6 +1323,53 @@ def test_datum_plane_adapt_readback():
     DatumPlaneResult(**adapted)
 
 
+# ---- datum axis (基准轴：找正/装夹基准) --------------------------------------
+
+
+def test_datum_axis_wire_format():
+    assert (
+        _command(
+            "nx_create_datum_axis",
+            {"mode": "p2", "point1": {"x": 0.0, "y": 0.0, "z": 0.0},
+             "point2": {"x": 0.0, "y": 0.0, "z": 50.0}},
+        )
+        == "nx_create_datum_axis p2 0 0 0 0 0 50"
+    )
+    assert (
+        _command(
+            "nx_create_datum_axis",
+            {"mode": "od", "origin": {"x": 10.0, "y": 0.0, "z": 0.0},
+             "direction": {"x": 1.0, "y": 1.0, "z": 1.0}},
+        )
+        == "nx_create_datum_axis od 10 0 0 1 1 1"
+    )
+
+
+def test_datum_axis_adapt_readback():
+    from nx_mcp.contracts import DatumAxisResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_create_datum_axis",
+        {"mode": "p2", "point1": {"x": 0, "y": 0, "z": 0},
+         "point2": {"x": 0, "y": 0, "z": 50}},
+        {
+            "ok": True,
+            "axis_id": "AXIS_1",
+            "name": "AXIS_1",
+            "tag": 600,
+            "mode": "p2",
+            "origin": [0.0, 0.0, 0.0],
+            "direction": [0.0, 0.0, 1.0],
+            "message": "datum axis AXIS_1 created",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["axis_id"] == "AXIS_1"
+    assert adapted["direction"] == [0.0, 0.0, 1.0]
+    DatumAxisResult(**adapted)
+
+
 # ---- sketch on / mirror about a registered datum plane (PLANE_<n>) ----------
 
 

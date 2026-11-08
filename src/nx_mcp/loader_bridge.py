@@ -159,6 +159,22 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             if params.get("flip"):
                 tokens.append("flip=1")
         return " ".join(tokens)
+    # ---- datum axis (基准轴：找正/装夹基准——车削轴线、孔轴线) ---------------
+    if method == "nx_create_datum_axis":
+        tokens = ["nx_create_datum_axis", str(params["mode"])]
+        if str(params["mode"]) == "p2":
+            p1, p2 = params["point1"], params["point2"]
+            tokens += [
+                _fmt(float(p1["x"])), _fmt(float(p1["y"])), _fmt(float(p1["z"])),
+                _fmt(float(p2["x"])), _fmt(float(p2["y"])), _fmt(float(p2["z"])),
+            ]
+        else:
+            o, d = params["origin"], params["direction"]
+            tokens += [
+                _fmt(float(o["x"])), _fmt(float(o["y"])), _fmt(float(o["z"])),
+                _fmt(float(d["x"])), _fmt(float(d["y"])), _fmt(float(d["z"])),
+            ]
+        return " ".join(tokens)
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1180,6 +1196,17 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "mode": str(resp.get("mode", "")),
             "origin": [float(v) for v in resp.get("origin") or []],
             "normal": [float(v) for v in resp.get("normal") or []],
+            "message": msg,
+        }
+    if method == "nx_create_datum_axis":
+        return {
+            "status": "success",
+            "axis_id": str(resp.get("axis_id", "")),
+            "name": str(resp.get("name", "")),
+            "tag": int(resp.get("tag", 0)),
+            "mode": str(resp.get("mode", "")),
+            "origin": [float(v) for v in resp.get("origin") or []],
+            "direction": [float(v) for v in resp.get("direction") or []],
             "message": msg,
         }
     if method == "nx_extrude":

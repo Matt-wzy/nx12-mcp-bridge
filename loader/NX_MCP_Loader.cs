@@ -112,6 +112,10 @@
 //                                           flip=1 反转法向。装夹/对刀基准、划线基准)
 //   nx_create_datum_plane pn <ox> <oy> <oz> <nx> <ny> <nz>
 //                                          (点+法向任意基准面，法向自动归一化)
+//   nx_create_datum_axis p2 <x1> <y1> <z1> <x2> <y2> <z2>
+//                        | od <ox> <oy> <oz> <dx> <dy> <dz>
+//                                          (固定基准轴：两点 / 点+方向（自动归一化），
+//                                           找正/装夹基准——车削轴线、孔轴线)
 //   nx_create_stock <box|cyl> [body_id] [allow=a] [axis=x|y|z] [dia=d] [len=l] [ra=r] [aa=r]
 //                                    (毛坯生成：包络体 bbox 加工余量 box=长方体/cyl=圆柱
 //                                     棒料（径向盖 bbox 对角线，dia= 可传标准棒料直径），
@@ -173,11 +177,13 @@ public static class NX_MCP_Loader
     private static readonly Dictionary<string, string> _sketchPlanes = new Dictionary<string, string>();
     private static readonly Dictionary<string, Body> _bodies = new Dictionary<string, Body>();
     private static readonly Dictionary<string, DatumPlane> _planes = new Dictionary<string, DatumPlane>();
+    private static readonly Dictionary<string, DatumAxis> _axes = new Dictionary<string, DatumAxis>();
     private static readonly Dictionary<string, Tag> _explosions = new Dictionary<string, Tag>();
     private static int _explosionCounter;
     private static int _sketchCounter;
     private static int _bodyCounter;
     private static int _planeCounter;
+    private static int _axisCounter;
     private static string _partPath;
 
     // Exact frame (origin + orthonormal local axes, Z = plane normal) kept for
@@ -557,6 +563,8 @@ public static class NX_MCP_Loader
                 return SetLayerStatus(parts);
             case "nx_create_datum_plane":
                 return CreateDatumPlane(parts);
+            case "nx_create_datum_axis":
+                return CreateDatumAxis(parts);
             case "nx_probe_uisel":
                 return ProbeUiSelection();
             case "nx_read_sketch":
@@ -2956,11 +2964,13 @@ public static class NX_MCP_Loader
         _sketchPlanes.Clear();
         _bodies.Clear();
         _planes.Clear();
+        _axes.Clear();
         _planeFrames.Clear();
         _sketchFrames.Clear();
         _sketchCounter = 0;
         _bodyCounter = 0;
         _planeCounter = 0;
+        _axisCounter = 0;
     }
 
     private static string SavePart()
@@ -5226,6 +5236,105 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("create_datum_plane failed: " + e.Message);
+        }
+    }
+
+    // nx_create_datum_axis p2 <x1> <y1> <z1> <x2> <y2> <z2>
+    // nx_create_datum_axis od <ox> <oy> <oz> <dx> <dy> <dz>
+    // Fixed datum axis feature (基准轴): through two points, or point +
+    // direction (direction auto-normalized, near-zero rejected). 找正/装夹
+    // 基准 (车削轴线、孔轴线), companion of nx_create_datum_plane.
+    // Route: Part.Datums.CreateFixedDatumAxis(p1, p2) - same DatumCollection
+    // factory family as the plane (NXOpen.xml probed: Point3d x2 signature;
+    // od form maps to p1=origin, p2=origin+10*unit_dir). Read-back via
+    // DatumAxis.Origin/.Direction - the reported origin may be any point on
+    // the line, so the verification asserts parallel direction + the origin
+    // LIES ON the asked line, never a specific endpoint.
+    private static string CreateDatumAxis(string[] parts)
+    {
+        if (parts.Length < 8)
+            return ErrJson("usage: nx_create_datum_axis p2 <x1> <y1> <z1> <x2> <y2> <z2>"
+                + " | nx_create_datum_axis od <ox> <oy> <oz> <dx> <dy> <dz>");
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            string mode = parts[1].Trim().ToLowerInvariant();
+            double[] a = new double[3];
+            double[] b = new double[3];
+            if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out a[0])
+                || !double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out a[1])
+                || !double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out a[2])
+                || !double.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out b[0])
+                || !double.TryParse(parts[6], NumberStyles.Float, CultureInfo.InvariantCulture, out b[1])
+                || !double.TryParse(parts[7], NumberStyles.Float, CultureInfo.InvariantCulture, out b[2]))
+                return ErrJson("datum axis needs 6 numbers: nx_create_datum_axis "
+                    + mode + " <x1> <y1> <z1> <x2> <y2> <z2>");
+
+            if (mode == "p2")
+            {
+                double d2 = 0.0;
+                for (int i = 0; i < 3; i++) d2 += (b[i] - a[i]) * (b[i] - a[i]);
+                if (d2 < 1e-12)
+                    return ErrJson("datum axis points coincide (length "
+                        + Math.Sqrt(d2).ToString("E2", CultureInfo.InvariantCulture) + ")");
+            }
+            else if (mode == "od")
+            {
+                double len = Math.Sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+                if (len < 1e-9)
+                    return ErrJson("direction vector is degenerate (length "
+                        + len.ToString("E2", CultureInfo.InvariantCulture) + ")");
+                for (int i = 0; i < 3; i++) b[i] = a[i] + 10.0 * b[i] / len;
+            }
+            else
+            {
+                return ErrJson("mode must be p2 (two points) or od (origin + direction):"
+                    + " nx_create_datum_axis " + mode + " ...");
+            }
+
+            Point3d p1 = new Point3d(a[0], a[1], a[2]);
+            Point3d p2 = new Point3d(b[0], b[1], b[2]);
+            DatumAxis da = _part.Datums.CreateFixedDatumAxis(p1, p2);
+            if (da == null) return ErrJson("CreateFixedDatumAxis returned null");
+
+            // read-back: direction must be parallel (either sign), reported
+            // origin must lie ON the asked line - never assert a specific
+            // endpoint, NX picks its own reference point on the axis
+            Point3d rbO = da.Origin;
+            Vector3d rbD = da.Direction;
+            double dl = Math.Sqrt(rbD.X * rbD.X + rbD.Y * rbD.Y + rbD.Z * rbD.Z);
+            if (dl < 1e-9) return ErrJson("created axis reports a degenerate direction");
+            double[] eD = { rbD.X / dl, rbD.Y / dl, rbD.Z / dl };
+            double[] ask = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            double al = Math.Sqrt(ask[0] * ask[0] + ask[1] * ask[1] + ask[2] * ask[2]);
+            for (int i = 0; i < 3; i++) ask[i] /= al;
+            double par = Math.Abs(eD[0] * ask[0] + eD[1] * ask[1] + eD[2] * ask[2]);
+            double[] rel = { rbO.X - a[0], rbO.Y - a[1], rbO.Z - a[2] };
+            double[] cr = Cross(rel, ask);
+            double onLine = Math.Sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+            if (par < 1.0 - 1e-6 || onLine > 1e-6)
+                return ErrJson("datum axis did not land where asked"
+                    + " (parallel err " + (1.0 - par).ToString("G3", CultureInfo.InvariantCulture)
+                    + ", off-line err " + onLine.ToString("G3", CultureInfo.InvariantCulture) + ")");
+
+            _axisCounter++;
+            string aid = "AXIS_" + _axisCounter;
+            try { da.SetName(aid); } catch { }
+            _axes[aid] = da;
+            return "{\"ok\":true,\"axis_id\":\"" + Esc(aid) + "\""
+                + ",\"name\":\"" + Esc(DisplayName(da)) + "\""
+                + ",\"tag\":" + da.Tag
+                + ",\"mode\":\"" + Esc(mode) + "\""
+                + ",\"origin\":[" + V3(rbO.X) + "," + V3(rbO.Y) + "," + V3(rbO.Z) + "]"
+                + ",\"direction\":[" + V3(eD[0]) + "," + V3(eD[1]) + "," + V3(eD[2]) + "]"
+                + ",\"message\":\"datum axis " + aid + " created"
+                + " origin=(" + V3(rbO.X) + "," + V3(rbO.Y) + "," + V3(rbO.Z) + ")"
+                + " direction=(" + V3(eD[0]) + "," + V3(eD[1]) + "," + V3(eD[2]) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_datum_axis failed: " + e.Message);
         }
     }
 
