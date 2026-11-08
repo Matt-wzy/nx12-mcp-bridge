@@ -1321,3 +1321,33 @@ def test_datum_plane_adapt_readback():
     assert adapted["origin"] == [0.0, 0.0, 10.0]
     assert adapted["normal"] == [0.0, 0.0, 1.0]
     DatumPlaneResult(**adapted)
+
+
+# ---- sketch on / mirror about a registered datum plane (PLANE_<n>) ----------
+
+
+def test_create_sketch_wire_format_planes():
+    assert _command("nx_create_sketch", {}) == "nx_create_sketch XY"
+    assert _command("nx_create_sketch", {"plane": "XZ"}) == "nx_create_sketch XZ"
+    # datum-plane sketch: plane id passed through verbatim (validated upstream)
+    assert (
+        _command("nx_create_sketch", {"plane": "PLANE_12"})
+        == "nx_create_sketch PLANE_12"
+    )
+
+
+def test_mirror_wire_format_planes():
+    assert (
+        _command("nx_mirror", {"body_id": "BODY_1", "plane": "XZ", "offset": 5.0})
+        == "nx_mirror BODY_1 XZ 5"
+    )
+    # mirror about a registered datum plane; offset=0 stays on the wire
+    # because the loader cannot distinguish "omitted" from "0"
+    assert (
+        _command("nx_mirror", {"body_id": "BODY_1", "plane": "PLANE_3"})
+        == "nx_mirror BODY_1 PLANE_3 0"
+    )
+    assert (
+        _command("nx_mirror", {"body_id": "BODY_1", "plane": "PLANE_3", "offset": -2.5})
+        == "nx_mirror BODY_1 PLANE_3 -2.5"
+    )

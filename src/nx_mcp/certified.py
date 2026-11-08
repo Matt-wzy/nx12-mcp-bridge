@@ -6,6 +6,7 @@ import asyncio
 import csv
 import json
 import os
+import re
 from typing import Annotated, Any, Literal, Protocol
 
 from mcp.server.mcpserver import MCPServer
@@ -428,6 +429,29 @@ def _write_process_card(
     return message, warnings
 
 
+# Principal plane name or a PLANE_<n> id returned by nx_create_datum_plane
+# (sketches on / mirrors about registered datum planes).
+_PLANE_ARG_RE = re.compile(r"^(XY|XZ|YZ|PLANE_\d+)$")
+
+
+def _resolve_plane(plane: str) -> str:
+    """Normalize a plane argument to upper case and validate its shape.
+
+    Raises MCPToolError (NX_BAD_PLANE_PARAMS envelope) for anything that is
+    not XY/XZ/YZ or PLANE_<n> - a malformed plane must fail fast here instead
+    of becoming a confusing loader-side "unknown plane" (or worse, a silently
+    wrong wire command)."""
+    key = str(plane).strip().upper()
+    if not _PLANE_ARG_RE.match(key):
+        err = NXToolError(
+            "NX_BAD_PLANE_PARAMS",
+            "plane must be XY, XZ, YZ or a PLANE_<n> id returned by"
+            f" nx_create_datum_plane, got {plane!r}",
+        )
+        raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+    return key
+
+
 CERTIFIED_TOOL_NAMES = {
     "nx_status",
     "nx_create_part",
@@ -684,10 +708,18 @@ def create_certified_server(
 
     @mcp.tool()
     async def nx_create_sketch(
-        plane: Literal["XY", "XZ", "YZ"] = "XY", name: str | None = None
+        plane: str = "XY", name: str | None = None
     ) -> ObjectResult:
-        """Create and activate a sketch on a principal datum plane."""
-        return ObjectResult(**await call("nx_create_sketch", {"plane": plane, "name": name}))
+        """Create and activate a sketch on a principal or datum plane.
+
+        plane is "XY" / "XZ" / "YZ" (principal planes through the part
+        origin) or a "PLANE_<n>" id returned by nx_create_datum_plane - the
+        sketch then lives on that datum plane and its local (u,v) axes are
+        the plane's own frame as echoed at creation; nx_extrude after
+        nx_finish_sketch defaults along the plane's normal. Datum-plane
+        sketches echo origin+normal in the message for placement checks."""
+        key = _resolve_plane(plane)
+        return ObjectResult(**await call("nx_create_sketch", {"plane": key, "name": name}))
 
     @mcp.tool()
     async def nx_sketch_line(sketch_id: str, start: Point2D, end: Point2D) -> ObjectResult:
@@ -960,20 +992,23 @@ def create_certified_server(
     @mcp.tool()
     async def nx_mirror(
         body_id: str,
-        plane: Literal["XY", "XZ", "YZ"],
+        plane: str,
         offset: Annotated[float, Field(allow_inf_nan=False)] = 0.0,
     ) -> ObjectResult:
-        """Mirror a body about a datum plane.
+        """Mirror a body about a plane.
 
-        ``plane`` selects the mirror datum plane (XY/XZ/YZ); ``offset`` shifts
-        that plane along its normal by the given mm value (default 0). The
-        mirrored body is created as an independent body and is NOT united with
-        the source; use ``nx_unite`` if merging is required.
+        ``plane`` selects the mirror plane: "XY" / "XZ" / "YZ" (``offset``
+        shifts that plane along its global axis, default 0) or a
+        "PLANE_<n>" id returned by nx_create_datum_plane (mirrored about the
+        plane's own frame; ``offset`` shifts along the plane's normal). The
+        mirrored body is created as an independent body and is NOT united
+        with the source; use ``nx_unite`` if merging is required.
         """
+        key = _resolve_plane(plane)
         return ObjectResult(
             **await call(
                 "nx_mirror",
-                {"body_id": body_id, "plane": plane, "offset": offset},
+                {"body_id": body_id, "plane": key, "offset": offset},
             )
         )
 

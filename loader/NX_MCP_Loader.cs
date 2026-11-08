@@ -16,7 +16,8 @@
 //   nx_create_part <prt-path>
 //   nx_save_part
 //   nx_release
-//   nx_create_sketch <XY|XZ|YZ>
+//   nx_create_sketch <XY|XZ|YZ|PLANE_n>   (PLANE_n = nx_create_datum_plane 注册的基准面，
+//                                          草图局部轴=基准面自身框架， Extrude 缺省沿面法向)
 //   nx_sketch_line <sketch_id> <x1> <y1> <x2> <y2>
 //   nx_sketch_rectangle <sketch_id> <cx> <cy> <w> <h>
 //   nx_sketch_circle <sketch_id> <cx> <cy> <diameter>
@@ -28,7 +29,7 @@
 //   nx_chamfer <body_id> <offset> [edge_indices csv]
 //   nx_unite <target_body_id> <tool_body_ids csv>
 //   nx_revolve <sketch_id> <ax> <ay> <bx> <by> <angle> [reverse=0|1]
-//   nx_mirror <body_id> <XY|XZ|YZ> [offset]
+//   nx_mirror <body_id> <XY|XZ|YZ|PLANE_n> [offset]  (PLANE_n 按基准面自身框架镜像)
 //   nx_linear_pattern <body_id> <X|Y|Z> <count> <spacing> [reverse=0|1]
 //   nx_fit_view
 //   nx_export_step <step-path>
@@ -178,6 +179,34 @@ public static class NX_MCP_Loader
     private static int _bodyCounter;
     private static int _planeCounter;
     private static string _partPath;
+
+    // Exact frame (origin + orthonormal local axes, Z = plane normal) kept for
+    // every datum plane and datum-plane sketch this session created: DatumPlane
+    // read-back only exposes Origin/Normal, so without the stored frame a
+    // sketch on PLANE_<n> could not reuse the plane's own local axes (and a
+    // canonical XY/XZ/YZ fallback would silently misinterpret its (u,v)).
+    private sealed class PlaneFrame
+    {
+        public double[] O = new double[3];
+        public double[] X = new double[3];
+        public double[] Y = new double[3];
+        public double[] Z = new double[3];
+        public double[] Ex = new double[3];  // extrude default axis
+    }
+
+    private static readonly Dictionary<string, PlaneFrame> _planeFrames = new Dictionary<string, PlaneFrame>();
+    private static readonly Dictionary<string, PlaneFrame> _sketchFrames = new Dictionary<string, PlaneFrame>();
+
+    private static PlaneFrame FrameFromMatrix(double[] org, Matrix3x3 m, double[] extrude)
+    {
+        PlaneFrame f = new PlaneFrame();
+        f.O = new double[] { org[0], org[1], org[2] };
+        f.X = new double[] { m.Xx, m.Xy, m.Xz };
+        f.Y = new double[] { m.Yx, m.Yy, m.Yz };
+        f.Z = new double[] { m.Zx, m.Zy, m.Zz };
+        f.Ex = (double[])extrude.Clone();
+        return f;
+    }
 
     private static string LogPath
     {
@@ -2927,6 +2956,8 @@ public static class NX_MCP_Loader
         _sketchPlanes.Clear();
         _bodies.Clear();
         _planes.Clear();
+        _planeFrames.Clear();
+        _sketchFrames.Clear();
         _sketchCounter = 0;
         _bodyCounter = 0;
         _planeCounter = 0;
@@ -2969,9 +3000,28 @@ public static class NX_MCP_Loader
     private static string CreateSketch(string[] parts)
     {
         if (_part == null) return ErrJson("no active part");
-        string plane = (parts.Length > 1 ? parts[1] : "XY").ToUpperInvariant();
-        if (plane != "XY" && plane != "XZ" && plane != "YZ")
-            return ErrJson("plane must be XY, XZ or YZ");
+        string plane = (parts.Length > 1 ? parts[1] : "XY").Trim().ToUpperInvariant();
+
+        // XY/XZ/YZ use the canonical principal-plane frames; PLANE_<n> reuses
+        // the exact frame stored at nx_create_datum_plane time (its own local
+        // axes, so sketch-local (u,v) means what the plane creation echoed).
+        PlaneFrame fr;
+        if (plane == "XY" || plane == "XZ" || plane == "YZ")
+        {
+            fr = CanonicalFrame(plane);
+        }
+        else if (_planeFrames.ContainsKey(plane))
+        {
+            fr = _planeFrames[plane];
+        }
+        else
+        {
+            string known = _planeFrames.Count > 0
+                ? " (registered planes: " + string.Join(", ", new List<string>(_planeFrames.Keys).ToArray()) + ")"
+                : " (no datum planes registered in this session - create one with nx_create_datum_plane)";
+            return ErrJson("unknown sketch plane '" + plane
+                + "' - use XY, XZ, YZ or a PLANE_<n> id from nx_create_datum_plane" + known);
+        }
 
         _sketchCounter++;
         string id = "SKETCH_" + _sketchCounter;
@@ -2980,14 +3030,18 @@ public static class NX_MCP_Loader
         // when CreateSketchInPlaceBuilder2 commits a non-XY sketch: the sketch
         // can silently fall back to Z=0. Use an explicitly oriented fixed plane
         // and fully specify origin + horizontal axis + ExistingPlane mode.
-        Point3d origin = new Point3d(0.0, 0.0, 0.0);
+        Point3d origin = new Point3d(fr.O[0], fr.O[1], fr.O[2]);
+        Matrix3x3 fm = new Matrix3x3();
+        fm.Xx = fr.X[0]; fm.Xy = fr.X[1]; fm.Xz = fr.X[2];
+        fm.Yx = fr.Y[0]; fm.Yy = fr.Y[1]; fm.Yz = fr.Y[2];
+        fm.Zx = fr.Z[0]; fm.Zy = fr.Z[1]; fm.Zz = fr.Z[2];
         Plane planeRef = _part.Planes.CreateFixedTypePlane(
             origin,
-            SketchPlaneMatrix(plane),
+            fm,
             SmartObject.UpdateOption.WithinModeling);
         Direction axisRef = _part.Directions.CreateDirection(
             origin,
-            SketchLocalXAxis(plane),
+            new Vector3d(fr.X[0], fr.X[1], fr.X[2]),
             SmartObject.UpdateOption.WithinModeling);
         NXOpen.Point sketchOrigin = _part.Points.CreatePoint(origin);
 
@@ -3010,6 +3064,15 @@ public static class NX_MCP_Loader
         try { sk.Activate(Sketch.ViewReorient.True); } catch { }
         _sketches[id] = sk;
         _sketchPlanes[id] = plane;
+        if (plane.StartsWith("PLANE_", StringComparison.Ordinal))
+        {
+            _sketchFrames[id] = fr;
+            // echo the frame so the caller can verify placement before drawing
+            return OkJson("sketch_id", id,
+                "created plane=" + plane
+                + " origin=(" + V3(fr.O[0]) + "," + V3(fr.O[1]) + "," + V3(fr.O[2]) + ")"
+                + " normal=(" + V3(fr.Z[0]) + "," + V3(fr.Z[1]) + "," + V3(fr.Z[2]) + ")");
+        }
         return OkJson("sketch_id", id, "created plane=" + plane);
     }
 
@@ -3045,11 +3108,11 @@ public static class NX_MCP_Loader
         var sk = GetSketch(parts[1]);
         double cx = D(parts[2]), cy = D(parts[3]), dia = D(parts[4]);
         double r = dia / 2.0;
-        string plane = GetSketchPlaneName(parts[1]);
+        PlaneFrame fr = FrameOf(parts[1]);
         var ell = _part.Curves.CreateEllipse(
-            SketchPoint(parts[1], cx, cy),
-            SketchVectorForPlane(plane, 1.0, 0.0),
-            SketchVectorForPlane(plane, 0.0, 1.0),
+            FramePoint(fr, cx, cy),
+            FrameVector(fr, 1.0, 0.0),
+            FrameVector(fr, 0.0, 1.0),
             r, r, 0.0, 2.0 * Math.PI);
         sk.AddGeometry(ell, Sketch.InferConstraintsOption.InferNoConstraints);
         return OkJson("added circle d=" + dia + " at " + cx + "," + cy);
@@ -3063,11 +3126,11 @@ public static class NX_MCP_Loader
         double a1 = D(parts[5]), a2 = D(parts[6]);
         double rad1 = a1 * Math.PI / 180.0;
         double rad2 = a2 * Math.PI / 180.0;
-        string plane = GetSketchPlaneName(parts[1]);
+        PlaneFrame fr = FrameOf(parts[1]);
         var arc = _part.Curves.CreateArc(
-            SketchPoint(parts[1], cx, cy),
-            SketchVectorForPlane(plane, 1.0, 0.0),
-            SketchVectorForPlane(plane, 0.0, 1.0),
+            FramePoint(fr, cx, cy),
+            FrameVector(fr, 1.0, 0.0),
+            FrameVector(fr, 0.0, 1.0),
             r, rad1, rad2);
         sk.AddGeometry(arc, Sketch.InferConstraintsOption.InferNoConstraints);
         return OkJson("added arc r=" + r + " " + a1 + ".." + a2 + " deg at " + cx + "," + cy);
@@ -3218,7 +3281,7 @@ public static class NX_MCP_Loader
             new SelectionIntentRule[] { rule }, null, null, null,
             new Point3d(0.0, 0.0, 0.0), Section.Mode.Create, false);
 
-        Vector3d axis = SketchExtrudeAxis(GetSketchPlaneName(parts[1]));
+        Vector3d axis = FrameExtrudeAxis(parts[1]);
         if (reverse) axis = new Vector3d(-axis.X, -axis.Y, -axis.Z);
         var dir = _part.Directions.CreateDirection(
             new Point3d(0.0, 0.0, 0.0), axis,
@@ -3285,7 +3348,7 @@ public static class NX_MCP_Loader
         {
             NXOpen.Point axisPoint = _part.Points.CreatePoint(SketchPoint(parts[1], ax, ay));
             NXOpen.Direction axisDir = _part.Directions.CreateDirection(
-                axisPoint, SketchVectorForPlane(GetSketchPlaneName(parts[1]), vx, vy));
+                axisPoint, FrameVector(FrameOf(parts[1]), vx, vy));
             axis = _part.Axes.CreateAxis(axisPoint, axisDir, SmartObject.UpdateOption.WithinModeling);
         }
         catch (Exception e) { return ErrJson("revolve[axis] failed: " + e.Message); }
@@ -3323,14 +3386,28 @@ public static class NX_MCP_Loader
 
     private static string Mirror(string[] parts)
     {
-        if (parts.Length < 3) return ErrJson("usage: nx_mirror <body_id> <XY|XZ|YZ> [offset]");
+        if (parts.Length < 3) return ErrJson("usage: nx_mirror <body_id> <XY|XZ|YZ|PLANE_n> [offset]");
         Body body = GetBody(parts[1]);
-        string planeName = parts[2].ToUpperInvariant();
+        string planeName = parts[2].Trim().ToUpperInvariant();
         double offset = parts.Length > 3 ? D(parts[3]) : 0.0;
 
         Point3d origin;
         Vector3d mx, my, mz;
-        switch (planeName)
+        PlaneFrame fr;
+        if (_planeFrames.TryGetValue(planeName, out fr))
+        {
+            // registered datum plane: mirror about the plane as created;
+            // offset shifts along the plane's own normal (same convention as
+            // the axis-parallel planes below)
+            origin = new Point3d(
+                fr.O[0] + offset * fr.Z[0],
+                fr.O[1] + offset * fr.Z[1],
+                fr.O[2] + offset * fr.Z[2]);
+            mx = new Vector3d(fr.X[0], fr.X[1], fr.X[2]);
+            my = new Vector3d(fr.Y[0], fr.Y[1], fr.Y[2]);
+            mz = new Vector3d(fr.Z[0], fr.Z[1], fr.Z[2]);
+        }
+        else switch (planeName)
         {
             case "XY":
                 origin = new Point3d(0.0, 0.0, offset);
@@ -3345,7 +3422,13 @@ public static class NX_MCP_Loader
                 mx = new Vector3d(0, 1, 0); my = new Vector3d(0, 0, 1); mz = new Vector3d(1, 0, 0);
                 break;
             default:
-                return ErrJson("plane must be XY, XZ or YZ");
+            {
+                string known = _planeFrames.Count > 0
+                    ? " (registered planes: " + string.Join(", ", new List<string>(_planeFrames.Keys).ToArray()) + ")"
+                    : " (no datum planes registered in this session)";
+                return ErrJson("unknown mirror plane '" + planeName
+                    + "' - use XY, XZ, YZ or a PLANE_<n> id from nx_create_datum_plane" + known);
+            }
         }
         var m = new Matrix3x3();
         m.Xx = mx.X; m.Xy = mx.Y; m.Xz = mx.Z;
@@ -5126,6 +5209,9 @@ public static class NX_MCP_Loader
             string pid = "PLANE_" + _planeCounter;
             try { dp.SetName(pid); } catch { }
             _planes[pid] = dp;
+            // keep the exact frame (incl. flip / pn orientation) so sketches
+            // and mirrors can land on this plane with its own local axes
+            _planeFrames[pid] = FrameFromMatrix(org, m, new double[] { m.Zx, m.Zy, m.Zz });
             return "{\"ok\":true,\"plane_id\":\"" + Esc(pid) + "\""
                 + ",\"name\":\"" + Esc(DisplayName(dp)) + "\""
                 + ",\"tag\":" + dp.Tag
@@ -5988,72 +6074,81 @@ public static class NX_MCP_Loader
 
     private static Point3d SketchPoint(string sketchId, double u, double v)
     {
-        return SketchPointForPlane(GetSketchPlaneName(sketchId), u, v);
+        return FramePoint(FrameOf(sketchId), u, v);
     }
 
-    private static Point3d SketchPointForPlane(string plane, double u, double v)
+    // The frame a sketch draws in: datum-plane sketches use the exact frame
+    // stored at creation, principal-plane sketches (and external/unregistered
+    // ids, which historically drew on XY) use the canonical principal frames.
+    private static PlaneFrame FrameOf(string sketchId)
     {
-        switch (plane)
-        {
-            case "XZ": return new Point3d(u, 0.0, v);
-            case "YZ": return new Point3d(0.0, u, v);
-            default: return new Point3d(u, v, 0.0);
-        }
+        PlaneFrame fr;
+        if (_sketchFrames.TryGetValue(sketchId, out fr)) return fr;
+        return CanonicalFrame(GetSketchPlaneName(sketchId));
     }
 
-    private static Vector3d SketchVectorForPlane(string plane, double u, double v)
+    private static Point3d FramePoint(PlaneFrame fr, double u, double v)
     {
-        switch (plane)
-        {
-            case "XZ": return new Vector3d(u, 0.0, v);
-            case "YZ": return new Vector3d(0.0, u, v);
-            default: return new Vector3d(u, v, 0.0);
-        }
+        return new Point3d(
+            fr.O[0] + u * fr.X[0] + v * fr.Y[0],
+            fr.O[1] + u * fr.X[1] + v * fr.Y[1],
+            fr.O[2] + u * fr.X[2] + v * fr.Y[2]);
     }
 
-    private static Vector3d SketchPlaneNormal(string plane)
+    private static Vector3d FrameVector(PlaneFrame fr, double u, double v)
     {
-        // Normals are right-handed with the local (u,v) mapping above.
-        switch (plane)
-        {
-            case "XZ": return new Vector3d(0.0, -1.0, 0.0);
-            case "YZ": return new Vector3d(1.0, 0.0, 0.0);
-            default: return new Vector3d(0.0, 0.0, 1.0);
-        }
+        return new Vector3d(
+            u * fr.X[0] + v * fr.Y[0],
+            u * fr.X[1] + v * fr.Y[1],
+            u * fr.X[2] + v * fr.Y[2]);
     }
 
-    private static Vector3d SketchLocalXAxis(string plane)
+    private static Vector3d FrameExtrudeAxis(string sketchId)
     {
-        switch (plane)
-        {
-            case "YZ": return new Vector3d(0.0, 1.0, 0.0);
-            default: return new Vector3d(1.0, 0.0, 0.0);
-        }
+        PlaneFrame fr;
+        if (_sketchFrames.TryGetValue(sketchId, out fr))
+            return new Vector3d(fr.Ex[0], fr.Ex[1], fr.Ex[2]);
+        return SketchExtrudeAxis(GetSketchPlaneName(sketchId));
     }
 
-    private static Matrix3x3 SketchPlaneMatrix(string plane)
+    // Canonical principal-plane frames - must stay numerically identical to
+    // the pre-frame switch mapping (XZ local normal -Y, extrude +Y etc.).
+    private static PlaneFrame CanonicalFrame(string plane)
     {
-        Matrix3x3 m = new Matrix3x3();
+        PlaneFrame f = new PlaneFrame();
         if (plane == "XZ")
         {
             // local x -> +X, local y -> +Z, local normal -> -Y
-            m.Xx = 1.0; m.Xy = 0.0;  m.Xz = 0.0;
-            m.Yx = 0.0; m.Yy = 0.0;  m.Yz = 1.0;
-            m.Zx = 0.0; m.Zy = -1.0; m.Zz = 0.0;
+            f.X = new double[] { 1, 0, 0 };
+            f.Y = new double[] { 0, 0, 1 };
+            f.Z = new double[] { 0, -1, 0 };
+            f.Ex = new double[] { 0, 1, 0 };  // stable user-facing +Y
         }
         else if (plane == "YZ")
         {
             // local x -> +Y, local y -> +Z, local normal -> +X
-            m.Xx = 0.0; m.Xy = 1.0; m.Xz = 0.0;
-            m.Yx = 0.0; m.Yy = 0.0; m.Yz = 1.0;
-            m.Zx = 1.0; m.Zy = 0.0; m.Zz = 0.0;
+            f.X = new double[] { 0, 1, 0 };
+            f.Y = new double[] { 0, 0, 1 };
+            f.Z = new double[] { 1, 0, 0 };
+            f.Ex = new double[] { 1, 0, 0 };
         }
         else
         {
-            m.Xx = 1.0; m.Xy = 0.0; m.Xz = 0.0;
-            m.Yx = 0.0; m.Yy = 1.0; m.Yz = 0.0;
-            m.Zx = 0.0; m.Zy = 0.0; m.Zz = 1.0;
+            f.X = new double[] { 1, 0, 0 };
+            f.Y = new double[] { 0, 1, 0 };
+            f.Z = new double[] { 0, 0, 1 };
+            f.Ex = new double[] { 0, 0, 1 };
         }
+        return f;
+    }
+
+    private static Matrix3x3 SketchPlaneMatrix(string plane)
+    {
+        PlaneFrame f = CanonicalFrame(plane);
+        Matrix3x3 m = new Matrix3x3();
+        m.Xx = f.X[0]; m.Xy = f.X[1]; m.Xz = f.X[2];
+        m.Yx = f.Y[0]; m.Yy = f.Y[1]; m.Yz = f.Y[2];
+        m.Zx = f.Z[0]; m.Zy = f.Z[1]; m.Zz = f.Z[2];
         return m;
     }
 

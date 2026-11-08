@@ -121,11 +121,9 @@ async def test_certified_tools_publish_strict_input_and_output_schemas():
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
 
     assert tools["nx_create_part"].input_schema["properties"]["units"]["enum"] == ["mm", "inch"]
-    assert tools["nx_create_sketch"].input_schema["properties"]["plane"]["enum"] == [
-        "XY",
-        "XZ",
-        "YZ",
-    ]
+    # plane is a validated plain string (principal planes + PLANE_<n> datum
+    # ids), not an enum - see _resolve_plane
+    assert tools["nx_create_sketch"].input_schema["properties"]["plane"]["type"] == "string"
     assert tools["nx_extrude"].input_schema["properties"]["distance"]["exclusiveMinimum"] == 0
     assert all(tool.output_schema is not None for tool in tools.values())
 
@@ -524,3 +522,60 @@ async def test_save_part_as_resolves_workspace(tmp_path: Path):
     assert result.is_error is False
     assert bridge.calls == [("nx_save_part_as", {"path": str(tmp_path / "OP10.prt")})]
     assert result.structured_content["saved_path"] == str(tmp_path / "OP10.prt")
+
+
+# ---- plane args: principal planes + PLANE_<n> datum ids (2026-11-09) -------
+
+
+def _obj_bridge_response(kind: str, obj_id: str) -> dict:
+    return {
+        "status": "success",
+        "message": "created",
+        "object": {"id": obj_id, "kind": kind, "name": "", "part_id": ""},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "params", "kind", "expected"),
+    [
+        ("nx_create_sketch", {"plane": "XZ"}, "sketch", "XZ"),
+        ("nx_create_sketch", {"plane": " plane_2 "}, "sketch", "PLANE_2"),
+        ("nx_mirror", {"body_id": "BODY_1", "plane": "PLANE_7"}, "body", "PLANE_7"),
+        ("nx_mirror", {"body_id": "BODY_1", "plane": "yz", "offset": 4.0}, "body", "YZ"),
+    ],
+)
+async def test_plane_args_accept_datum_ids_normalized(tool, params, kind, expected):
+    bridge = RecordingBridge(_obj_bridge_response(kind, "obj-1"))
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(tool, params)
+
+    assert result.is_error is False
+    method, sent = bridge.calls[0]
+    assert method == tool
+    assert sent["plane"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "params"),
+    [
+        ("nx_create_sketch", {"plane": "PLANE_X"}),
+        ("nx_create_sketch", {"plane": "plane 1"}),
+        ("nx_create_sketch", {"plane": ""}),
+        ("nx_mirror", {"body_id": "BODY_1", "plane": "PLANE_"}),
+        ("nx_mirror", {"body_id": "BODY_1", "plane": "AB"}),
+    ],
+)
+async def test_plane_args_reject_malformed_ids_before_bridge(tool, params):
+    bridge = RecordingBridge({"status": "success", "message": "created"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(tool, params)
+
+    assert result.is_error
+    assert "NX_BAD_PLANE_PARAMS" in result.content[0].text
+    assert bridge.calls == []
