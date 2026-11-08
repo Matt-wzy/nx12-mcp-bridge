@@ -105,6 +105,12 @@
 //                                           与成品层显示切换的原语；1=设为工作层
 //                                           (UF 语义：原工作层自动降为可选)；
 //                                           状态名在 Python 侧映射，Loader 只收 1..4)
+//   nx_create_datum_plane XY|XZ|YZ [offset=f] [flip=1]
+//                                          (固定基准面：平行于基准平面并沿其全局轴
+//                                           偏移——XY→z=offset XZ→y=offset YZ→x=offset；
+//                                           flip=1 反转法向。装夹/对刀基准、划线基准)
+//   nx_create_datum_plane pn <ox> <oy> <oz> <nx> <ny> <nz>
+//                                          (点+法向任意基准面，法向自动归一化)
 //   nx_create_stock <box|cyl> [body_id] [allow=a] [axis=x|y|z] [dia=d] [len=l] [ra=r] [aa=r]
 //                                    (毛坯生成：包络体 bbox 加工余量 box=长方体/cyl=圆柱
 //                                     棒料（径向盖 bbox 对角线，dia= 可传标准棒料直径），
@@ -165,10 +171,12 @@ public static class NX_MCP_Loader
     private static readonly Dictionary<string, Sketch> _sketches = new Dictionary<string, Sketch>();
     private static readonly Dictionary<string, string> _sketchPlanes = new Dictionary<string, string>();
     private static readonly Dictionary<string, Body> _bodies = new Dictionary<string, Body>();
+    private static readonly Dictionary<string, DatumPlane> _planes = new Dictionary<string, DatumPlane>();
     private static readonly Dictionary<string, Tag> _explosions = new Dictionary<string, Tag>();
     private static int _explosionCounter;
     private static int _sketchCounter;
     private static int _bodyCounter;
+    private static int _planeCounter;
     private static string _partPath;
 
     private static string LogPath
@@ -518,6 +526,8 @@ public static class NX_MCP_Loader
                 return ListLayersCmd(parts);
             case "nx_set_layer_status":
                 return SetLayerStatus(parts);
+            case "nx_create_datum_plane":
+                return CreateDatumPlane(parts);
             case "nx_probe_uisel":
                 return ProbeUiSelection();
             case "nx_read_sketch":
@@ -2916,8 +2926,10 @@ public static class NX_MCP_Loader
         _sketches.Clear();
         _sketchPlanes.Clear();
         _bodies.Clear();
+        _planes.Clear();
         _sketchCounter = 0;
         _bodyCounter = 0;
+        _planeCounter = 0;
     }
 
     private static string SavePart()
@@ -4985,6 +4997,166 @@ public static class NX_MCP_Loader
         try { n = o.Name; } catch { }
         if (string.IsNullOrEmpty(n)) { try { n = o.JournalIdentifier; } catch { } }
         return n ?? "";
+    }
+
+    // nx_create_datum_plane XY|XZ|YZ [offset=f] [flip=1]
+    // nx_create_datum_plane pn <ox> <oy> <oz> <nx> <ny> <nz>
+    // Fixed datum plane feature (基准面): axis-parallel plane at a signed
+    // offset along the base plane's global axis (XY -> z=offset, XZ -> y=
+    // offset, YZ -> x=offset; frame orientation reuses the nx_create_sketch
+    // matrix conventions), or an arbitrary point+normal plane (normal
+    // auto-normalized; near-zero normal rejected). 装夹/对刀基准、划线基准,
+    // and the future "sketch on datum plane" prerequisite.
+    // Route: Part.Datums.CreateFixedDatumPlane(origin, orthonormal matrix) -
+    // NX3 factory, no builder; the factory REJECTS non-orthonormal frames,
+    // so flip/point-normal frames are built by rotating 180 deg about local
+    // X (det=+1) resp. Gram-Schmidt from a stable up vector. Read-back via
+    // Plane.Origin/.Normal - a plane that did not land where asked is an
+    // error, not a success (write-tool discipline).
+    private static string CreateDatumPlane(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_create_datum_plane XY|XZ|YZ [offset=f] [flip=1]"
+                + " | nx_create_datum_plane pn <ox> <oy> <oz> <nx> <ny> <nz>");
+        if (_part == null) return ErrJson("no active part");
+        try
+        {
+            string mode = parts[1].Trim().ToUpperInvariant();
+            double[] org = new double[3];
+            double[] nrm = new double[3];
+            Matrix3x3 m = new Matrix3x3();
+            double[] zAxis;   // plane normal for the offset/flip math
+
+            if (mode == "PN")
+            {
+                if (parts.Length < 8)
+                    return ErrJson("pn form needs 6 numbers:"
+                        + " nx_create_datum_plane pn <ox> <oy> <oz> <nx> <ny> <nz>");
+                for (int i = 0; i < 6; i++)
+                {
+                    double v;
+                    if (!double.TryParse(parts[2 + i], NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out v))
+                        return ErrJson("pn value " + i + " is not a number: " + parts[2 + i]);
+                    if (i < 3) org[i] = v; else nrm[i - 3] = v;
+                }
+                double len = Math.Sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+                if (len < 1e-9)
+                    return ErrJson("normal vector is degenerate (length "
+                        + len.ToString("E2", CultureInfo.InvariantCulture) + ")");
+                for (int i = 0; i < 3; i++) nrm[i] /= len;
+                zAxis = nrm;
+                // Gram-Schmidt from a stable up vector -> orthonormal frame
+                double[] up = Math.Abs(nrm[2]) > 0.9
+                    ? new double[] { 0.0, 1.0, 0.0 } : new double[] { 0.0, 0.0, 1.0 };
+                double[] xx = Cross(up, nrm);
+                double xl = Math.Sqrt(xx[0] * xx[0] + xx[1] * xx[1] + xx[2] * xx[2]);
+                for (int i = 0; i < 3; i++) xx[i] /= xl;
+                double[] yy = Cross(nrm, xx);
+                m.Xx = xx[0]; m.Xy = xx[1]; m.Xz = xx[2];
+                m.Yx = yy[0]; m.Yy = yy[1]; m.Yz = yy[2];
+                m.Zx = nrm[0]; m.Zy = nrm[1]; m.Zz = nrm[2];
+            }
+            else if (mode == "XY" || mode == "XZ" || mode == "YZ")
+            {
+                double offset = 0.0; bool flip = false;
+                for (int i = 2; i < parts.Length; i++)
+                {
+                    string p = parts[i];
+                    int eq = p.IndexOf('=');
+                    if (eq <= 0) return ErrJson("bad option: " + p);
+                    string key = p.Substring(0, eq).Trim().ToLowerInvariant();
+                    string val = p.Substring(eq + 1).Trim();
+                    if (key == "offset")
+                    {
+                        if (!double.TryParse(val, NumberStyles.Float,
+                                CultureInfo.InvariantCulture, out offset))
+                            return ErrJson("offset is not a number: " + val);
+                    }
+                    else if (key == "flip") { flip = val == "1"; }
+                    else return ErrJson("unknown option: " + p);
+                }
+                m = SketchPlaneMatrix(mode);
+                zAxis = new double[] { m.Zx, m.Zy, m.Zz };
+                // offset along the base plane's GLOBAL axis (XY->z, XZ->y,
+                // YZ->x) - the user-facing convention, independent of the
+                // frame's normal sign (XZ frame normal is -Y)
+                int ax = mode == "XY" ? 2 : (mode == "XZ" ? 1 : 0);
+                org[ax] = offset;
+                if (flip)
+                {
+                    // rotate the frame 180 deg about local X (det stays +1):
+                    // local y -> -y, local normal -> -normal
+                    m.Yx = -m.Yx; m.Yy = -m.Yy; m.Yz = -m.Yz;
+                    m.Zx = -m.Zx; m.Zy = -m.Zy; m.Zz = -m.Zz;
+                    nrm = new double[] { -zAxis[0], -zAxis[1], -zAxis[2] };
+                }
+                else nrm = zAxis;
+            }
+            else return ErrJson("plane must be XY, XZ, YZ or pn: " + parts[1]);
+
+            Point3d origin = new Point3d(org[0], org[1], org[2]);
+            DatumPlane dp = _part.Datums.CreateFixedDatumPlane(origin, m);
+            if (dp == null)
+                return ErrJson("CreateFixedDatumPlane returned null");
+
+            // read-back: the plane must sit where it was asked
+            Point3d rbO = dp.Origin;
+            Vector3d rbN = dp.Normal;
+            double nl = Math.Sqrt(rbN.X * rbN.X + rbN.Y * rbN.Y + rbN.Z * rbN.Z);
+            if (nl < 1e-9)
+                return ErrJson("created plane reports a degenerate normal");
+            double[] eN = { rbN.X / nl, rbN.Y / nl, rbN.Z / nl };
+            double dot = eN[0] * nrm[0] + eN[1] * nrm[1] + eN[2] * nrm[2];
+            double doErr = Math.Abs(dot - 1.0);
+            double oErr = Math.Sqrt(
+                (rbO.X - org[0]) * (rbO.X - org[0])
+                + (rbO.Y - org[1]) * (rbO.Y - org[1])
+                + (rbO.Z - org[2]) * (rbO.Z - org[2]));
+            if (doErr > 1e-6 || oErr > 1e-6)
+                return ErrJson("datum plane did not land where asked"
+                    + " (origin err " + oErr.ToString("G3", CultureInfo.InvariantCulture)
+                    + ", normal err " + doErr.ToString("G3", CultureInfo.InvariantCulture)
+                    + ") - read-back normal ("
+                    + eN[0].ToString("G6", CultureInfo.InvariantCulture) + ","
+                    + eN[1].ToString("G6", CultureInfo.InvariantCulture) + ","
+                    + eN[2].ToString("G6", CultureInfo.InvariantCulture) + ")");
+
+            _planeCounter++;
+            string pid = "PLANE_" + _planeCounter;
+            try { dp.SetName(pid); } catch { }
+            _planes[pid] = dp;
+            return "{\"ok\":true,\"plane_id\":\"" + Esc(pid) + "\""
+                + ",\"name\":\"" + Esc(DisplayName(dp)) + "\""
+                + ",\"tag\":" + dp.Tag
+                + ",\"mode\":\"" + Esc(mode.ToLowerInvariant()) + "\""
+                + ",\"origin\":[" + V3(rbO.X) + "," + V3(rbO.Y) + "," + V3(rbO.Z) + "]"
+                + ",\"normal\":[" + V3(eN[0]) + "," + V3(eN[1]) + "," + V3(eN[2]) + "]"
+                + ",\"message\":\"datum plane " + pid + " created"
+                + " origin=(" + V3(rbO.X) + "," + V3(rbO.Y) + "," + V3(rbO.Z) + ")"
+                + " normal=(" + V3(eN[0]) + "," + V3(eN[1]) + "," + V3(eN[2]) + ")\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_datum_plane failed: " + e.Message);
+        }
+    }
+
+    private static double[] Cross(double[] a, double[] b)
+    {
+        return new double[]
+        {
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        };
+    }
+
+    private static string V3(double v)
+    {
+        // 13 decimals: unit-normal echoes must round-trip at ~1e-9 tolerance
+        return v.ToString("0.#############", CultureInfo.InvariantCulture);
     }
 
     // Reflection probe: what does this NX build expose for reading the

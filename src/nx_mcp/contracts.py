@@ -384,6 +384,25 @@ class SetLayerStatusResult(BaseModel):
     message: str = ""
 
 
+class DatumPlaneResult(BaseModel):
+    """Result of nx_create_datum_plane (fixed datum plane, read-back verified).
+
+    plane_id is the session registration (PLANE_<n>); origin/normal echo the
+    Plane read-back from NX (unit normal) - a plane that did not land where
+    asked is a loader error, never a success."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    plane_id: str = ""
+    name: str = ""
+    tag: int = 0
+    mode: str = ""
+    origin: list[float] = Field(default_factory=list)
+    normal: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
 class ToolSuccess(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

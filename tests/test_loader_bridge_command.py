@@ -1262,3 +1262,62 @@ def test_adapt_set_layer_status_readback():
     assert adapted["before"] == 2
     assert adapted["work_layer"] == 1
     SetLayerStatusResult(**adapted)
+
+
+# ---- datum plane (基准面：装夹/对刀基准) --------------------------------------
+
+
+def test_datum_plane_wire_format_axis():
+    # offset=0 stays off the wire (loader default), flip=1 appends
+    assert (
+        _command("nx_create_datum_plane", {"plane": "XY"})
+        == "nx_create_datum_plane XY"
+    )
+    assert (
+        _command("nx_create_datum_plane", {"plane": "XZ", "offset": 10.0})
+        == "nx_create_datum_plane XZ offset=10"
+    )
+    assert (
+        _command(
+            "nx_create_datum_plane",
+            {"plane": "YZ", "offset": -5.5, "flip": True},
+        )
+        == "nx_create_datum_plane YZ offset=-5.5 flip=1"
+    )
+
+
+def test_datum_plane_wire_format_point_normal():
+    cmd = _command(
+        "nx_create_datum_plane",
+        {
+            "plane": "pn",
+            "origin": {"x": 10.0, "y": 20.0, "z": 30.0},
+            "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+        },
+    )
+    assert cmd == "nx_create_datum_plane pn 10 20 30 0 0 1"
+
+
+def test_datum_plane_adapt_readback():
+    from nx_mcp.contracts import DatumPlaneResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_create_datum_plane",
+        {"plane": "XY", "offset": 10.0},
+        {
+            "ok": True,
+            "plane_id": "PLANE_1",
+            "name": "PLANE_1",
+            "tag": 500,
+            "mode": "xy",
+            "origin": [0.0, 0.0, 10.0],
+            "normal": [0.0, 0.0, 1.0],
+            "message": "datum plane PLANE_1 created",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["plane_id"] == "PLANE_1"
+    assert adapted["origin"] == [0.0, 0.0, 10.0]
+    assert adapted["normal"] == [0.0, 0.0, 1.0]
+    DatumPlaneResult(**adapted)

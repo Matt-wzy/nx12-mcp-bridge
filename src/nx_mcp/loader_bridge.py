@@ -142,6 +142,23 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             int(params.get("layer", 0)),
             int(params.get("status", 0)),
         )
+    # ---- datum plane (基准面：装夹/对刀基准、划线基准) ------------------------
+    if method == "nx_create_datum_plane":
+        tokens = ["nx_create_datum_plane", str(params["plane"])]
+        if str(params["plane"]).strip().lower() == "pn":
+            o = params["origin"]
+            n = params["normal"]
+            tokens += [
+                _fmt(float(o["x"])), _fmt(float(o["y"])), _fmt(float(o["z"])),
+                _fmt(float(n["x"])), _fmt(float(n["y"])), _fmt(float(n["z"])),
+            ]
+        else:
+            offset = float(params.get("offset", 0.0) or 0.0)
+            if offset != 0.0:
+                tokens.append("offset=" + _fmt(offset))
+            if params.get("flip"):
+                tokens.append("flip=1")
+        return " ".join(tokens)
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1152,6 +1169,17 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "layer_status_name": str(resp.get("layer_status_name", "")),
             "before": int(resp.get("before", -1)),
             "work_layer": int(resp.get("work_layer", 0)),
+            "message": msg,
+        }
+    if method == "nx_create_datum_plane":
+        return {
+            "status": "success",
+            "plane_id": str(resp.get("plane_id", "")),
+            "name": str(resp.get("name", "")),
+            "tag": int(resp.get("tag", 0)),
+            "mode": str(resp.get("mode", "")),
+            "origin": [float(v) for v in resp.get("origin") or []],
+            "normal": [float(v) for v in resp.get("normal") or []],
             "message": msg,
         }
     if method == "nx_extrude":

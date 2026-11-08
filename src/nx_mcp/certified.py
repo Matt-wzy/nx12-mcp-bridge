@@ -17,6 +17,7 @@ from nx_mcp.contracts import (
     AssemblyListResult,
     AttributeListResult,
     ComponentAddResult,
+    DatumPlaneResult,
     ExplosionListResult,
     ExplosionResult,
     ExportResult,
@@ -500,6 +501,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_set_layer",
     "nx_list_layers",
     "nx_set_layer_status",
+    # 基准面（装夹/对刀基准、划线基准；Part.Datums.CreateFixedDatumPlane
+    # 直接工厂路，正交规范形内置构造；Origin/Normal 回读自校验）
+    "nx_create_datum_plane",
     # 简单剖视图（UFUN CreateSimpleSxview 路线，工艺图纸核心刚需）
     "nx_create_section_view",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
@@ -2460,6 +2464,43 @@ def create_certified_server(
                 {"layer": layer, "status": _layer_status_int(status)},
             )
         )
+
+    @mcp.tool()
+    async def nx_create_datum_plane(
+        plane: str,
+        offset: float = 0.0,
+        flip: bool = False,
+        origin: dict[str, float] | None = None,
+        normal: dict[str, float] | None = None,
+    ) -> DatumPlaneResult:
+        """Create a fixed datum plane (基准面 - machining setup / datum primitive).
+
+        plane is "XY" / "XZ" / "YZ" for an axis-parallel plane placed at
+        offset along the base plane's global axis (XY -> z=offset, XZ ->
+        y=offset, YZ -> x=offset) with flip=True reversing the plane normal;
+        or "pn" with origin={x,y,z} + normal={x,y,z} for an arbitrary plane
+        (normal auto-normalized, near-zero normal rejected). Route:
+        Part.Datums.CreateFixedDatumPlane - the factory rejects non-orthonormal
+        frames, so flip rotates 180 deg about local X and pn builds a
+        Gram-Schmidt frame from a stable up vector. Read-back verified: the
+        response echoes Origin/Normal read back from NX and a plane that did
+        not land where asked is an error, not a success. Registered as
+        PLANE_<n>. 装夹/对刀基准、划线基准，后续"在基准面上建草图"的前置。
+        """
+        params: dict[str, Any] = {"plane": plane}
+        if plane.strip().lower() == "pn":
+            if not origin or not normal:
+                raise NXToolError(
+                    "NX_BAD_DATUM_PLANE_PARAMS",
+                    "plane='pn' needs origin={x,y,z} and normal={x,y,z}",
+                )
+            params["origin"] = origin
+            params["normal"] = normal
+        else:
+            params["offset"] = offset
+            if flip:
+                params["flip"] = True
+        return DatumPlaneResult(**await call("nx_create_datum_plane", params))
 
     if enable_experimental:
         from nx_mcp.experimental import add_experimental_tools
