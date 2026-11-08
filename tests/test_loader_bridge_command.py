@@ -1550,3 +1550,46 @@ def test_component_attr_adapt_readback():
     assert adapted["status"] == "success"
     assert adapted["saved"] is True
     ComponentAttrResult(**adapted)
+
+
+def test_move_component_wire_format():
+    assert (
+        _command(
+            "nx_move_component",
+            {"component": "CLAMP_A", "dx": 10.0, "dy": -5.0, "dz": 2.5},
+        )
+        == "nx_move_component CLAMP_A 10 -5 2.5"
+    )
+    assert (
+        _command(
+            "nx_move_component",
+            {"component": "PLATE", "dx": 0.0, "dy": 0.0, "dz": 0.0,
+             "rot": {"xx": 1, "xy": 0, "xz": 0, "yx": 0, "yy": 1, "yz": 0,
+                     "zx": 0, "zy": 0, "zz": 1},
+             "save": True},
+        )
+        == "nx_move_component PLATE 0 0 0 rot=1,0,0,0,1,0,0,0,1 save=1"
+    )
+
+
+def test_move_component_adapt_readback():
+    from nx_mcp.contracts import ComponentMoveResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_move_component",
+        {"component": "CLAMP_A", "dx": 10.0, "dy": 0.0, "dz": 0.0},
+        {
+            "ok": True,
+            "component": "CLAMP_A",
+            "translation": [10.0, 0.0, 0.0],
+            "rotated": False,
+            "origin": [10.0, 0.0, 0.0],
+            "orientation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "saved": False,
+            "message": "moved CLAMP_A by (10,0,0)",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["origin"] == [10.0, 0.0, 0.0]
+    ComponentMoveResult(**adapted)

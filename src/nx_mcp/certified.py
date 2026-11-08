@@ -19,6 +19,7 @@ from nx_mcp.contracts import (
     AttributeListResult,
     ComponentAddResult,
     ComponentAttrResult,
+    ComponentMoveResult,
     ImportAttrsResult,
     DatumAxisResult,
     DatumPlaneResult,
@@ -616,6 +617,8 @@ CERTIFIED_TOOL_NAMES = {
     # CSV 批量导入 Excel 属性表——材料/图号从表格批量进装配，纯 Python 侧循环）
     "nx_set_component_attribute",
     "nx_import_attributes_csv",
+    # 装配组件重定位（夹具/合件装配放置；平移+可选增量旋转，读回自校验）
+    "nx_move_component",
     # WAVE 链接 / 草图读取 / 尺寸改值（NX12 适配，2026-11 已在管道实测）
     "nx_create_wave_link",
     "nx_read_sketch",
@@ -1495,6 +1498,39 @@ def create_certified_server(
             status="success", imported=imported, failed=failed,
             rows=rows, message=message,
         )
+
+    @mcp.tool()
+    async def nx_move_component(
+        component: str,
+        dx: float,
+        dy: float,
+        dz: float,
+        rot: dict[str, float] | None = None,
+        save: bool = False,
+    ) -> ComponentMoveResult:
+        """Reposition a component in the assembly (夹具/合件装配放置).
+
+        ``component`` matches the instance name (nx_list_assembly) or the part
+        file basename; dx/dy/dz is the DISPLACEMENT vector in assembly
+        coordinates. rot={xx,xy,xz,yx,yy,yz,zx,zy,zz} optionally applies an
+        incremental rotation as a row-major right-handed orthonormal matrix
+        (rounded input tolerated to 1e-4). The read-back origin must have
+        moved by exactly the asked delta - a component that did not land
+        where asked is an error. save=True saves the parent assembly. The
+        response echoes the post-move origin/orientation."""
+        params: dict[str, Any] = {
+            "component": component, "dx": dx, "dy": dy, "dz": dz,
+            "save": bool(save),
+        }
+        if rot is not None:
+            for key in ("xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"):
+                if not isinstance(rot, dict) or key not in rot:
+                    _bad_wcs(
+                        f"rot must be a dict with 9 keys"
+                        f" xx/xy/xz/yx/yy/yz/zx/zy/zz (missing {key!r})"
+                    )
+            params["rot"] = rot
+        return ComponentMoveResult(**await call("nx_move_component", params))
 
     @mcp.tool()
     async def nx_measure_distance(

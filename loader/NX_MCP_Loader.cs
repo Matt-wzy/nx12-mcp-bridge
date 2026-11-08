@@ -54,6 +54,11 @@
 //                                                    材料图号数据上游；按实例名或部件
 //                                                    文件名匹配，歧义拒绝；save=1 同时
 //                                                    保存子件 .prt)
+//   nx_move_component <component> <dx> <dy> <dz> [rot=9值csv] [save=1]
+//                                                   (装配组件重定位：平移矢量+可选
+//                                                    增量旋转矩阵（行主序右手正交），
+//                                                    读回原点增量自校验；save=1 保存
+//                                                    装配)
 //   nx_add_component <child_prt> [name=..] [refset=..] [x=..] [y=..] [z=..] [layer=..]
 //                                                   (装配添加组件：把已有 prt 加为当前件组件，
 //                                                    ComponentAssembly.AddComponent 路线，
@@ -534,6 +539,8 @@ public static class NX_MCP_Loader
                 return SetAttributeCmd(parts);
             case "nx_set_component_attribute":
                 return SetComponentAttribute(parts);
+            case "nx_move_component":
+                return MoveComponentCmd(parts);
             case "nx_list_attributes":
                 return ListAttributes(parts);
             case "nx_create_sheet_border":
@@ -2562,6 +2569,69 @@ public static class NX_MCP_Loader
         }
     }
 
+    // Resolve a component by instance name (first) or part file basename
+    // (fallback, with or without .prt). Returns null + error message when no
+    // or ambiguous match - ambiguity is refused even between instances of the
+    // same prototype (refuse instead of guessing which instance moves).
+    private static string ResolveComponent(string target,
+        out NXOpen.Assemblies.Component resolved)
+    {
+        resolved = null;
+        NXOpen.Assemblies.Component root = _part.ComponentAssembly.RootComponent;
+        if (root == null) return "part has no components (not an assembly)";
+        var all = new List<NXOpen.Assemblies.Component>();
+        CollectComponents(root, all);
+        var matches = new List<NXOpen.Assemblies.Component>();
+        foreach (NXOpen.Assemblies.Component c in all)
+        {
+            string cn = "";
+            try { cn = c.Name ?? ""; } catch { }
+            if (cn == target) matches.Add(c);
+        }
+        if (matches.Count == 0)
+        {
+            string t2 = target.EndsWith(".prt", StringComparison.OrdinalIgnoreCase)
+                ? target : target + ".prt";
+            foreach (NXOpen.Assemblies.Component c in all)
+            {
+                string p = "";
+                try { p = (c.Prototype as NXOpen.BasePart) != null
+                    ? ((NXOpen.BasePart)c.Prototype).FullPath ?? "" : ""; } catch { }
+                if (p.Length > 0 && p.EndsWith(t2, StringComparison.OrdinalIgnoreCase)
+                    && (p.Length == t2.Length || p[p.Length - t2.Length - 1] == '\\'
+                        || p[p.Length - t2.Length - 1] == '/'))
+                    matches.Add(c);
+            }
+        }
+        if (matches.Count == 0)
+        {
+            var known = new StringBuilder();
+            foreach (NXOpen.Assemblies.Component c in all)
+            {
+                if (known.Length > 0) known.Append(", ");
+                string cn = ""; try { cn = c.Name ?? c.DisplayName; } catch { }
+                known.Append(cn);
+            }
+            return "unknown component " + target
+                + (known.Length > 0 ? " (components: " + known.ToString() + ")"
+                                    : " (assembly is empty)");
+        }
+        if (matches.Count > 1)
+        {
+            var names = new List<string>();
+            foreach (NXOpen.Assemblies.Component c in matches)
+            {
+                try { names.Add((c.Prototype as NXOpen.BasePart) != null
+                    ? ((NXOpen.BasePart)c.Prototype).FullPath : "?"); } catch { }
+            }
+            return "component id " + target + " matches " + matches.Count
+                + " instances (" + string.Join("; ", names.ToArray())
+                + ") - disambiguate by part file path";
+        }
+        resolved = matches[0];
+        return null;
+    }
+
     // nx_set_component_attribute <component> <name> <value...> [save=1]
     // Attribute writes land on the child PART (component.Prototype), NOT the
     // occurrence instance - nx_list_assembly / nx_export_bom_csv read attrs
@@ -2569,8 +2639,6 @@ public static class NX_MCP_Loader
     // BOM. The part must be loaded in session (Prototype resolves only when
     // loaded). save=1 additionally saves the child part (session edits do not
     // reach the .prt file otherwise - the wave-link save lesson).
-    // Matching: exact instance name first, then part file basename (with or
-    // without .prt); ambiguous matches are rejected with the candidate list.
     private static string SetComponentAttribute(string[] parts)
     {
         if (parts.Length < 4)
@@ -2579,9 +2647,6 @@ public static class NX_MCP_Loader
         {
             _session = Session.GetSession();
             if (_part == null) return ErrJson("no active part; run nx_create_part first");
-            NXOpen.Assemblies.Component root = _part.ComponentAssembly.RootComponent;
-            if (root == null)
-                return ErrJson("part has no components (not an assembly)");
 
             // options may trail: strip a trailing save=N token
             bool save = false;
@@ -2601,60 +2666,9 @@ public static class NX_MCP_Loader
             }
             string value = sb.ToString().Trim();
 
-            var all = new List<NXOpen.Assemblies.Component>();
-            CollectComponents(root, all);
-            var matches = new List<NXOpen.Assemblies.Component>();
-            foreach (NXOpen.Assemblies.Component c in all)
-            {
-                string cn = "";
-                try { cn = c.Name ?? ""; } catch { }
-                if (cn == target) { matches.Add(c); }
-            }
-            if (matches.Count == 0)
-            {
-                // fall back to part file basename (with or without .prt)
-                string t2 = target.EndsWith(".prt", StringComparison.OrdinalIgnoreCase)
-                    ? target : target + ".prt";
-                foreach (NXOpen.Assemblies.Component c in all)
-                {
-                    string p = "";
-                    try { p = (c.Prototype as NXOpen.BasePart) != null
-                        ? ((NXOpen.BasePart)c.Prototype).FullPath ?? "" : ""; } catch { }
-                    if (p.Length > 0 && p.EndsWith(t2, StringComparison.OrdinalIgnoreCase)
-                        && (p.Length == t2.Length || p[p.Length - t2.Length - 1] == '\\'
-                            || p[p.Length - t2.Length - 1] == '/'))
-                        matches.Add(c);
-                }
-            }
-            if (matches.Count == 0)
-            {
-                var known = new StringBuilder();
-                foreach (NXOpen.Assemblies.Component c in all)
-                {
-                    if (known.Length > 0) known.Append(", ");
-                    string cn = ""; try { cn = c.Name ?? c.DisplayName; } catch { }
-                    known.Append(cn);
-                }
-                return ErrJson("unknown component " + target
-                    + (known.Length > 0 ? " (components: " + known.ToString() + ")"
-                                        : " (assembly is empty)"));
-            }
-            if (matches.Count > 1)
-            {
-                // same instance name used twice is ambiguous even if the two
-                // instances share a prototype - refuse instead of guessing
-                var names = new List<string>();
-                foreach (NXOpen.Assemblies.Component c in matches)
-                {
-                    try { names.Add((c.Prototype as NXOpen.BasePart) != null
-                        ? ((NXOpen.BasePart)c.Prototype).FullPath : "?"); } catch { }
-                }
-                return ErrJson("component id " + target + " matches "
-                    + matches.Count + " instances (" + string.Join("; ", names.ToArray())
-                    + ") - disambiguate by part file path");
-            }
-
-            NXOpen.Assemblies.Component comp = matches[0];
+            NXOpen.Assemblies.Component comp;
+            string merr = ResolveComponent(target, out comp);
+            if (merr != null) return ErrJson(merr);
             NXOpen.BasePart proto = comp.Prototype as NXOpen.BasePart;
             if (proto == null)
                 return ErrJson("component " + target + " part is not loaded in session"
@@ -2708,6 +2722,139 @@ public static class NX_MCP_Loader
         {
             list.Add(child);
             CollectComponents(child, list);
+        }
+    }
+
+    // nx_move_component <component> <dx> <dy> <dz> [rot=xx,xy,xz,yx,yy,yz,zx,zy,zz] [save=1]
+    // Reposition a component (fixture / sub-assembly placement, 工艺装配常用).
+    // Route: ComponentAssembly.MoveComponent(Component, Vector3d, Matrix3x3)
+    // (reflection-probed NX12 signature). Translation is the DISPLACEMENT
+    // vector; read-back via Component.GetPosition(out origin, out orientation)
+    // verifies the origin delta exactly. rot= is an incremental rotation as a
+    // row-major orthonormal matrix (rounded input tolerated to 1e-4); the
+    // resulting orientation is echoed so the empirical pre/post convention is
+    // pinned by the live test. save=1 saves the (parent) work part.
+    private static string MoveComponentCmd(string[] parts)
+    {
+        if (parts.Length < 5)
+            return ErrJson("usage: nx_move_component <component> <dx> <dy> <dz>"
+                + " [rot=xx,xy,xz,yx,yy,yz,zx,zy,zz] [save=1]");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            string target = parts[1].Trim();
+
+            bool save = false;
+            Matrix3x3 rot = new Matrix3x3();
+            rot.Xx = 1.0; rot.Yy = 1.0; rot.Zz = 1.0;
+            bool haveRot = false;
+            double[] d = new double[3];
+            int numsRead = 0;
+            for (int i = 2; i < parts.Length; i++)
+            {
+                string p = parts[i];
+                if (p.StartsWith("save=", StringComparison.OrdinalIgnoreCase))
+                {
+                    save = p.Substring(5).Trim() == "1";
+                }
+                else if (p.StartsWith("rot=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] v = p.Substring(4).Split(',');
+                    if (v.Length != 9)
+                        return ErrJson("rot= needs 9 comma-joined values"
+                            + " xx,xy,xz,yx,yy,yz,zx,zy,zz");
+                    double[] ax = new double[3], ay = new double[3], az = new double[3];
+                    double[] flat = new double[9];
+                    for (int k = 0; k < 9; k++)
+                    {
+                        if (!double.TryParse(v[k], NumberStyles.Float,
+                                CultureInfo.InvariantCulture, out flat[k]))
+                            return ErrJson("rot value " + k + " is not a number: " + v[k]);
+                        if (k < 3) ax[k] = flat[k];
+                        else if (k < 6) ay[k - 3] = flat[k];
+                        else az[k - 6] = flat[k];
+                    }
+                    // caller-supplied matrix: orthonormal right-handed to 1e-4
+                    double la = Len3(ax), lb = Len3(ay), lc = Len3(az);
+                    if (la < 1e-9 || lb < 1e-9 || lc < 1e-9)
+                        return ErrJson("rot matrix has a degenerate axis");
+                    for (int k = 0; k < 3; k++) { ax[k] /= la; ay[k] /= lb; az[k] /= lc; }
+                    double dxy = Math.Abs(Dot3(ax, ay));
+                    double dxz = Math.Abs(Dot3(ax, az));
+                    double dyz = Math.Abs(Dot3(ay, az));
+                    if (dxy > 1e-4 || dxz > 1e-4 || dyz > 1e-4)
+                        return ErrJson("rot matrix axes are not orthogonal");
+                    double det = Dot3(ax, Cross(ay, az));
+                    if (Math.Abs(det - 1.0) > 1e-4)
+                        return ErrJson("rot matrix must be right-handed (det="
+                            + det.ToString("G6", CultureInfo.InvariantCulture) + ")");
+                    rot = MatrixFromAxes(ax, ay, az);
+                    haveRot = true;
+                }
+                else if (numsRead < 3)
+                {
+                    if (!double.TryParse(p, NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out d[numsRead]))
+                        return ErrJson("translation value " + numsRead
+                            + " is not a number: " + p);
+                    numsRead++;
+                }
+                else
+                {
+                    return ErrJson("unknown option: " + p);
+                }
+            }
+            if (numsRead < 3)
+                return ErrJson("translation needs 3 numbers:"
+                    + " nx_move_component <component> <dx> <dy> <dz>");
+
+            NXOpen.Assemblies.Component comp;
+            string merr = ResolveComponent(target, out comp);
+            if (merr != null) return ErrJson(merr);
+
+            Point3d oldO;
+            Matrix3x3 oldM;
+            comp.GetPosition(out oldO, out oldM);
+            _part.ComponentAssembly.MoveComponent(
+                comp, new Vector3d(d[0], d[1], d[2]), rot);
+            Point3d newO;
+            Matrix3x3 newM;
+            comp.GetPosition(out newO, out newM);
+            // read-back: origin must have moved by exactly the asked delta
+            double oErr = Math.Sqrt(
+                (newO.X - oldO.X - d[0]) * (newO.X - oldO.X - d[0])
+                + (newO.Y - oldO.Y - d[1]) * (newO.Y - oldO.Y - d[1])
+                + (newO.Z - oldO.Z - d[2]) * (newO.Z - oldO.Z - d[2]));
+            if (oErr > 1e-6)
+                return ErrJson("component did not move as asked (origin err "
+                    + oErr.ToString("G3", CultureInfo.InvariantCulture) + ")");
+
+            bool saved = false;
+            if (save)
+            {
+                _part.Save(NXOpen.BasePart.SaveComponents.@True,
+                           NXOpen.BasePart.CloseAfterSave.@False);
+                saved = true;
+            }
+            return "{\"ok\":true,\"component\":\"" + Esc(target) + "\""
+                + ",\"translation\":[" + V3(d[0]) + "," + V3(d[1]) + "," + V3(d[2]) + "]"
+                + ",\"rotated\":" + (haveRot ? "true" : "false")
+                + ",\"origin\":[" + V3(newO.X) + "," + V3(newO.Y) + "," + V3(newO.Z) + "]"
+                + ",\"orientation\":[" + V3(newM.Xx) + "," + V3(newM.Xy) + "," + V3(newM.Xz)
+                + "," + V3(newM.Yx) + "," + V3(newM.Yy) + "," + V3(newM.Yz)
+                + "," + V3(newM.Zx) + "," + V3(newM.Zy) + "," + V3(newM.Zz) + "]"
+                + ",\"saved\":" + (saved ? "true" : "false")
+                + ",\"message\":\"moved " + Esc(target) + " by ("
+                + V3(d[0]) + "," + V3(d[1]) + "," + V3(d[2]) + ")"
+                + (haveRot ? " with rotation" : "")
+                + " to origin=(" + V3(newO.X) + "," + V3(newO.Y) + "," + V3(newO.Z) + ")"
+                + (saved ? " (assembly saved)" : "") + "\""
+                + "}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("move_component failed: " + e.Message);
         }
     }
 

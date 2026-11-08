@@ -915,3 +915,76 @@ async def test_import_attributes_csv_bad_header_rejected(tmp_path: Path):
     assert result.is_error
     assert "NX_BAD_CSV_FORMAT" in result.content[0].text
     assert bridge.calls == []
+
+
+def _move_component_response() -> dict:
+    return {
+        "status": "success",
+        "component": "CLAMP_A",
+        "translation": [10.0, 0.0, 0.0],
+        "rotated": False,
+        "origin": [10.0, 0.0, 0.0],
+        "orientation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        "saved": False,
+        "message": "moved CLAMP_A by (10,0,0)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_move_component_passes_through():
+    bridge = RecordingBridge(_move_component_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_move_component",
+            {"component": "CLAMP_A", "dx": 10, "dy": 0, "dz": 0},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_move_component",
+         {"component": "CLAMP_A", "dx": 10, "dy": 0, "dz": 0, "save": False})
+    ]
+    assert result.structured_content["origin"] == [10.0, 0.0, 0.0]
+
+
+@pytest.mark.asyncio
+async def test_move_component_passes_rot_and_save():
+    bridge = RecordingBridge(_move_component_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_move_component",
+            {"component": "PLATE", "dx": 0, "dy": 0, "dz": 5,
+             "rot": {"xx": 1, "xy": 0, "xz": 0, "yx": 0, "yy": 1, "yz": 0,
+                     "zx": 0, "zy": 0, "zz": 1},
+             "save": True},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_move_component",
+         {"component": "PLATE", "dx": 0, "dy": 0, "dz": 5,
+          "rot": {"xx": 1, "xy": 0, "xz": 0, "yx": 0, "yy": 1, "yz": 0,
+                  "zx": 0, "zy": 0, "zz": 1},
+          "save": True})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_move_component_rejects_bad_rot_before_bridge():
+    bridge = RecordingBridge(_move_component_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_move_component",
+            {"component": "PLATE", "dx": 0, "dy": 0, "dz": 5,
+             "rot": {"xx": 1, "yy": 1, "zz": 1}},
+        )
+
+    assert result.is_error
+    assert "NX_BAD_WCS_PARAMS" in result.content[0].text
+    assert bridge.calls == []

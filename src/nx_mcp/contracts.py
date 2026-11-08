@@ -506,6 +506,27 @@ class ImportAttrsResult(BaseModel):
     message: str = ""
 
 
+class ComponentMoveResult(BaseModel):
+    """Result of nx_move_component (component repositioning, read-back
+    verified).
+
+    translation echoes the applied displacement; origin/orientation are what
+    NX read back AFTER the move (orientation is the row-major local-axis
+    matrix in the parent's coordinates). An origin that did not move by the
+    asked delta is a loader error, never a success."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    component: str = ""
+    translation: list[float] = Field(default_factory=list)
+    rotated: bool = False
+    origin: list[float] = Field(default_factory=list)
+    orientation: list[float] = Field(default_factory=list)
+    saved: bool = False
+    message: str = ""
+
+
 class OperationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

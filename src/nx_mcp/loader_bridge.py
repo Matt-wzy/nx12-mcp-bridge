@@ -218,6 +218,18 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             "nx_map_point", str(params["mode"]),
             _fmt(float(p["x"])), _fmt(float(p["y"])), _fmt(float(p["z"])),
         ])
+    if method == "nx_move_component":
+        tokens = [
+            "nx_move_component", str(params["component"]),
+            _fmt(float(params["dx"])), _fmt(float(params["dy"])), _fmt(float(params["dz"])),
+        ]
+        rot = params.get("rot")
+        if rot:
+            keys = ("xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz")
+            tokens.append("rot=" + ",".join(_fmt(float(rot[k])) for k in keys))
+        if params.get("save"):
+            tokens.append("save=1")
+        return " ".join(tokens)
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1289,6 +1301,17 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "part": str(resp.get("part", "")),
             "name": str(resp.get("name", "")),
             "value": str(resp.get("value", "")),
+            "saved": bool(resp.get("saved", False)),
+            "message": msg,
+        }
+    if method == "nx_move_component":
+        return {
+            "status": "success",
+            "component": str(resp.get("component", "")),
+            "translation": [float(v) for v in resp.get("translation") or []],
+            "rotated": bool(resp.get("rotated", False)),
+            "origin": [float(v) for v in resp.get("origin") or []],
+            "orientation": [float(v) for v in resp.get("orientation") or []],
             "saved": bool(resp.get("saved", False)),
             "message": msg,
         }
