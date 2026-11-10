@@ -548,8 +548,11 @@ class AnnotationListResult(BaseModel):
     with sheet origin and exact text bounding box).
 
     tag feeds nx_move_annotation / layout fixes; text is the dimension main
-    text or note text ("" for symbol-type subtypes); box = upper-left corner
-    + width/height in sheet coordinates (null when NX reported no box)."""
+    text or note text ("" for symbol-type subtypes); box = lower-left corner
+    + width/height in sheet coordinates (null when NX reported no box;
+    2026-11-11 live: note box corner == note origin, dim box sits above the
+    dim-line anchor - overlap math cross-checked against hand-computed
+    54.95 mm2)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -563,9 +566,11 @@ class ViewBordersResult(BaseModel):
     """Result of nx_read_view_borders (sheet size + per-view border
     rectangles in sheet coordinates).
 
-    borders = [cx, cy, dx, dy] as UF_DRAW_ask_view_borders reports (border
-    centre + diagonal corner); sheet_length/sheet_height are the sheet
-    dimensions in mm - the frame nx_check_drawing_layout tests against."""
+    borders = [xmin, ymin, xmax, ymax] as UF_DRAW_ask_view_borders reports
+    (2026-11-11 live: the base view's border centre lands exactly on its
+    CreateBaseView point, so the four numbers are min/max corners, NOT
+    centre+size); sheet_length/sheet_height are the sheet dimensions in mm -
+    the frame nx_check_drawing_layout tests against."""
 
     model_config = ConfigDict(extra="forbid")
 

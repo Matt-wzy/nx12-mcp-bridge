@@ -2914,9 +2914,10 @@ def create_certified_server(
         Per annotation: NX object tag (feeds nx_move_annotation), type,
         subtype, text (dimension main text / note text; "" for symbols), the
         sheet-space origin, and the EXACT text bounding box from
-        UF_DRF_ask_annotation_box (upper-left + width/height in sheet
-        coordinates) - the box that makes overlap detection precise instead
-        of heuristic. Pair with nx_read_view_borders + nx_check_drawing_layout."""
+        UF_DRF_ask_annotation_box (lower-left corner + width/height in sheet
+        coordinates, 2026-11-11 live-proven) - the box that makes overlap
+        detection precise instead of heuristic. Pair with
+        nx_read_view_borders + nx_check_drawing_layout."""
         return AnnotationListResult(**await call("nx_read_annotations", {}))
 
     @mcp.tool()
@@ -2924,20 +2925,24 @@ def create_certified_server(
         """Read back the active sheet's dimensions and every drafting view's
         border rectangle (标注质量闭环 - 视图面).
 
-        borders = [cx, cy, dx, dy] as UF reports (border centre + diagonal
-        corner in sheet coordinates); sheet_length/sheet_height in mm are the
+        borders = [xmin, ymin, xmax, ymax] in sheet coordinates (2026-11-11
+        live-proven: the base view's border centre lands exactly on its
+        CreateBaseView point); sheet_length/sheet_height in mm are the
         frame the layout checker tests against."""
         return ViewBordersResult(**await call("nx_read_view_borders", {}))
 
     @mcp.tool()
     async def nx_move_annotation(tag: int, x: float, y: float) -> MoveAnnotationResult:
-        """Move a NON-associative annotation to a new sheet origin (标注质量
+        """Move an annotation's origin to a new sheet position (标注质量
         闭环 - 修正面).
 
-        Read-back verified. Annotations with an associative origin are
-        refused (NX snaps them back - delete and re-create instead). Get the
-        tag from nx_read_annotations; verify the fix with
-        nx_check_drawing_layout."""
+        Read-back verified. Works for notes AND dimension text (2026-11-11
+        live-proven: a moved dimension keeps its dim line + arrows attached
+        to the view and does NOT snap back - only the text relocates, with
+        a leader back to the dim line). Only annotations whose
+        HasAssociativeOrigin is genuinely true are refused (delete and
+        re-create instead). Get the tag from nx_read_annotations; verify
+        the fix with nx_check_drawing_layout."""
         return MoveAnnotationResult(**await call(
             "nx_move_annotation", {"tag": int(tag), "x": x, "y": y}))
 

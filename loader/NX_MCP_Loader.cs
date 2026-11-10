@@ -3004,9 +3004,11 @@ public static class NX_MCP_Loader
     }
 
     // nx_delete_drawing_object <tag> - delete a line/arc/conic previously
-    // drawn by nx_draw_line/nx_draw_arc (type-checked: only UF_line_type /
-    // UF_circle_type / UF_conic_type accepted, so a mistyped tag cannot kill
-    // a view or a model body)
+    // drawn by nx_draw_line/nx_draw_arc (type-checked: only curve types
+    // accepted, so a mistyped tag cannot kill a view or a model body).
+    // 2026-11-11 live: UF_CURVE_create_line lands as type 2 (line), full
+    // circles as type 3 (circle) and PARTIAL arcs as type 5 (spline - NX
+    // stores them as NURBS), so the whitelist is 2/3/4/5.
     private static string DeleteDrawingObject(string[] parts)
     {
         if (parts.Length < 2)
@@ -3022,10 +3024,10 @@ public static class NX_MCP_Loader
             NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
             int objType, objSubtype;
             uf.Obj.AskTypeAndSubtype(tag, out objType, out objSubtype);
-            // UF_line_type=2, UF_circle_type=3, UF_conic_type=4 (uf_object_types.h)
-            if (objType != 2 && objType != 3 && objType != 4)
+            // UF_line_type=2, UF_circle_type=3, UF_conic_type=4, UF_spline_type=5
+            if (objType != 2 && objType != 3 && objType != 4 && objType != 5)
                 return ErrJson("tag " + tagValue + " is a type-" + objType
-                    + " object - only drawn lines/arcs (2/3/4) can be deleted here");
+                    + " object - only drawn lines/arcs (2/3/4/5) can be deleted here");
             uf.Obj.DeleteObject(tag);  // throws NXException on failure
             return OkJson("deleted", tagValue.ToString(), "deleted drawing curve tag " + tagValue);
         }
@@ -3040,6 +3042,9 @@ public static class NX_MCP_Loader
     // box (UF_DRF_ask_origin / ask_annotation_box). Text read back for
     // dimensions (GetDimensionText) and notes (SimpleDraftingAid.GetText);
     // other subtypes report "" text. Feeds nx_check_drawing_layout.
+    // 2026-11-11 live: box (x,y) is the LOWER-LEFT corner of the text box in
+    // sheet coords (note corner == note origin; dim box sits above the
+    // dim-line anchor).
     private static string ReadAnnotations(string[] parts)
     {
         try
@@ -3112,6 +3117,7 @@ public static class NX_MCP_Loader
                           .Append(",\"h\":").Append(V3(bhei)).Append("}");
                     else
                         sb.Append(",\"box\":null");
+                    sb.Append("}");  // close the annotation object (2026-11-11 live: missing brace made the whole reply unparseable)
                     items.Add(sb.ToString());
                 }
             }
@@ -3134,6 +3140,8 @@ public static class NX_MCP_Loader
 
     // nx_read_view_borders - sheet size + per-view border rectangle (sheet
     // coords) for the active sheet; feeds nx_check_drawing_layout.
+    // 2026-11-11 live: borders come back as [xmin, ymin, xmax, ymax] (the
+    // base view's centre lands exactly on its CreateBaseView point).
     private static string ReadViewBorders(string[] parts)
     {
         try
@@ -3182,9 +3190,12 @@ public static class NX_MCP_Loader
         }
     }
 
-    // nx_move_annotation <tag> <x> <y> - move a non-associative annotation to
-    // a new sheet origin (Annotation.AnnotationOrigin setter); associative
-    // origins are refused (NX would snap them back). Read-back verified.
+    // nx_move_annotation <tag> <x> <y> - move an annotation origin to a new
+    // sheet position (Annotation.AnnotationOrigin setter). Refused only for
+    // genuinely associative origins (HasAssociativeOrigin) - 2026-11-11
+    // live: dimension text moves fine (dim line + arrows stay attached to
+    // the view, NX does not snap it back), so the closing loop can fix
+    // overlapping dim text too. Read-back verified.
     private static string MoveAnnotation(string[] parts)
     {
         if (parts.Length < 4)
