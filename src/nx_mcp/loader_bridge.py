@@ -727,6 +727,18 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         else:
             csv = ",".join(str(i) for i in ids)
         return "nx_unite %s %s" % (params["target_body_id"], csv)
+    if method == "nx_subtract":
+        ids = params["tool_body_ids"]
+        if isinstance(ids, str):
+            csv = ids
+        else:
+            csv = ",".join(str(i) for i in ids)
+        cmd = "nx_subtract %s %s" % (params["target_body_id"], csv)
+        if params.get("keep_tools", True) is False:
+            cmd += " keep_tools=0"
+        if params.get("keep_target", False):
+            cmd += " keep_target=1"
+        return cmd
     if method == "nx_revolve":
         sx, sy = _p2(params, "axis_start")
         ex, ey = _p2(params, "axis_end")
@@ -1386,6 +1398,13 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         }
     if method == "nx_unite":
         body_id = resp.get("body_id", params.get("target_body_id", ""))
+        return {
+            "status": "success",
+            "object": _ref("body", body_id, part_id),
+            "message": msg,
+        }
+    if method == "nx_subtract":
+        body_id = resp.get("body_id", "")
         return {
             "status": "success",
             "object": _ref("body", body_id, part_id),

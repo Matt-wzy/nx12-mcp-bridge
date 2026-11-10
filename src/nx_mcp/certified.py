@@ -505,6 +505,7 @@ CERTIFIED_TOOL_NAMES = {
     "nx_edge_blend",
     "nx_chamfer",
     "nx_unite",
+    "nx_subtract",
     "nx_revolve",
     "nx_mirror",
     "nx_linear_pattern",
@@ -1020,6 +1021,38 @@ def create_certified_server(
             **await call(
                 "nx_unite",
                 {"target_body_id": target_body_id, "tool_body_ids": tool_body_ids},
+            )
+        )
+
+    @mcp.tool()
+    async def nx_subtract(
+        target_body_id: str,
+        tool_body_ids: list[str],
+        keep_tools: bool = True,
+        keep_target: bool = False,
+    ) -> ObjectResult:
+        """Boolean-subtract tool bodies from the target body (余量体).
+
+        The process-engineering allowance workflow: target = the stock
+        (毛坯), tools = the part body(ies) — the result is the material to
+        be machined away. ``keep_tools=True`` (default) keeps every tool
+        body alive (the plain subtract consumes BOTH sides — losing the
+        part body would be a nasty surprise); ``keep_target=False``
+        (default) consumes the stock, which becomes the result body. The
+        result piece is registered as a fresh body id returned in
+        ``body_id``; the response message carries a volume readback.
+        Unknown or stale body ids are rejected - run ``nx_list_bodies``
+        for current ids.
+        """
+        return ObjectResult(
+            **await call(
+                "nx_subtract",
+                {
+                    "target_body_id": target_body_id,
+                    "tool_body_ids": tool_body_ids,
+                    "keep_tools": keep_tools,
+                    "keep_target": keep_target,
+                },
             )
         )
 

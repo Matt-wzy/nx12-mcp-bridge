@@ -488,6 +488,8 @@ public static class NX_MCP_Loader
                 return Chamfer(parts);
             case "nx_unite":
                 return Unite(parts);
+            case "nx_subtract":
+                return Subtract(parts);
             case "nx_revolve":
                 return Revolve(parts);
             case "nx_mirror":
@@ -7189,6 +7191,122 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("unite failed: " + e.Message);
+        }
+    }
+
+    // nx_subtract <target_body_id> <tool_body_ids csv> [keep_tools=1] [keep_target=0]
+    // Boolean subtract via UF_MODL_subtract_bodies_with_retained_options.
+    // The process-engineering allowance body (毛坯 - 零件 = 余量体):
+    // target = stock, tools = the part. keep_tools=1 (default) keeps every
+    // tool body alive - the plain UF subtract consumes BOTH sides, and
+    // losing the part body to an allowance view would be a nasty surprise;
+    // keep_target=0 (default) consumes the stock, which becomes the result
+    // body. The result piece registers as a fresh BODY_<n> id; the response
+    // carries a volume readback. 2026-11-11.
+    private static string Subtract(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_subtract <target_body_id> <tool_body_ids csv> [keep_tools=1] [keep_target=0]");
+        if (_part == null) return ErrJson("no active part");
+        Body target;
+        try { target = UniteResolveBody(parts[1], "target"); }
+        catch (Exception e) { return ErrJson(e.Message); }
+        List<Body> tools = new List<Body>();
+        string[] ids = parts[2].Split(',');
+        foreach (string id in ids)
+        {
+            string t = id.Trim();
+            if (t.Length == 0) continue;
+            try { tools.Add(UniteResolveBody(t, "tool")); }
+            catch (Exception e) { return ErrJson(e.Message); }
+        }
+        if (tools.Count == 0) return ErrJson("no tool bodies given");
+        bool keepTools = true, keepTarget = false;
+        for (int i = 3; i < parts.Length; i++)
+        {
+            if (parts[i] == "keep_tools=0") keepTools = false;
+            else if (parts[i] == "keep_tools=1") keepTools = true;
+            else if (parts[i] == "keep_target=1") keepTarget = true;
+            else if (parts[i] == "keep_target=0") keepTarget = false;
+            else return ErrJson("unknown option: " + parts[i] + " (keep_tools=0|1 keep_target=0|1)");
+        }
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            Tag targetTag = target.Tag;
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp subtract");
+            Tag cur = target.Tag;
+            for (int i = 0; i < tools.Count; i++)
+            {
+                try
+                {
+                    Tag frec;
+                    // keep_target only on the first call: chained subtracts
+                    // consume the previous intermediate result, otherwise
+                    // every tool would leave a separate partial piece behind
+                    uf.Modl.SubtractBodiesWithRetainedOptions(
+                        cur, tools[i].Tag, keepTarget && i == 0, keepTools,
+                        out frec);
+                    Tag resultBody;
+                    uf.Modl.AskFeatBody(frec, out resultBody);
+                    if (!resultBody.Equals(Tag.Null)) cur = resultBody;
+                }
+                catch (Exception e) { return ErrJson("subtract[UF] failed: " + e.Message); }
+            }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("subtract update warn: " + eu.Message); }
+            if (updErrs != 0) Log("subtract update warn: " + updErrs + " failed object(s)");
+
+            Body result = null;
+            try
+            {
+                foreach (Body b in _part.Bodies.ToArray())
+                    if (b.Tag.Equals(cur)) { result = b; break; }
+            }
+            catch { }
+            if (result == null)
+                return ErrJson("subtract produced no readable result body");
+            int facesAfter = 0;
+            try { facesAfter = result.GetFaces().Length; } catch { }
+            if (facesAfter == 0)
+                return ErrJson("subtract produced an empty result (tool may cover the target completely)");
+            _bodyCounter++;
+            string rid = "BODY_" + _bodyCounter;
+            RegisterBody(rid, result);
+            // target consumed unless kept: with keep_target=0 the stock is
+            // conceptually gone - drop its id even when NX reuses the tag
+            // for the result body (live 2026-11-11: the aliased id made a
+            // later unite treat the allowance body as the stock); with
+            // keep_target=1 the id stays only if the body really survived.
+            bool targetAlive = false;
+            if (keepTarget)
+            {
+                foreach (Body b in _part.Bodies.ToArray())
+                    if (b.Tag.Equals(targetTag)) { targetAlive = true; break; }
+            }
+            if (!targetAlive) _bodies.Remove(parts[1]);
+            if (!keepTools)
+            {
+                foreach (string id in ids)
+                {
+                    string t = id.Trim();
+                    if (t.Length > 0) _bodies.Remove(t);
+                }
+            }
+            double vol = SolidsVolume(new Body[] { result });
+            string msg = "subtracted " + tools.Count + " tool body(ies) from " +
+                parts[1] + ", result " + rid + " volume=" +
+                vol.ToString("R", CultureInfo.InvariantCulture) + " mm3, faces " +
+                facesAfter + (keepTools ? " (tools kept)" : " (tools consumed)") +
+                (keepTarget ? " (target kept)" : "");
+            return OkJson("body_id", rid, msg);
+        }
+        catch (Exception e)
+        {
+            return ErrJson("subtract failed: " + e.Message);
         }
     }
 
