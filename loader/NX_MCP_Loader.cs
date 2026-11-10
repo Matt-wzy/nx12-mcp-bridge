@@ -1909,51 +1909,97 @@ public static class NX_MCP_Loader
         }
     }
 
-    // nx_measure_distance <body_id> <edge_index_1> <edge_index_2>
-    // 3D QUERY (no annotation is created) - returns the minimum distance between two
-    // edges of a body so an agent can verify geometry numerically.
-    // The NXOpen Measure classes do not expose the measured value, so this uses UFUN
-    // (NXOpen.UF.UFSession.Sf.FindMinimumDistance), which returns a real number.
-    // Requires NXOpen.UF.dll, added to build.bat.
+    // nx_measure_distance <obj1> <obj2>
+    //   obj spec: BODY_<n> (whole solid) | BODY_<n>:f<i> (face, 0-based
+    //   nx_list_faces order) | BODY_<n>:e<i> (edge, 0-based nx_list_edges)
+    // legacy form (still accepted): nx_measure_distance <body_id> <edge_i1> <edge_i2>
+    // 3D QUERY (no annotation is created) - minimum distance between any
+    // two bodies/faces/edges: wall thickness (face-face), opening width
+    // (face-face), part-to-fixture clearance (body-body). The NXOpen
+    // Measure classes do not expose the measured value, so this uses UFUN
+    // UFModl.AskMinimumDist, which returns a real number (UFSf
+    // .FindMinimumDistance returned 0 for edge-to-edge - do not use).
+    // Strict id resolution: a stale id silently falling back to the first
+    // body would report a plausible-but-wrong number. Extended from the
+    // original edge-to-edge-only form 2026-11-11.
+    private static Tag MeasureResolveObj(string spec, out string what)
+    {
+        string s = spec.Trim();
+        string bodyPart = s, kind = "";
+        int ci = s.IndexOf(':');
+        if (ci >= 0) { bodyPart = s.Substring(0, ci); kind = s.Substring(ci + 1).Trim(); }
+        Body body = ResolveBodyStrict(bodyPart, "object");
+        if (kind.Length == 0) { what = bodyPart; return body.Tag; }
+        char k = char.ToLowerInvariant(kind[0]);
+        int idx;
+        if (kind.Length < 2 || (k != 'f' && k != 'e') ||
+            !int.TryParse(kind.Substring(1), out idx) || idx < 0)
+            throw new Exception("bad object spec '" + s + "' (BODY_1 | BODY_1:f<i> | BODY_1:e<i>)");
+        if (k == 'f')
+        {
+            Face[] faces = body.GetFaces();
+            if (idx >= faces.Length)
+                throw new Exception("face index out of range: " + idx + " (" + bodyPart + " has " + faces.Length + ")");
+            what = bodyPart + ":f" + idx;
+            return faces[idx].Tag;
+        }
+        Edge[] edges = body.GetEdges();
+        if (idx >= edges.Length)
+            throw new Exception("edge index out of range: " + idx + " (" + bodyPart + " has " + edges.Length + ")");
+        what = bodyPart + ":e" + idx;
+        return edges[idx].Tag;
+    }
+
     private static string MeasureDistance(string[] parts)
     {
-        if (parts.Length < 4)
-            return ErrJson("usage: nx_measure_distance <body_id> <edge_index_1> <edge_index_2>");
+        if (_part == null) return ErrJson("no active part; run nx_create_part first");
+        if (_session == null) _session = Session.GetSession();
+        NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+        double dist = 0.0;
+        double[] p1 = new double[3];
+        double[] p2 = new double[3];
+        Tag t1, t2;
+        string d1, d2;
         try
         {
-            _session = Session.GetSession();
-            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            if (parts.Length == 4)
+            {
+                // legacy: body + two edge indices
+                Body body = ResolveBodyStrict(parts[1].Trim(), "object");
+                Edge[] edges = body.GetEdges();
+                int i1 = int.Parse(parts[2], CultureInfo.InvariantCulture);
+                int i2 = int.Parse(parts[3], CultureInfo.InvariantCulture);
+                if (i1 < 0 || i1 >= edges.Length)
+                    return ErrJson("edge_index_1 out of range: " + i1 + " (have " + edges.Length + ")");
+                if (i2 < 0 || i2 >= edges.Length)
+                    return ErrJson("edge_index_2 out of range: " + i2 + " (have " + edges.Length + ")");
+                t1 = edges[i1].Tag;
+                t2 = edges[i2].Tag;
+                d1 = parts[1].Trim() + ":e" + i1;
+                d2 = parts[1].Trim() + ":e" + i2;
+            }
+            else if (parts.Length == 3)
+            {
+                t1 = MeasureResolveObj(parts[1], out d1);
+                t2 = MeasureResolveObj(parts[2], out d2);
+            }
+            else
+                return ErrJson("usage: nx_measure_distance <obj1> <obj2>  (BODY_1 | BODY_1:f<i> | BODY_1:e<i>)" +
+                    "  or legacy <body_id> <edge_i1> <edge_i2>");
 
-            Body body = ResolveBody(parts[1].Trim());
-            Edge[] edges = body.GetEdges();
-            int i1 = int.Parse(parts[2], CultureInfo.InvariantCulture);
-            int i2 = int.Parse(parts[3], CultureInfo.InvariantCulture);
-            if (i1 < 0 || i1 >= edges.Length)
-                return ErrJson("edge_index_1 out of range: " + i1 + " (have " + edges.Length + ")");
-            if (i2 < 0 || i2 >= edges.Length)
-                return ErrJson("edge_index_2 out of range: " + i2 + " (have " + edges.Length + ")");
-
-            Edge e1 = edges[i1];
-            Edge e2 = edges[i2];
-
-            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            double dist = 0.0;
-            double[] p1 = new double[3];
-            double[] p2 = new double[3];
-            // UFSf.FindMinimumDistance returned 0 with (0,0,0) points - it does not
-            // work for edge-to-edge. UFModl.AskMinimumDist is the general one.
-            uf.Modl.AskMinimumDist(e1.Tag, e2.Tag, 0, new double[3], 0, new double[3],
+            uf.Modl.AskMinimumDist(t1, t2, 0, new double[3], 0, new double[3],
                                    out dist, p1, p2);
-
-            return OkJson(
-                "distance", dist.ToString("0.####", CultureInfo.InvariantCulture),
-                "min distance=" + F(dist) + " mm  p1=(" + F(p1[0]) + "," + F(p1[1]) + "," + F(p1[2])
-                + ")  p2=(" + F(p2[0]) + "," + F(p2[1]) + "," + F(p2[2]) + ")");
         }
         catch (Exception e)
         {
             return ErrJson("measure_distance failed: " + e.Message);
         }
+
+        return OkJson(
+            "distance", dist.ToString("0.####", CultureInfo.InvariantCulture),
+            "min distance=" + F(dist) + " mm  " + d1 + " <-> " + d2 +
+            "  p1=(" + F(p1[0]) + "," + F(p1[1]) + "," + F(p1[2])
+            + ")  p2=(" + F(p2[0]) + "," + F(p2[1]) + "," + F(p2[2]) + ")");
     }
 
     // nx_mass_properties [density_kg_m3] [accuracy]
@@ -7100,7 +7146,7 @@ public static class NX_MCP_Loader
     // tolerable for read-only tools but let a stale "BODY_1" (registered
     // before a part switch / reopen) silently unite wrong geometry -
     // caught live 2026-11-11: tool body consumed, zero volume added.
-    private static Body UniteResolveBody(string id, string role)
+    private static Body ResolveBodyStrict(string id, string role)
     {
         if (string.IsNullOrEmpty(id)) throw new Exception("empty " + role + " body id");
         Body b;
@@ -7121,7 +7167,7 @@ public static class NX_MCP_Loader
         if (parts.Length < 3) return ErrJson("usage: nx_unite <target_body_id> <tool_body_ids csv>");
         if (_part == null) return ErrJson("no active part");
         Body target;
-        try { target = UniteResolveBody(parts[1], "target"); }
+        try { target = ResolveBodyStrict(parts[1], "target"); }
         catch (Exception e) { return ErrJson(e.Message); }
         List<Body> tools = new List<Body>();
         string[] ids = parts[2].Split(',');
@@ -7129,7 +7175,7 @@ public static class NX_MCP_Loader
         {
             string t = id.Trim();
             if (t.Length == 0) continue;
-            try { tools.Add(UniteResolveBody(t, "tool")); }
+            try { tools.Add(ResolveBodyStrict(t, "tool")); }
             catch (Exception e) { return ErrJson(e.Message); }
         }
         if (tools.Count == 0) return ErrJson("no tool bodies given");
@@ -7209,7 +7255,7 @@ public static class NX_MCP_Loader
             return ErrJson("usage: nx_subtract <target_body_id> <tool_body_ids csv> [keep_tools=1] [keep_target=0]");
         if (_part == null) return ErrJson("no active part");
         Body target;
-        try { target = UniteResolveBody(parts[1], "target"); }
+        try { target = ResolveBodyStrict(parts[1], "target"); }
         catch (Exception e) { return ErrJson(e.Message); }
         List<Body> tools = new List<Body>();
         string[] ids = parts[2].Split(',');
@@ -7217,7 +7263,7 @@ public static class NX_MCP_Loader
         {
             string t = id.Trim();
             if (t.Length == 0) continue;
-            try { tools.Add(UniteResolveBody(t, "tool")); }
+            try { tools.Add(ResolveBodyStrict(t, "tool")); }
             catch (Exception e) { return ErrJson(e.Message); }
         }
         if (tools.Count == 0) return ErrJson("no tool bodies given");

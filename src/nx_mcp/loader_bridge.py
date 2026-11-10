@@ -391,6 +391,10 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             str(params.get("dim_name", "MCP_RADIUS")),
         )
     if method == "nx_measure_distance":
+        o1 = str(params.get("object1", "") or "")
+        o2 = str(params.get("object2", "") or "")
+        if o1 and o2:
+            return "nx_measure_distance %s %s" % (o1, o2)
         return "nx_measure_distance %s %s %s" % (
             str(params.get("body_id", "")),
             str(params.get("edge_index_1", params.get("first_edge_index", 0))),

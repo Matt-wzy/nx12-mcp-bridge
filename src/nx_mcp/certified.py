@@ -1614,12 +1614,20 @@ def create_certified_server(
         body_id: str = "",
         edge_index_1: int = 0,
         edge_index_2: int = 0,
+        object1: str = "",
+        object2: str = "",
     ) -> OperationResult:
-        """Measure the minimum 3D distance between two edges of a body.
+        """Measure the minimum 3D distance between two objects.
 
-        This is a QUERY: no annotation is created. It returns the numeric distance
-        (mm) plus the two closest points, so an agent can verify geometry instead of
-        guessing. Indices are 0-based from nx_list_edges.
+        This is a QUERY: no annotation is created. It returns the numeric
+        distance (mm) plus the two closest points, so an agent can verify
+        geometry instead of guessing.
+
+        Preferred form: ``object1``/``object2`` specifiers - ``"BODY_1"``
+        (whole solid, e.g. part-to-fixture clearance), ``"BODY_1:f3"``
+        (face, 0-based from nx_list_faces - wall thickness / opening
+        width), ``"BODY_1:e5"`` (edge, 0-based from nx_list_edges). The
+        legacy ``body_id`` + two edge indices still works.
         """
         return OperationResult(
             **await call(
@@ -1628,6 +1636,8 @@ def create_certified_server(
                     "body_id": body_id,
                     "edge_index_1": edge_index_1,
                     "edge_index_2": edge_index_2,
+                    "object1": object1,
+                    "object2": object2,
                 },
             )
         )
