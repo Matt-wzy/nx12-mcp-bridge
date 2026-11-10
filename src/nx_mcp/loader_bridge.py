@@ -233,6 +233,8 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     # ---- assembly constraints (装配约束, 组件定位闭环) -----------------------
     if method == "nx_list_component_faces":
         return "nx_list_component_faces %s" % str(params["component"])
+    if method == "nx_list_component_edges":
+        return "nx_list_component_edges %s" % str(params["component"])
     if method == "nx_create_constraint":
         tokens = [
             "nx_create_constraint", str(params["type"]),
@@ -1394,6 +1396,16 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "face_count": int(resp.get("face_count", 0)),
             "address_syntax": str(resp.get("address_syntax", "")),
             "faces": [dict(f) for f in resp.get("faces") or []],
+            "message": msg,
+        }
+    if method == "nx_list_component_edges":
+        return {
+            "status": "success",
+            "component": str(resp.get("component", "")),
+            "part": str(resp.get("part", "")),
+            "edge_count": int(resp.get("edge_count", 0)),
+            "address_syntax": str(resp.get("address_syntax", "")),
+            "edges": [dict(e) for e in resp.get("edges") or []],
             "message": msg,
         }
     if method == "nx_create_constraint":

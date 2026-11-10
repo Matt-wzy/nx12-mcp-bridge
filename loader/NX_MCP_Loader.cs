@@ -703,6 +703,8 @@ public static class NX_MCP_Loader
                 return SavePartAs(parts);
             case "nx_list_component_faces":
                 return ListComponentFaces(parts);
+            case "nx_list_component_edges":
+                return ListComponentEdges(parts);
             case "nx_create_constraint":
                 return CreateConstraint(parts);
             case "nx_list_constraints":
@@ -11853,28 +11855,60 @@ public static class NX_MCP_Loader
         return acc.ToArray();
     }
 
-    // Occurrence face of a prototype face under a component instance:
-    // UF_ASSEM_find_occurrence(component.Tag, protoFace.Tag) -> occurrence
-    // tag, NXObjectManager.Get wraps it back into the .NET Face. Returns
-    // null when the lookup fails (caller falls back to the prototype face).
-    private static Face OccurrenceFace(NXOpen.Assemblies.Component comp, Face protoFace)
+    // Occurrence wrapper of a prototype object under a component instance:
+    // UF_ASSEM_find_occurrence(component.Tag, protoObj.Tag) -> occurrence
+    // tag, NXObjectManager.Get wraps it back into the .NET object. Returns
+    // null when the lookup fails (caller falls back to the prototype object).
+    private static NXObject OccurrenceObject(NXOpen.Assemblies.Component comp,
+        NXObject protoObj)
     {
         try
         {
             NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            Tag occT = uf.Assem.FindOccurrence(comp.Tag, protoFace.Tag);
+            Tag occT = uf.Assem.FindOccurrence(comp.Tag, protoObj.Tag);
             if (occT == Tag.Null) return null;
-            return NXOpen.Utilities.NXObjectManager.Get(occT) as Face;
+            return (NXObject)NXOpen.Utilities.NXObjectManager.Get(occT);
         }
         catch { return null; }
+    }
+
+    private static Face OccurrenceFace(NXOpen.Assemblies.Component comp, Face protoFace)
+    {
+        return OccurrenceObject(comp, protoFace) as Face;
+    }
+
+    // Flat prototype-edge enumeration: solid bodies of the part in Bodies
+    // order, edges in body.GetEdges() order (nx_list_edges convention, and
+    // the index space of nx_list_component_edges / <component>:e<i> refs).
+    private static Edge[] CollectProtoEdges(NXOpen.BasePart proto)
+    {
+        var acc = new List<Edge>();
+        NXOpen.Part p = proto as NXOpen.Part;
+        if (p == null) return acc.ToArray();
+        foreach (Body b in p.Bodies.ToArray())
+        {
+            if (!b.IsSolidBody) continue;
+            Edge[] es = null;
+            try { es = b.GetEdges(); } catch { continue; }
+            if (es == null) continue;
+            foreach (Edge e in es) acc.Add(e);
+        }
+        return acc.ToArray();
     }
 
     // One constraint reference spec -> (movable object, geometry, usesAxis).
     // Spec syntax:
     //   <component>:f<i>   face i of the component's PROTOTYPE part (index
     //                      space of nx_list_component_faces)
+    //   <component>:e<i>   edge i of the component's PROTOTYPE part (index
+    //                      space of nx_list_component_edges) - concentric
+    //                      between circular edges is the GUI-equivalent
+    //                      route (face->face concentric CannotSolve even
+    //                      with two analytic type-16 walls, live-probed)
     //   <component>        the component itself (fix-style reference)
     //   BODY_<n>:f<i>      face i of a registered work part body
+    //   BODY_<n>:e<i>      edge i of a registered work part body
+    //                      (nx_list_edges index space)
     //   PLANE_<n>          registered datum plane (work part)
     //   AXIS_<n>           registered datum axis (work part)
     // movable = the owning component (child component / root component for
@@ -11917,38 +11951,54 @@ public static class NX_MCP_Loader
         if (ci < 0)
         {
             // bare component: fix-style reference (movable = geometry = comp)
-            NXOpen.Assemblies.Component comp;
-            string merr = ResolveComponent(spec, out comp);
+            NXOpen.Assemblies.Component compB;
+            string merr = ResolveComponent(spec, out compB);
             if (merr != null) return merr;
-            movable = comp;
-            geometry = comp;
+            movable = compB;
+            geometry = compB;
             usesAxis = false;
             return null;
         }
 
         string owner = spec.Substring(0, ci).Trim();
         string idxPart = spec.Substring(ci + 1).Trim();
+        char kind = idxPart.Length > 0
+            ? char.ToLowerInvariant(idxPart[0]) : ' ';
         int fi;
-        if (!idxPart.StartsWith("f", StringComparison.OrdinalIgnoreCase)
+        if ((kind != 'f' && kind != 'e')
             || !int.TryParse(idxPart.Substring(1), out fi) || fi < 0)
-            return "face spec must be <owner>:f<index>: " + spec;
+            return "spec must be <owner>:f<index> or <owner>:e<index>: " + spec;
+        bool wantFace = (kind == 'f');
 
-        Face[] faces;
         NXObject mov;
+        NXObject protoObj = null;
+        NXOpen.Assemblies.Component comp = null;
         if (owner.StartsWith("BODY_", StringComparison.OrdinalIgnoreCase))
         {
             Body b;
             try { b = ResolveBodyStrict(owner, "constraint reference"); }
             catch (Exception e) { return e.Message; }
-            try { faces = b.GetFaces(); }
-            catch (Exception e) { return "body " + owner + " has no faces: " + e.Message; }
+            int n;
+            try { n = wantFace ? b.GetFaces().Length : b.GetEdges().Length; }
+            catch (Exception e)
+            { return "body " + owner + " has no geometry: " + e.Message; }
+            if (fi >= n)
+                return (wantFace ? "face" : "edge") + " index " + fi
+                    + " out of range 0.." + (n - 1) + " for " + owner
+                    + " (" + n + " " + (wantFace ? "faces" : "edges") + ","
+                    + " see nx_list_faces / nx_list_edges)";
+            try
+            {
+                protoObj = wantFace ? (NXObject)b.GetFaces()[fi]
+                                    : (NXObject)b.GetEdges()[fi];
+            }
+            catch (Exception e) { return "body geometry read failed: " + e.Message; }
             NXOpen.Assemblies.Component root = null;
             try { root = _part.ComponentAssembly.RootComponent; } catch { }
             mov = (NXObject)root ?? (NXObject)b;
         }
         else
         {
-            NXOpen.Assemblies.Component comp;
             string merr = ResolveComponent(owner, out comp);
             if (merr != null) return merr;
             NXOpen.BasePart proto;
@@ -11957,31 +12007,35 @@ public static class NX_MCP_Loader
             if (proto == null)
                 return "component " + owner + " part is not loaded in session"
                     + " (constraint geometry needs the prototype part)";
-            Face[] protoFaces = CollectProtoFaces(proto);
-            if (fi >= protoFaces.Length)
-                return "face index " + fi + " out of range 0.." + (protoFaces.Length - 1)
-                    + " for " + owner + " (" + protoFaces.Length + " faces,"
-                    + " see nx_list_component_faces)";
-            // GUI journals reference the OCCURRENCE face under the component,
-            // not the bare prototype face - with a prototype face the solver
-            // cannot tie the geometry to the movable component and reports
-            // BetweenFixed. UF_ASSEM_find_occurrence maps prototype -> the
-            // occurrence face for THIS component instance (the
-            // component.FindObject("PROTO#...") journal-handle route does NOT
-            // resolve programmatically - probed 2026-11-11); fall back to the
-            // prototype face only if the occurrence lookup fails.
-            Face protoFace = protoFaces[fi];
-            Face occFace = OccurrenceFace(comp, protoFace);
-            faces = protoFaces;
-            geometry = (NXObject)(occFace ?? protoFace);
-            movable = comp;
-            return null;
+            int n;
+            if (wantFace) n = CollectProtoFaces(proto).Length;
+            else n = CollectProtoEdges(proto).Length;
+            if (fi >= n)
+                return (wantFace ? "face" : "edge") + " index " + fi
+                    + " out of range 0.." + (n - 1) + " for " + owner
+                    + " (" + n + " " + (wantFace ? "faces" : "edges") + ","
+                    + " see nx_list_component_faces / nx_list_component_edges)";
+            try
+            {
+                protoObj = wantFace
+                    ? (NXObject)CollectProtoFaces(proto)[fi]
+                    : (NXObject)CollectProtoEdges(proto)[fi];
+            }
+            catch (Exception e) { return "prototype geometry read failed: " + e.Message; }
+            mov = comp;
         }
-        if (fi >= faces.Length)
-            return "face index " + fi + " out of range 0.." + (faces.Length - 1)
-                + " for " + owner + " (" + faces.Length + " faces,"
-                + " see nx_list_component_faces)";
-        geometry = faces[fi];
+        // GUI journals reference the OCCURRENCE object under the component,
+        // not the bare prototype object - with a prototype face the solver
+        // cannot tie the geometry to the movable component and reports
+        // BetweenFixed. UF_ASSEM_find_occurrence maps prototype -> the
+        // occurrence for THIS component instance (the
+        // component.FindObject("PROTO#...") journal-handle route does NOT
+        // resolve programmatically - probed 2026-11-11); fall back to the
+        // prototype object only if the occurrence lookup fails.
+        NXObject occObj = (owner.StartsWith("BODY_",
+            StringComparison.OrdinalIgnoreCase))
+            ? null : OccurrenceObject(comp, protoObj);
+        geometry = occObj ?? protoObj;
         movable = mov;
         return null;
     }
@@ -12408,6 +12462,83 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("delete_constraint failed: " + e.Message);
+        }
+    }
+
+    // nx_list_component_edges <component>
+    // Lists the edges of a component's PROTOTYPE part (flat over solid
+    // bodies, body order = Bodies collection). The e<i> index here is the
+    // SAME index space nx_create_constraint's <component>:e<i> references
+    // use. Per edge: solid edge type (Linear/Circle/...), both vertices,
+    // length; circular edges additionally report arc center + radius via
+    // UF_CURVE.AskArcData (null when NX refuses - identification still
+    // works via vertices/type/length). Read-only.
+    private static string ListComponentEdges(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_list_component_edges <component>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            NXOpen.Assemblies.Component comp;
+            string merr = ResolveComponent(parts[1].Trim(), out comp);
+            if (merr != null) return ErrJson(merr);
+            NXOpen.BasePart proto;
+            try { proto = comp.Prototype as NXOpen.BasePart; }
+            catch (Exception e) { return ErrJson("component prototype unavailable: " + e.Message); }
+            if (proto == null)
+                return ErrJson("component " + parts[1].Trim()
+                    + " part is not loaded in session");
+            Edge[] edges = CollectProtoEdges(proto);
+            NXOpen.UF.UFSession ufL = NXOpen.UF.UFSession.GetUFSession();
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"component\":\"")
+              .Append(Esc(ComponentName(comp))).Append("\"")
+              .Append(",\"part\":\"").Append(Esc(proto.FullPath ?? "")).Append("\"")
+              .Append(",\"edge_count\":").Append(edges.Length)
+              .Append(",\"address_syntax\":\"")
+              .Append(Esc(ComponentName(comp))).Append(":e<i>\"")
+              .Append(",\"edges\":[");
+            for (int i = 0; i < edges.Length; i++)
+            {
+                Edge e = edges[i];
+                if (i > 0) sb.Append(",");
+                string etype = "Other";
+                try { etype = e.SolidEdgeType.ToString(); } catch { }
+                Point3d v1 = new Point3d(), v2 = new Point3d();
+                try { e.GetVertices(out v1, out v2); } catch { }
+                double len = 0.0;
+                try { len = e.GetLength(); } catch { }
+                string arcStr = "null";
+                if (etype == "Circle")
+                {
+                    try
+                    {
+                        NXOpen.UF.UFCurve.Arc arc;
+                        ufL.Curve.AskArcData(e.Tag, out arc);
+                        arcStr = "{\"center\":[" + F(arc.arc_center[0]) + ","
+                            + F(arc.arc_center[1]) + "," + F(arc.arc_center[2]) + "]"
+                            + ",\"radius\":" + F(arc.radius) + "}";
+                    }
+                    catch { arcStr = "null"; }
+                }
+                sb.Append("{\"index\":").Append(i)
+                  .Append(",\"edge_type\":\"").Append(etype).Append("\"")
+                  .Append(",\"v1\":[").Append(F(v1.X)).Append(",").Append(F(v1.Y))
+                  .Append(",").Append(F(v1.Z)).Append("]")
+                  .Append(",\"v2\":[").Append(F(v2.X)).Append(",").Append(F(v2.Y))
+                  .Append(",").Append(F(v2.Z)).Append("]")
+                  .Append(",\"length\":").Append(F(len))
+                  .Append(",\"arc\":").Append(arcStr)
+                  .Append("}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("list_component_edges failed: " + e.Message);
         }
     }
 

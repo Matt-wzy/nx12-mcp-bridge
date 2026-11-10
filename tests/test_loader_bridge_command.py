@@ -1711,11 +1711,23 @@ def test_constraint_wire_format():
         == "nx_list_component_faces CLAMP_A"
     )
     assert (
+        _command("nx_list_component_edges", {"component": "CLAMP_A"})
+        == "nx_list_component_edges CLAMP_A"
+    )
+    assert (
         _command(
             "nx_create_constraint",
             {"type": "touch", "ref1": "CLAMP_A:f3", "ref2": "PLATE:f0"},
         )
         == "nx_create_constraint touch CLAMP_A:f3 PLATE:f0"
+    )
+    # edge refs (:e<i>) - the GUI-equivalent concentric route
+    assert (
+        _command(
+            "nx_create_constraint",
+            {"type": "concentric", "ref1": "PIN:e0", "ref2": "PLATE:e5"},
+        )
+        == "nx_create_constraint concentric PIN:e0 PLATE:e5"
     )
     assert (
         _command(
@@ -1852,3 +1864,31 @@ def test_constraint_adapt_readback():
     )
     assert listed2["constraints"][0]["offset_expr"] == "P5"
     ConstraintListResult(**listed2)
+
+
+def test_component_edges_adapt_readback():
+    from nx_mcp.contracts import ComponentEdgeListResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_list_component_edges",
+        {"component": "PIN"},
+        {
+            "ok": True,
+            "component": "PIN",
+            "part": "C:/w/pin.prt",
+            "edge_count": 2,
+            "address_syntax": "PIN:e<i>",
+            "edges": [
+                {"index": 0, "edge_type": "Circle", "v1": [10.0, 0.0, 0.0],
+                 "v2": [10.0, 0.0, 0.0], "length": 62.83,
+                 "arc": {"center": [0.0, 0.0, 0.0], "radius": 10.0}},
+                {"index": 1, "edge_type": "Linear", "v1": [0.0, 0.0, 0.0],
+                 "v2": [1.0, 0.0, 0.0], "length": 1.0, "arc": None},
+            ],
+            "message": "listed 2 edge(s)",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["edges"][0]["arc"]["radius"] == 10.0
+    ComponentEdgeListResult(**adapted)

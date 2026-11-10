@@ -1323,3 +1323,51 @@ async def test_list_constraints_and_delete_constraint():
     assert bridge2.calls == [
         ("nx_delete_constraint", {"constraint": "c0", "save": True})
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_component_edges_passes_through():
+    bridge = RecordingBridge(
+        {
+            "status": "success",
+            "component": "PIN",
+            "part": "C:/w/pin.prt",
+            "edge_count": 1,
+            "address_syntax": "PIN:e<i>",
+            "edges": [
+                {"index": 0, "edge_type": "Circle", "v1": [10.0, 0.0, 0.0],
+                 "v2": [10.0, 0.0, 0.0], "length": 62.83,
+                 "arc": {"center": [0.0, 0.0, 0.0], "radius": 10.0}}
+            ],
+            "message": "listed",
+        }
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_list_component_edges", {"component": "PIN"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_list_component_edges", {"component": "PIN"})]
+    assert result.structured_content["edges"][0]["edge_type"] == "Circle"
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_accepts_edge_refs():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint",
+            {"ctype": "同心", "ref1": "PIN:e0", "ref2": "PLATE:e5"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_create_constraint",
+         {"type": "concentric", "ref1": "PIN:e0", "ref2": "PLATE:e5",
+          "save": False})
+    ]

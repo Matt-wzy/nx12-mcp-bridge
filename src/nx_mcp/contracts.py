@@ -527,6 +527,27 @@ class ComponentMoveResult(BaseModel):
     message: str = ""
 
 
+class ComponentEdgeListResult(BaseModel):
+    """Result of nx_list_component_edges (component prototype edge listing).
+
+    edges are indexed e0..eN flat over the prototype's solid bodies - the
+    SAME index space nx_create_constraint's ``<component>:e<i>`` references
+    use (the GUI-equivalent concentric route between circular edges). Per
+    edge: solid edge type (Linear/Circle/...), both vertices, length; closed
+    circular edges additionally report arc center + radius when NX's
+    UF_CURVE.AskArcData accepts them (null otherwise)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    component: str = ""
+    part: str = ""
+    edge_count: int = 0
+    address_syntax: str = ""
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
+
+
 class ComponentFaceListResult(BaseModel):
     """Result of nx_list_component_faces (component prototype face listing).
 

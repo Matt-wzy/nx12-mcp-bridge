@@ -19,6 +19,7 @@ from nx_mcp.contracts import (
     AttributeListResult,
     ComponentAddResult,
     ComponentAttrResult,
+    ComponentEdgeListResult,
     ComponentFaceListResult,
     ComponentMoveResult,
     AnnotationListResult,
@@ -511,7 +512,7 @@ _CONSTRAINT_TYPE_ALIASES = {
     "粘接": "bond",
 }
 
-_CONSTRAINT_REF_RE = re.compile(r"^[^:\s]+(:f\d+)?$", re.IGNORECASE)
+_CONSTRAINT_REF_RE = re.compile(r"^[^:\s]+(:[fe]\d+)?$", re.IGNORECASE)
 
 
 def _resolve_constraint_type(ctype: str) -> str:
@@ -530,13 +531,15 @@ def _resolve_constraint_type(ctype: str) -> str:
 
 
 def _resolve_constraint_ref(ref: str) -> str:
-    """Shape-check a constraint reference: ``<owner>`` or ``<owner>:f<i>``
-    (owner = component instance name, BODY_<n>, PLANE_<n>, AXIS_<n>)."""
+    """Shape-check a constraint reference: ``<owner>``, ``<owner>:f<i>`` or
+    ``<owner>:e<i>`` (owner = component instance name, BODY_<n>, PLANE_<n>,
+    AXIS_<n>)."""
     r = str(ref).strip()
     if not r or not _CONSTRAINT_REF_RE.match(r):
         _bad_constraint(
-            "constraint reference must be <owner> or <owner>:f<i> (owner ="
-            f" component / BODY_<n> / PLANE_<n> / AXIS_<n>), got {ref!r}"
+            "constraint reference must be <owner>, <owner>:f<i> or"
+            f" <owner>:e<i> (owner = component / BODY_<n> / PLANE_<n> /"
+            f" AXIS_<n>), got {ref!r}"
         )
     return r
 
@@ -717,6 +720,7 @@ CERTIFIED_TOOL_NAMES = {
     # <组件>:f<i>/BODY_n:f<i>/PLANE_n/AXIS_n/裸组件(fix)；NX12 枚举是 Touch
     # 非 TouchAlign；求解状态非 Solved 即报错并回删；约束参考面清单配套）
     "nx_list_component_faces",
+    "nx_list_component_edges",
     "nx_create_constraint",
     "nx_list_constraints",
     "nx_delete_constraint",
@@ -1704,6 +1708,23 @@ def create_certified_server(
         first)."""
         return ComponentFaceListResult(
             **await call("nx_list_component_faces", {"component": component})
+        )
+
+    @mcp.tool()
+    async def nx_list_component_edges(component: str) -> ComponentEdgeListResult:
+        """List the edges of a component's prototype part (circular-edge
+        constraint addressing, 圆弧边参考).
+
+        Edges are indexed e0..eN flat over the prototype's solid bodies - the
+        SAME index space nx_create_constraint's ``<component>:e<i>``
+        references use. Concentric between two CIRCULAR EDGES is the
+        GUI-equivalent route for pin-into-hole: face->face concentric fails
+        with CannotSolve even between two analytic cylinders (live-probed),
+        edge->edge solves. Per edge: type (Linear/Circle/...), both
+        vertices, length; closed circles report arc center + radius when NX
+        accepts the UF query."""
+        return ComponentEdgeListResult(
+            **await call("nx_list_component_edges", {"component": component})
         )
 
     @mcp.tool()
