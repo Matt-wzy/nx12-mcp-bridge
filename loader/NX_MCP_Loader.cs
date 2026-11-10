@@ -4821,6 +4821,7 @@ public static class NX_MCP_Loader
             if (body == null) return ErrJson("no body in work part");
         }
         Face[] faces = body.GetFaces();
+        NXOpen.UF.UFSession ufL = NXOpen.UF.UFSession.GetUFSession();
         var sb = new StringBuilder();
         sb.Append("{\"ok\":true,\"body_id\":\"").Append(Esc(parts[1])).Append("\",\"face_count\":").Append(faces.Length).Append(",\"faces\":[");
         for (int i = 0; i < faces.Length; i++)
@@ -4898,12 +4899,48 @@ public static class NX_MCP_Loader
             }
             int nAdj = 0;
             try { Edge[] ed = fc.GetEdges(); nAdj = (ed != null) ? ed.Length : 0; } catch { }
+            // UF enrichment: type code + center normal for ALL face types.
+            // AskFaceData yields zeros for B-surfaces (this project's own
+            // extrude walls are type 20/22), so sample AskFaceProps at the
+            // uv-range center - the ListHoles route. One bad face must not
+            // kill the whole listing: every failure degrades to null.
+            int ufType = 0;
+            try
+            {
+                double[] fPoint = new double[3];
+                double[] fDir = new double[3];
+                double[] fBox = new double[6];
+                double fRad = 0.0, fRadData = 0.0;
+                int fNorm = 0;
+                ufL.Modl.AskFaceData(fc.Tag, out ufType, fPoint, fDir, fBox,
+                    out fRad, out fRadData, out fNorm);
+            }
+            catch { }
+            string dirStr = "null";
+            try
+            {
+                double[] mm = new double[4];
+                ufL.Modl.AskFaceUvMinmax(fc.Tag, mm);
+                double u0 = mm[0], umax = mm[1], v0 = mm[2], vmax = mm[3];
+                if (umax > u0 && vmax > v0)
+                {
+                    double[] cpt = new double[3];
+                    double[] cnm = new double[3];
+                    double[] crr = new double[2];
+                    if (FacePropsAt(ufL, fc.Tag,
+                        u0 + 0.5 * (umax - u0), v0 + 0.5 * (vmax - v0), cpt, cnm, crr))
+                        dirStr = "[" + F(cnm[0]) + "," + F(cnm[1]) + "," + F(cnm[2]) + "]";
+                }
+            }
+            catch { }
             sb.Append("{\"index\":").Append(i)
               .Append(",\"tag\":").Append(tagStr)
               .Append(",\"face_type\":\"").Append(ftype).Append("\"")
+              .Append(",\"uf_type\":").Append(ufType)
               .Append(",\"centroid\":[").Append(F(cent.X)).Append(",").Append(F(cent.Y)).Append(",").Append(F(cent.Z)).Append("]")
               .Append(",\"area\":").Append(F(area))
               .Append(",\"normal\":").Append(normalStr)
+              .Append(",\"dir\":").Append(dirStr)
               .Append(",\"adjacent_edges\":").Append(nAdj)
               .Append(",\"err\":\"").Append(Esc(faceErr)).Append("\"")
               .Append("}");
