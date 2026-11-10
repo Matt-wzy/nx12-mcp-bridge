@@ -110,6 +110,9 @@
 //   nx_unexplode_component <explosion> <component_name>  (还原单组件)
 //   nx_list_explosions               (列出当前部件的爆炸状态)
 //   nx_export_pdf <path> [ALL|sheet]  (ALL = 全部图纸页导出到一个多页 PDF)
+//   nx_export_image <path> [white|original]  (当前图形窗口截图 PNG/JPG/TIFF/GIF/BMP，
+//                                     格式随扩展名；白底缺省——着色(nx_set_color)+
+//                                     视图调好后截图入工序卡；须先 nx_fit_view)
 //   nx_export_iges <path>             (IGES 导出，DexManager.IgesCreator 路线，
 //                                      仅供老 CAM/CMM 对接；实体 only)
 //   nx_set_color <color> <body_id> [face=0,2,5] [all_faces=1] [reset=1]
@@ -532,6 +535,8 @@ public static class NX_MCP_Loader
                 return SetDimensionValue(parts);
             case "nx_export_pdf":
                 return ExportPdf(parts);
+            case "nx_export_image":
+                return ExportImage(parts);
             case "nx_measure_distance":
                 return MeasureDistance(parts);
             case "nx_measure_angle":
@@ -1735,6 +1740,70 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("create_radius_dimension failed: " + e.Message);
+        }
+    }
+
+    // nx_export_image <path.png|jpg|jpeg|tif|tiff|gif|bmp|ctif|xwd> [white|original]
+    // Captures the CURRENT graphics window to an image via UFDisp.CreateImage
+    // (UF_DISP_create_image). The caller positions/fits the view first
+    // (nx_fit_view); the whole graphics window is captured. Background
+    // defaults to white so the shot drops into a process card (工序卡)
+    // without recoloring; format comes from the file extension. Verified by
+    // file existence + size read-back (a silent zero-byte file is an error).
+    private static string ExportImage(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_export_image <path.png|jpg|tif|gif|bmp> [white|original]");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+
+            string path = parts[1].Trim();
+            if (string.IsNullOrEmpty(path)) return ErrJson("empty image path");
+            string dir = null;
+            try { dir = Path.GetDirectoryName(path); } catch { }
+            if (!string.IsNullOrEmpty(dir))
+            {
+                try { Directory.CreateDirectory(dir); } catch { }
+            }
+            string ext = "";
+            try { ext = Path.GetExtension(path).TrimStart('.').ToLowerInvariant(); } catch { }
+            NXOpen.UF.UFDisp.ImageFormat fmt;
+            switch (ext)
+            {
+                case "png": fmt = NXOpen.UF.UFDisp.ImageFormat.Png; break;
+                case "jpg":
+                case "jpeg": fmt = NXOpen.UF.UFDisp.ImageFormat.Jpeg; break;
+                case "tif":
+                case "tiff": fmt = NXOpen.UF.UFDisp.ImageFormat.Tiff; break;
+                case "ctif":
+                case "ctiff": fmt = NXOpen.UF.UFDisp.ImageFormat.CompressedTiff; break;
+                case "gif": fmt = NXOpen.UF.UFDisp.ImageFormat.Gif; break;
+                case "bmp": fmt = NXOpen.UF.UFDisp.ImageFormat.Bmp; break;
+                case "xwd": fmt = NXOpen.UF.UFDisp.ImageFormat.Xwd; break;
+                default:
+                    return ErrJson("unsupported image extension '" + ext
+                        + "' (use png/jpg/tiff/gif/bmp/xwd)");
+            }
+            string bgToken = (parts.Length > 2) ? parts[2].Trim().ToLowerInvariant() : "white";
+            NXOpen.UF.UFDisp.BackgroundColor bg;
+            if (bgToken == "white") bg = NXOpen.UF.UFDisp.BackgroundColor.White;
+            else if (bgToken == "original") bg = NXOpen.UF.UFDisp.BackgroundColor.Original;
+            else return ErrJson("background must be white|original: " + parts[2]);
+
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            uf.Disp.CreateImage(path, fmt, bg);
+            if (!File.Exists(path))
+                return ErrJson("NX reported success but the image file is missing: " + path);
+            long len = new FileInfo(path).Length;
+            if (len <= 0)
+                return ErrJson("image file is empty: " + path);
+            return OkJson("image", path, "exported " + len + " bytes");
+        }
+        catch (Exception e)
+        {
+            return ErrJson("export_image failed: " + e.Message);
         }
     }
 

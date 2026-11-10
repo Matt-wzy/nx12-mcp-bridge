@@ -437,6 +437,24 @@ async def test_export_iges_resolves_path(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_export_image_resolves_path(tmp_path: Path):
+    bridge = RecordingBridge(
+        {"status": "success", "path": "x.png", "message": "exported 12345 bytes"}
+    )
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_export_image", {"path": "out.png"})
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_export_image"
+    assert params["path"] == str(tmp_path / "out.png")
+    assert params["background"] == "white"
+    assert result.structured_content["path"] == "x.png"
+
+
+@pytest.mark.asyncio
 async def test_set_feature_suppressed_roundtrip():
     bridge = RecordingBridge(
         {

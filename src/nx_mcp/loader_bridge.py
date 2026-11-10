@@ -618,6 +618,12 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if sheet:
             cmd += " " + sheet
         return cmd
+    if method == "nx_export_image":
+        cmd = "nx_export_image " + str(params.get("path", ""))
+        bg = str(params.get("background", "") or "")
+        if bg:
+            cmd += " " + bg
+        return cmd
     if method == "nx_delete_annotation":
         return "nx_delete_annotation " + str(params.get("annotation_id", ""))
     if method in (
@@ -1051,6 +1057,8 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {"status": "success", "path": resp.get("step", params["path"]), "message": msg}
     if method == "nx_export_iges":
         return {"status": "success", "path": resp.get("iges", params["path"]), "message": msg}
+    if method == "nx_export_image":
+        return {"status": "success", "path": resp.get("image", params["path"]), "message": msg}
     if method == "nx_save_part":
         return {"status": "success", "message": "saved"}
     if method == "nx_fit_view":

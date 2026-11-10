@@ -1043,6 +1043,31 @@ def test_iges_wire_format():
     )
 
 
+def test_export_image_wire_format():
+    assert (
+        _command("nx_export_image", {"path": "C:/m/shot.png"})
+        == "nx_export_image C:/m/shot.png"
+    )
+    assert (
+        _command("nx_export_image", {"path": "C:/m/shot.png", "background": "original"})
+        == "nx_export_image C:/m/shot.png original"
+    )
+
+
+def test_export_image_adapt():
+    from nx_mcp.contracts import ExportResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_export_image",
+        {"path": "C:/m/shot.png"},
+        {"ok": True, "image": "C:/m/shot.png", "result": "exported 12345 bytes"},
+    )
+    assert adapted["path"] == "C:/m/shot.png"
+    assert "12345" in adapted["message"]
+    ExportResult(**adapted)
+
+
 def test_table_head_loc_token():
     cmd = _command(
         "nx_create_table",

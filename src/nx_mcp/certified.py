@@ -527,6 +527,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
+    # 当前图形窗口截图（着色→截图入工序卡链路的出图一环；白底缺省，
+    # 格式随扩展名 png/jpg/tiff/gif/bmp）
+    "nx_export_image",
     # DXF/DWG：NX 内 Commit() 从不 spawn translator（实测），由 Python 侧
     # 进程外官方 translator 实现（loader_bridge._export_dwg_external）
     "nx_export_dwg",
@@ -1293,6 +1296,25 @@ def create_certified_server(
         """
         return OperationResult(
             **await call("nx_export_pdf", {"path": path, "sheet_name": sheet_name})
+        )
+
+    @mcp.tool()
+    async def nx_export_image(path: str, background: str = "white") -> ExportResult:
+        """Capture the CURRENT graphics window to an image file (工序卡截图).
+
+        The whole graphics window is captured, so position the view first
+        (nx_fit_view, or rotate/zoom then fit). Format follows the file
+        extension: png / jpg / jpeg / tif / tiff / gif / bmp / ctif / xwd.
+        background: "white" (default - drops into a process card without
+        recoloring) or "original" (keep the session's view background).
+        Pair with nx_set_color to highlight machined/clamped faces before
+        the shot: colorize -> fit -> capture -> embed in the process card.
+        """
+        if background not in ("white", "original"):
+            raise ValueError("background must be 'white' or 'original', got %r" % background)
+        return ExportResult(
+            **await call("nx_export_image",
+                         {"path": resolve_path(path), "background": background})
         )
 
     @mcp.tool()
