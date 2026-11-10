@@ -527,6 +527,67 @@ class ComponentMoveResult(BaseModel):
     message: str = ""
 
 
+class ComponentFaceListResult(BaseModel):
+    """Result of nx_list_component_faces (component prototype face listing).
+
+    faces are indexed f0..fN flat over the prototype's solid bodies - the
+    SAME index space nx_create_constraint's ``<component>:f<i>`` references
+    use. Per face: index, NX tag, solid face type, UF type, param-span-center
+    point + normal (model space mm), adjacent edge count. point/dir are null
+    when the UF sampling could not evaluate that face."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    component: str = ""
+    part: str = ""
+    face_count: int = 0
+    address_syntax: str = ""
+    faces: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
+
+
+class ConstraintResult(BaseModel):
+    """Result of nx_create_constraint (one solved positioning constraint).
+
+    constraint is the NX JournalIdentifier - the address nx_delete_constraint
+    consumes (nx_list_constraints c<i> indexes also work). solver_status is
+    NX's solver verdict; the loader only returns success on Solved and deletes
+    an unsolvable constraint again, so a success always means the assembly
+    actually satisfies the constraint. origins_before/origins_after report
+    every referenced component's placement origin around the solve - they
+    differ when the solver pulled the movable component into place."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    constraint: str = ""
+    type: str = ""
+    solver_status: str = ""
+    references: list[dict[str, Any]] = Field(default_factory=list)
+    origins_before: list[dict[str, Any]] = Field(default_factory=list)
+    origins_after: list[dict[str, Any]] = Field(default_factory=list)
+    saved: bool = False
+    message: str = ""
+
+
+class ConstraintListResult(BaseModel):
+    """Result of nx_list_constraints (all positioning constraints of the
+    active assembly).
+
+    index (c0, c1, ...) is this listing's order and feeds
+    nx_delete_constraint; jid is the stable JournalIdentifier. references
+    echo each constraint's movable object + geometry as read back from NX
+    (face entries are face(type)@tag, datums report their name)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    count: int = 0
+    constraints: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
+
+
 class CurveResult(BaseModel):
     """Result of nx_draw_line / nx_draw_arc (sheet-space curve, read-back
     verified).

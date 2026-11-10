@@ -230,6 +230,30 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if params.get("save"):
             tokens.append("save=1")
         return " ".join(tokens)
+    # ---- assembly constraints (装配约束, 组件定位闭环) -----------------------
+    if method == "nx_list_component_faces":
+        return "nx_list_component_faces %s" % str(params["component"])
+    if method == "nx_create_constraint":
+        tokens = [
+            "nx_create_constraint", str(params["type"]),
+            str(params["ref1"]),
+        ]
+        if params.get("ref2"):
+            tokens.append(str(params["ref2"]))
+        if params.get("offset") is not None:
+            tokens.append("offset=" + _fmt(float(params["offset"])))
+        if params.get("angle") is not None:
+            tokens.append("angle=" + _fmt(float(params["angle"])))
+        if params.get("save"):
+            tokens.append("save=1")
+        return " ".join(tokens)
+    if method == "nx_list_constraints":
+        return "nx_list_constraints"
+    if method == "nx_delete_constraint":
+        tokens = ["nx_delete_constraint", str(params["constraint"])]
+        if params.get("save"):
+            tokens.append("save=1")
+        return " ".join(tokens)
     # ---- drawing curves + annotation closed loop (图纸曲线/标注闭环) ----------
     if method == "nx_draw_line":
         return " ".join([
@@ -1362,6 +1386,37 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "saved": bool(resp.get("saved", False)),
             "message": msg,
         }
+    if method == "nx_list_component_faces":
+        return {
+            "status": "success",
+            "component": str(resp.get("component", "")),
+            "part": str(resp.get("part", "")),
+            "face_count": int(resp.get("face_count", 0)),
+            "address_syntax": str(resp.get("address_syntax", "")),
+            "faces": [dict(f) for f in resp.get("faces") or []],
+            "message": msg,
+        }
+    if method == "nx_create_constraint":
+        return {
+            "status": "success",
+            "constraint": str(resp.get("constraint", "")),
+            "type": str(resp.get("type", "")),
+            "solver_status": str(resp.get("status", "")),
+            "references": [dict(r) for r in resp.get("references") or []],
+            "origins_before": [dict(o) for o in resp.get("origins_before") or []],
+            "origins_after": [dict(o) for o in resp.get("origins_after") or []],
+            "saved": bool(resp.get("saved", False)),
+            "message": msg,
+        }
+    if method == "nx_list_constraints":
+        return {
+            "status": "success",
+            "count": int(resp.get("count", 0)),
+            "constraints": [dict(c) for c in resp.get("constraints") or []],
+            "message": msg,
+        }
+    if method == "nx_delete_constraint":
+        return {"status": "success", "message": msg}
     if method in ("nx_draw_line", "nx_draw_arc"):
         return {
             "status": "success",

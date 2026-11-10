@@ -1123,3 +1123,203 @@ async def test_check_drawing_layout_small_overlap_passes_threshold():
 
     sc = result.structured_content
     assert sc["violations"] == []  # 1x1 mm2 graze below threshold
+
+# ---- assembly constraints (装配约束, 2026-11-11 第十五班) ---------------------
+
+
+def _constraint_created_response():
+    return {
+        "status": "success",
+        "constraint": "CONSTRAINT_1",
+        "type": "touch",
+        "solver_status": "Solved",
+        "references": [{"movable": "CLAMP_A", "geometry": "face(Planar)@456"}],
+        "origins_before": [{"component": "CLAMP_A", "origin": [0.0, 0.0, 10.0]}],
+        "origins_after": [{"component": "CLAMP_A", "origin": [0.0, 0.0, 0.0]}],
+        "saved": False,
+        "message": "constraint touch solved (2 references)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_passes_through():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint",
+            {"ctype": "touch", "ref1": "CLAMP_A:f3", "ref2": "PLATE:f0"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_create_constraint",
+         {"type": "touch", "ref1": "CLAMP_A:f3", "ref2": "PLATE:f0",
+          "save": False})
+    ]
+    assert result.structured_content["solver_status"] == "Solved"
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_chinese_alias_offset_save():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint",
+            {"ctype": "距离", "ref1": "PLATE:f2", "ref2": "PLANE_1",
+             "offset": 12.5, "save": True},
+        )
+
+    assert result.is_error is False
+    call = bridge.calls[0][1]
+    assert call["type"] == "distance"
+    assert call["offset"] == 12.5
+    assert call["save"] is True
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_fix_single_ref():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint", {"ctype": "固定", "ref1": "BASE"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_create_constraint", {"type": "fix", "ref1": "BASE", "save": False})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_rejects_missing_ref2_before_bridge():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint", {"ctype": "touch", "ref1": "CLAMP_A:f3"},
+        )
+
+    assert result.is_error
+    assert "NX_BAD_CONSTRAINT_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_rejects_unknown_type_before_bridge():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint",
+            {"ctype": "touchalign_x", "ref1": "A:f0", "ref2": "B:f1"},
+        )
+
+    assert result.is_error
+    assert "NX_BAD_CONSTRAINT_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_rejects_offset_on_touch():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint",
+            {"ctype": "touch", "ref1": "A:f0", "ref2": "B:f1", "offset": 5.0},
+        )
+
+    assert result.is_error
+    assert "NX_BAD_CONSTRAINT_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_create_constraint_rejects_bad_ref_shape_before_bridge():
+    bridge = RecordingBridge(_constraint_created_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_constraint",
+            {"ctype": "touch", "ref1": "A:f", "ref2": "B:f0"},
+        )
+
+    assert result.is_error
+    assert "NX_BAD_CONSTRAINT_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_list_component_faces_passes_through():
+    bridge = RecordingBridge(
+        {
+            "status": "success",
+            "component": "CLAMP_A",
+            "part": "C:/w/clamp_a.prt",
+            "face_count": 1,
+            "address_syntax": "CLAMP_A:f<i>",
+            "faces": [
+                {"index": 0, "tag": 123, "face_type": "Planar",
+                 "uf_type": 18, "point": [0.0, 0.0, 10.0],
+                 "dir": [0.0, 0.0, 1.0], "adjacent_edges": 4}
+            ],
+            "message": "listed",
+        }
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_list_component_faces", {"component": "CLAMP_A"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_list_component_faces", {"component": "CLAMP_A"})]
+    assert result.structured_content["faces"][0]["face_type"] == "Planar"
+
+
+@pytest.mark.asyncio
+async def test_list_constraints_and_delete_constraint():
+    listed = {
+        "status": "success",
+        "count": 1,
+        "constraints": [
+            {"index": "c0", "jid": "CONSTRAINT_1", "type": "Fix",
+             "status": "Solved", "references": []}
+        ],
+        "message": "ok",
+    }
+    bridge = RecordingBridge(listed)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_constraints", {})
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_list_constraints", {})]
+    assert result.structured_content["constraints"][0]["index"] == "c0"
+
+    bridge2 = RecordingBridge(
+        {"status": "success", "message": "deleted index c0 (CONSTRAINT_1), 0 constraint(s) remain"}
+    )
+    server2 = create_server(bridge2)
+
+    async with Client(server2) as client:
+        result = await client.call_tool(
+            "nx_delete_constraint", {"constraint": "c0", "save": True},
+        )
+
+    assert result.is_error is False
+    assert bridge2.calls == [
+        ("nx_delete_constraint", {"constraint": "c0", "save": True})
+    ]

@@ -1701,3 +1701,154 @@ def test_sheet_curve_adapt_readback():
     )
     assert adapted["before"] == [90.0, 15.0]
     MoveAnnotationResult(**adapted)
+
+# ---- assembly constraints (装配约束, 2026-11-11 第十五班) ---------------------
+
+
+def test_constraint_wire_format():
+    assert (
+        _command("nx_list_component_faces", {"component": "CLAMP_A"})
+        == "nx_list_component_faces CLAMP_A"
+    )
+    assert (
+        _command(
+            "nx_create_constraint",
+            {"type": "touch", "ref1": "CLAMP_A:f3", "ref2": "PLATE:f0"},
+        )
+        == "nx_create_constraint touch CLAMP_A:f3 PLATE:f0"
+    )
+    assert (
+        _command(
+            "nx_create_constraint",
+            {"type": "distance", "ref1": "PLATE:f2", "ref2": "PLANE_1",
+             "offset": 12.5, "save": True},
+        )
+        == "nx_create_constraint distance PLATE:f2 PLANE_1 offset=12.5 save=1"
+    )
+    assert (
+        _command("nx_create_constraint", {"type": "fix", "ref1": "BASE"})
+        == "nx_create_constraint fix BASE"
+    )
+    assert _command("nx_list_constraints", {}) == "nx_list_constraints"
+    assert (
+        _command("nx_delete_constraint", {"constraint": "c1"})
+        == "nx_delete_constraint c1"
+    )
+    assert (
+        _command(
+            "nx_delete_constraint",
+            {"constraint": "CONSTRAINT_2", "save": True},
+        )
+        == "nx_delete_constraint CONSTRAINT_2 save=1"
+    )
+
+
+def test_constraint_adapt_readback():
+    from nx_mcp.contracts import (
+        ComponentFaceListResult,
+        ConstraintListResult,
+        ConstraintResult,
+    )
+    from nx_mcp.loader_bridge import _adapt
+
+    faces = _adapt(
+        "nx_list_component_faces",
+        {"component": "CLAMP_A"},
+        {
+            "ok": True,
+            "component": "CLAMP_A",
+            "part": "C:/w/clamp_a.prt",
+            "face_count": 1,
+            "address_syntax": "CLAMP_A:f<i>",
+            "faces": [
+                {
+                    "index": 0,
+                    "tag": 123,
+                    "face_type": "Planar",
+                    "uf_type": 18,
+                    "point": [0.0, 0.0, 10.0],
+                    "dir": [0.0, 0.0, 1.0],
+                    "adjacent_edges": 4,
+                }
+            ],
+            "message": "listed 1 face(s)",
+        },
+    )
+    assert faces["status"] == "success"
+    assert faces["faces"][0]["uf_type"] == 18
+    ComponentFaceListResult(**faces)
+
+    created = _adapt(
+        "nx_create_constraint",
+        {"type": "touch", "ref1": "CLAMP_A:f3", "ref2": "PLATE:f0"},
+        {
+            "ok": True,
+            "constraint": "CONSTRAINT_1",
+            "type": "touch",
+            "status": "Solved",
+            "references": [{"movable": "CLAMP_A", "geometry": "face(Planar)@456"}],
+            "origins_before": [{"component": "CLAMP_A", "origin": [0.0, 0.0, 10.0]}],
+            "origins_after": [{"component": "CLAMP_A", "origin": [0.0, 0.0, 0.0]}],
+            "saved": False,
+            "message": "constraint touch solved (2 references)",
+        },
+    )
+    assert created["status"] == "success"
+    # the loader's solver verdict arrives as "status"; the model's "status"
+    # slot is the protocol success marker, so the verdict is renamed
+    assert created["solver_status"] == "Solved"
+    assert created["references"][0]["movable"] == "CLAMP_A"
+    ConstraintResult(**created)
+
+    listed = _adapt(
+        "nx_list_constraints",
+        {},
+        {
+            "ok": True,
+            "count": 2,
+            "constraints": [
+                {
+                    "index": "c0",
+                    "jid": "CONSTRAINT_1",
+                    "type": "Fix",
+                    "status": "Solved",
+                    "references": [{"movable": "BASE", "geometry": "BASE"}],
+                },
+                {
+                    "index": "c1",
+                    "jid": "CONSTRAINT_2",
+                    "type": "Distance",
+                    "status": "Solved",
+                    "offset": 12.5,
+                    "references": [],
+                },
+            ],
+            "message": "ok",
+        },
+    )
+    assert listed["count"] == 2
+    assert listed["constraints"][1]["offset"] == 12.5
+    ConstraintListResult(**listed)
+
+    # a non-numeric right-hand side (part expression name) surfaces as text
+    listed2 = _adapt(
+        "nx_list_constraints",
+        {},
+        {
+            "ok": True,
+            "count": 1,
+            "constraints": [
+                {
+                    "index": "c0",
+                    "jid": "CONSTRAINT_2",
+                    "type": "Distance",
+                    "status": "Solved",
+                    "offset_expr": "P5",
+                    "references": [],
+                }
+            ],
+            "message": "ok",
+        },
+    )
+    assert listed2["constraints"][0]["offset_expr"] == "P5"
+    ConstraintListResult(**listed2)

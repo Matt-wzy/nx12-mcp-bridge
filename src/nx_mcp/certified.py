@@ -19,6 +19,7 @@ from nx_mcp.contracts import (
     AttributeListResult,
     ComponentAddResult,
     ComponentAttrResult,
+    ComponentFaceListResult,
     ComponentMoveResult,
     AnnotationListResult,
     CurveResult,
@@ -35,6 +36,8 @@ from nx_mcp.contracts import (
     FaceProvenanceResult,
     FeatureSuppressResult,
     HoleListResult,
+    ConstraintListResult,
+    ConstraintResult,
     InterferenceResult,
     ListLayersResult,
     MapPointResult,
@@ -468,6 +471,76 @@ def _bad_datum_axis(message: str) -> MCPToolError:
     raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
 
 
+def _bad_constraint(message: str) -> MCPToolError:
+    err = NXToolError("NX_BAD_CONSTRAINT_PARAMS", message)
+    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+
+# Constraint type aliases -> canonical loader tokens (NX12 .NET enum names;
+# the GUI's "touch align" is Type.Touch here - there is NO TouchAlign member).
+# Chinese literals live on the Python side (loader source is ANSI-compiled).
+_CONSTRAINT_TYPE_ALIASES = {
+    "touch": "touch",
+    "touch_align": "touch",
+    "touchalign": "touch",
+    "接触": "touch",
+    "贴合": "touch",
+    "对齐": "touch",
+    "concentric": "concentric",
+    "同心": "concentric",
+    "同轴": "concentric",
+    "fix": "fix",
+    "固定": "fix",
+    "distance": "distance",
+    "距离": "distance",
+    "parallel": "parallel",
+    "平行": "parallel",
+    "perpendicular": "perpendicular",
+    "垂直": "perpendicular",
+    "center12": "center12",
+    "center22": "center22",
+    "center": "center12",
+    "角度": "angle",
+    "angle": "angle",
+    "orient_angle": "orient_angle",
+    "orientangle": "orient_angle",
+    "fit": "fit",
+    "fitting": "fit",
+    "bond": "bond",
+    "绑定": "bond",
+    "粘接": "bond",
+}
+
+_CONSTRAINT_REF_RE = re.compile(r"^[^:\s]+(:f\d+)?$", re.IGNORECASE)
+
+
+def _resolve_constraint_type(ctype: str) -> str:
+    """Canonicalize a constraint type token (aliases incl. Chinese) and
+    reject unknown ones before the bridge call (clear error, no NX roundtrip)."""
+    key = str(ctype).strip().lower()
+    canon = _CONSTRAINT_TYPE_ALIASES.get(key)
+    if canon is None:
+        _bad_constraint(
+            "unknown constraint type"
+            f" {ctype!r} (known: touch/concentric/fix/distance/parallel/"
+            "perpendicular/center12/center22/angle/fit/orient_angle/bond"
+            " - Chinese aliases accepted)"
+        )
+    return canon
+
+
+def _resolve_constraint_ref(ref: str) -> str:
+    """Shape-check a constraint reference: ``<owner>`` or ``<owner>:f<i>``
+    (owner = component instance name, BODY_<n>, PLANE_<n>, AXIS_<n>)."""
+    r = str(ref).strip()
+    if not r or not _CONSTRAINT_REF_RE.match(r):
+        _bad_constraint(
+            "constraint reference must be <owner> or <owner>:f<i> (owner ="
+            f" component / BODY_<n> / PLANE_<n> / AXIS_<n>), got {ref!r}"
+        )
+    return r
+
+
 def _bad_wcs(message: str) -> MCPToolError:
     err = NXToolError("NX_BAD_WCS_PARAMS", message)
     raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
@@ -640,6 +713,13 @@ CERTIFIED_TOOL_NAMES = {
     "nx_import_attributes_csv",
     # 装配组件重定位（夹具/合件装配放置；平移+可选增量旋转，读回自校验）
     "nx_move_component",
+    # 装配约束（组件定位闭环：fix/touch/distance/... 11 类；参考寻址
+    # <组件>:f<i>/BODY_n:f<i>/PLANE_n/AXIS_n/裸组件(fix)；NX12 枚举是 Touch
+    # 非 TouchAlign；求解状态非 Solved 即报错并回删；约束参考面清单配套）
+    "nx_list_component_faces",
+    "nx_create_constraint",
+    "nx_list_constraints",
+    "nx_delete_constraint",
     # WAVE 链接 / 草图读取 / 尺寸改值（NX12 适配，2026-11 已在管道实测）
     "nx_create_wave_link",
     "nx_read_sketch",
@@ -1610,6 +1690,101 @@ def create_certified_server(
         return ComponentMoveResult(**await call("nx_move_component", params))
 
     @mcp.tool()
+    async def nx_list_component_faces(component: str) -> ComponentFaceListResult:
+        """List the faces of a component's prototype part (constraint
+        reference addressing, 约束参考面清单).
+
+        Faces are indexed f0..fN flat over the prototype's solid bodies - the
+        SAME index space nx_create_constraint's ``<component>:f<i>``
+        references use. Per face: solid face type + UF type + param-span
+        center point/normal (model space, mm) + edge count, so an agent can
+        pick "top of plate B" vs "bottom of plate B" by center/normal instead
+        of guessing. The component part must be loaded (nx_add_component
+        loads fully; manually assembled parts need nx_open_part on the child
+        first)."""
+        return ComponentFaceListResult(
+            **await call("nx_list_component_faces", {"component": component})
+        )
+
+    @mcp.tool()
+    async def nx_create_constraint(
+        ctype: str,
+        ref1: str,
+        ref2: str = "",
+        offset: float | None = None,
+        angle: float | None = None,
+        save: bool = False,
+    ) -> ConstraintResult:
+        """Create and SOLVE one assembly positioning constraint (装配约束).
+
+        ``ctype``: touch(贴合/对齐)|concentric(同轴)|fix(固定)|distance(距离)|
+        parallel(平行)|perpendicular(垂直)|center12|center22|angle(角度)|fit|
+        orient_angle|bond - NX12's .NET enum has no TouchAlign, "touch" IS
+        the GUI touch-align. ``fix`` takes ONE reference (the component to
+        pin, bare ``<component>``); every other type takes two.
+
+        Reference syntax: ``<component>:f<i>`` (prototype face, indices from
+        nx_list_component_faces), ``<component>`` (bare, fix only),
+        ``BODY_<n>:f<i>`` (work part body face), ``PLANE_<n>`` /
+        ``AXIS_<n>`` (registered datums - the recommended way to constrain
+        against fixture datum faces without AI face picking). ``offset`` is
+        the distance value in mm (distance only), ``angle`` the value in
+        degrees (angle/orient_angle only).
+
+        The loader solves on EndAssemblyConstraints and READS BACK the solver
+        status: success only on Solved, anything else is an error (and the
+        failed constraint is deleted again). origins_before/origins_after
+        echo each referenced component's placement origin so you can see
+        whether the solver moved the component. save=True saves the
+        assembly. Re-run nx_list_constraints to see the created constraint
+        (c<i> index / journal id feed nx_delete_constraint)."""
+        canon = _resolve_constraint_type(ctype)
+        r1 = _resolve_constraint_ref(ref1)
+        params: dict[str, Any] = {"type": canon, "ref1": r1, "save": bool(save)}
+        if canon == "fix":
+            if ref2:
+                _bad_constraint("fix takes exactly one reference (the bare component)")
+        else:
+            if not ref2:
+                _bad_constraint(f"constraint type {canon} needs two references ref1+ref2")
+            params["ref2"] = _resolve_constraint_ref(ref2)
+        if offset is not None:
+            if canon != "distance":
+                _bad_constraint("offset= only applies to distance constraints")
+            params["offset"] = float(offset)
+        if angle is not None:
+            if canon not in ("angle", "orient_angle"):
+                _bad_constraint("angle= only applies to angle/orient_angle constraints")
+            params["angle"] = float(angle)
+        return ConstraintResult(**await call("nx_create_constraint", params))
+
+    @mcp.tool()
+    async def nx_list_constraints() -> ConstraintListResult:
+        """List all assembly positioning constraints of the active part
+        (约束清单).
+
+        Each row: c<i> index (this listing's order - feeds
+        nx_delete_constraint), journal id (stable address), type, NX solver
+        status, offset value when set, and the references as NX read them
+        back (movable object + geometry). Use this to verify what was
+        created and what state the solver reports."""
+        return ConstraintListResult(**await call("nx_list_constraints", {}))
+
+    @mcp.tool()
+    async def nx_delete_constraint(
+        constraint: str, save: bool = False
+    ) -> OperationResult:
+        """Delete one assembly positioning constraint.
+
+        ``constraint`` is the c<i> index from nx_list_constraints or the
+        constraint's JournalIdentifier. Deletion goes through the NX update
+        manager delete list (NX12 has no direct constraint Delete) and the
+        read-back verifies the constraint is really gone from the positioner
+        collection. save=True saves the assembly."""
+        params: dict[str, Any] = {"constraint": constraint, "save": bool(save)}
+        return OperationResult(**await call("nx_delete_constraint", params))
+
+    @mcp.tool()
     async def nx_measure_distance(
         body_id: str = "",
         edge_index_1: int = 0,
@@ -2085,9 +2260,9 @@ def create_certified_server(
         After adding components run nx_save_part on the assembly root, then
         nx_list_assembly / nx_export_bom_csv to verify the tree and BOM.
         Paths must not contain spaces (tokenised pipe protocol, same as
-        nx_open_part). NOTE: this does NOT add mating constraints - the
-        component is placed at the given origin; constraint support is tracked
-        separately in 交接清单档案.
+        nx_open_part). Positioning is by placement origin only - constrain
+        the placed components with nx_create_constraint afterwards (faces:
+        nx_list_component_faces, datums: PLANE_<n>/AXIS_<n>).
         """
         params: dict[str, Any] = {
             "child_part": child_part,

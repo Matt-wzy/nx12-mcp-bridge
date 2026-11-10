@@ -59,6 +59,19 @@
 //                                                    增量旋转矩阵（行主序右手正交），
 //                                                    读回原点增量自校验；save=1 保存
 //                                                    装配)
+//   nx_list_component_faces <component>    (组件原型件面清单：f<i> 索引与
+//                                           nx_create_constraint 的寻址空间一致)
+//   nx_create_constraint <type> <ref1> [ref2] [offset=V] [angle=V] [save=1]
+//                                          (装配约束：touch/concentric/fix/
+//                                           distance/parallel/perpendicular/
+//                                           center12/center22/angle/fit/
+//                                           orient_angle/bond；参考=<组件>:f<i>/
+//                                           <组件>/BODY_n:f<i>/PLANE_n/AXIS_n；
+//                                           NX12 枚举是 Touch 非 TouchAlign；
+//                                           求解状态非 Solved 即报错并回删)
+//   nx_list_constraints                    (约束清单：c<i> 索引/jid/类型/状态/
+//                                           参考读回)
+//   nx_delete_constraint <c<i>|jid> [save=1] (删约束+消失读回验证)
 //   nx_draw_line <x1> <y1> <x2> <y2>       (图纸原生直线，落当前激活图纸；
 //                                           工艺符号/夹紧示意/简图的地基)
 //   nx_draw_arc <cx> <cy> <radius> <start_deg> <end_deg>
@@ -688,6 +701,14 @@ public static class NX_MCP_Loader
                 return CheckInterference(parts);
             case "nx_save_part_as":
                 return SavePartAs(parts);
+            case "nx_list_component_faces":
+                return ListComponentFaces(parts);
+            case "nx_create_constraint":
+                return CreateConstraint(parts);
+            case "nx_list_constraints":
+                return ListConstraints(parts);
+            case "nx_delete_constraint":
+                return DeleteConstraintCmd(parts);
             default:
                 return ErrJson("unknown command: " + cmd);
         }
@@ -11774,6 +11795,734 @@ public static class NX_MCP_Loader
             // no visible undo mark (e.g. right after startup): no-op success,
             // matching the Python bridge behaviour of reporting no change
             return OkJson("nothing to undo");
+        }
+    }
+
+    // ---- assembly constraints (装配约束) --------------------------------
+    // 2026-11-11 第十五班. API route reflection-probed off NXOpen.dll (NX12):
+    //   ComponentAssembly.Positioner      -> NXOpen.Positioning.ComponentPositioner
+    //   positioner.BeginAssemblyConstraints() / EndAssemblyConstraints()
+    //   positioner.CreateConstraint()     -> Constraint   (method on the BASE
+    //                                      Positioner class - a DeclaringType
+    //                                      filter misses it, see TODO交接)
+    //   constraint.ConstraintType         = Constraint.Type.Touch/Distance/...
+    //   constraint.CreateConstraintReference(movable, geometry, usesAxis,
+    //                                        isIndirect)
+    //   positioner.Constraints            -> ConstraintCollection (listing)
+    // NOTE (enum names): NX12 .NET has NO TouchAlign member - the GUI's
+    // "touch align" maps to Type.Touch here. GetConstraintStatus() ->
+    // SolverStatus.Solved is the read-back gate; anything else is an error
+    // and the failed constraint is deleted again so the session stays clean.
+    // geometry is PROTOTYPE geometry (component.Prototype part faces / work
+    // part datums) per the 14th shift's reflection reading; live test pins it.
+
+    private static readonly Dictionary<string, string> _constraintTypes =
+        new Dictionary<string, string>
+        {
+            { "touch", "Touch" },
+            { "concentric", "Concentric" },
+            { "fix", "Fix" },
+            { "distance", "Distance" },
+            { "parallel", "Parallel" },
+            { "perpendicular", "Perpendicular" },
+            { "center12", "Center12" },
+            { "center22", "Center22" },
+            { "angle", "Angle" },
+            { "fit", "Fit" },
+            { "orient_angle", "OrientAngle" },
+            { "bond", "Bond" },
+        };
+
+    // Flat prototype-face enumeration: solid bodies of the part in Bodies
+    // order, faces in body.GetFaces() order. Shared by nx_list_component_faces
+    // and the COMP:f<i> constraint references so the f<i> index space is the
+    // same for both (the nx_list_faces convention).
+    private static Face[] CollectProtoFaces(NXOpen.BasePart proto)
+    {
+        var acc = new List<Face>();
+        NXOpen.Part p = proto as NXOpen.Part;
+        if (p == null) return acc.ToArray();
+        foreach (Body b in p.Bodies.ToArray())
+        {
+            if (!b.IsSolidBody) continue;
+            Face[] fs = null;
+            try { fs = b.GetFaces(); } catch { continue; }
+            if (fs == null) continue;
+            foreach (Face f in fs) acc.Add(f);
+        }
+        return acc.ToArray();
+    }
+
+    // Occurrence face of a prototype face under a component instance:
+    // UF_ASSEM_find_occurrence(component.Tag, protoFace.Tag) -> occurrence
+    // tag, NXObjectManager.Get wraps it back into the .NET Face. Returns
+    // null when the lookup fails (caller falls back to the prototype face).
+    private static Face OccurrenceFace(NXOpen.Assemblies.Component comp, Face protoFace)
+    {
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            Tag occT = uf.Assem.FindOccurrence(comp.Tag, protoFace.Tag);
+            if (occT == Tag.Null) return null;
+            return NXOpen.Utilities.NXObjectManager.Get(occT) as Face;
+        }
+        catch { return null; }
+    }
+
+    // One constraint reference spec -> (movable object, geometry, usesAxis).
+    // Spec syntax:
+    //   <component>:f<i>   face i of the component's PROTOTYPE part (index
+    //                      space of nx_list_component_faces)
+    //   <component>        the component itself (fix-style reference)
+    //   BODY_<n>:f<i>      face i of a registered work part body
+    //   PLANE_<n>          registered datum plane (work part)
+    //   AXIS_<n>           registered datum axis (work part)
+    // movable = the owning component (child component / root component for
+    // work part geometry) - the convention GUI journals record.
+    private static string ResolveConstraintRef(string spec,
+        out NXObject movable, out NXObject geometry, out bool usesAxis,
+        out string label)
+    {
+        movable = null; geometry = null; usesAxis = true; label = spec;
+        if (_part == null) return "no active part";
+        spec = spec.Trim();
+
+        if (spec.StartsWith("PLANE_", StringComparison.OrdinalIgnoreCase)
+            || spec.StartsWith("AXIS_", StringComparison.OrdinalIgnoreCase))
+        {
+            string key = spec.ToUpperInvariant();
+            NXObject datum = null;
+            if (spec.StartsWith("PLANE_"))
+            {
+                DatumPlane dp;
+                if (_planes.TryGetValue(key, out dp)) datum = dp;
+            }
+            else
+            {
+                DatumAxis da;
+                if (_axes.TryGetValue(key, out da)) datum = da;
+            }
+            if (datum == null)
+                return "unknown datum " + spec
+                    + " (create it with nx_create_datum_plane / nx_create_datum_axis"
+                    + " in this session first)";
+            geometry = datum;
+            NXOpen.Assemblies.Component root = null;
+            try { root = _part.ComponentAssembly.RootComponent; } catch { }
+            movable = (NXObject)root ?? (NXObject)datum;
+            return null;
+        }
+
+        int ci = spec.LastIndexOf(':');
+        if (ci < 0)
+        {
+            // bare component: fix-style reference (movable = geometry = comp)
+            NXOpen.Assemblies.Component comp;
+            string merr = ResolveComponent(spec, out comp);
+            if (merr != null) return merr;
+            movable = comp;
+            geometry = comp;
+            usesAxis = false;
+            return null;
+        }
+
+        string owner = spec.Substring(0, ci).Trim();
+        string idxPart = spec.Substring(ci + 1).Trim();
+        int fi;
+        if (!idxPart.StartsWith("f", StringComparison.OrdinalIgnoreCase)
+            || !int.TryParse(idxPart.Substring(1), out fi) || fi < 0)
+            return "face spec must be <owner>:f<index>: " + spec;
+
+        Face[] faces;
+        NXObject mov;
+        if (owner.StartsWith("BODY_", StringComparison.OrdinalIgnoreCase))
+        {
+            Body b;
+            try { b = ResolveBodyStrict(owner, "constraint reference"); }
+            catch (Exception e) { return e.Message; }
+            try { faces = b.GetFaces(); }
+            catch (Exception e) { return "body " + owner + " has no faces: " + e.Message; }
+            NXOpen.Assemblies.Component root = null;
+            try { root = _part.ComponentAssembly.RootComponent; } catch { }
+            mov = (NXObject)root ?? (NXObject)b;
+        }
+        else
+        {
+            NXOpen.Assemblies.Component comp;
+            string merr = ResolveComponent(owner, out comp);
+            if (merr != null) return merr;
+            NXOpen.BasePart proto;
+            try { proto = comp.Prototype as NXOpen.BasePart; }
+            catch (Exception e) { return "component " + owner + " prototype unavailable: " + e.Message; }
+            if (proto == null)
+                return "component " + owner + " part is not loaded in session"
+                    + " (constraint geometry needs the prototype part)";
+            Face[] protoFaces = CollectProtoFaces(proto);
+            if (fi >= protoFaces.Length)
+                return "face index " + fi + " out of range 0.." + (protoFaces.Length - 1)
+                    + " for " + owner + " (" + protoFaces.Length + " faces,"
+                    + " see nx_list_component_faces)";
+            // GUI journals reference the OCCURRENCE face under the component,
+            // not the bare prototype face - with a prototype face the solver
+            // cannot tie the geometry to the movable component and reports
+            // BetweenFixed. UF_ASSEM_find_occurrence maps prototype -> the
+            // occurrence face for THIS component instance (the
+            // component.FindObject("PROTO#...") journal-handle route does NOT
+            // resolve programmatically - probed 2026-11-11); fall back to the
+            // prototype face only if the occurrence lookup fails.
+            Face protoFace = protoFaces[fi];
+            Face occFace = OccurrenceFace(comp, protoFace);
+            faces = protoFaces;
+            geometry = (NXObject)(occFace ?? protoFace);
+            movable = comp;
+            return null;
+        }
+        if (fi >= faces.Length)
+            return "face index " + fi + " out of range 0.." + (faces.Length - 1)
+                + " for " + owner + " (" + faces.Length + " faces,"
+                + " see nx_list_component_faces)";
+        geometry = faces[fi];
+        movable = mov;
+        return null;
+    }
+
+    // Delete a positioning constraint: NX12 .NET has NO NXObject.Delete -
+    // deletion goes through the UpdateManager delete list (GUI journal route:
+    // SetUndoMark -> AddToDeleteList -> DoUpdate). Returns null on success.
+    private static string DeleteConstraintViaUpdate(NXOpen.Positioning.Constraint c)
+    {
+        try
+        {
+            var m = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp delete constraint");
+            _session.UpdateManager.AddToDeleteList(c);
+            int errs = _session.UpdateManager.DoUpdate(m);
+            if (errs != 0) return "DoUpdate reported " + errs + " error(s)";
+            return null;
+        }
+        catch (Exception e) { return e.Message; }
+    }
+
+    // nx_create_constraint <type> <ref1> [ref2] [offset=V] [angle=V] [save=1]
+    // type: touch|concentric|fix|distance|parallel|perpendicular|center12|
+    //       center22|angle|fit|orient_angle|bond
+    // fix takes ONE reference (bare component). Everything else takes two.
+    // offset= is the Distance value (mm, SetExpression); angle= the Angle
+    // value (degrees). After EndAssemblyConstraints the solver status is
+    // read back - anything but Solved is an error and the constraint is
+    // deleted again. Echoes per-component origins before/after so the AI
+    // sees whether (and where) the movable component was pulled.
+    private static string CreateConstraint(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_create_constraint <type> <ref1> [ref2]"
+                + " [offset=V] [angle=V] [save=1]");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+
+            string typeTok = parts[1].Trim().ToLowerInvariant();
+            string enumName;
+            if (!_constraintTypes.TryGetValue(typeTok, out enumName))
+                return ErrJson("unknown constraint type: " + typeTok
+                    + " (known: " + string.Join(", ",
+                        new List<string>(_constraintTypes.Keys).ToArray()) + ")");
+
+            bool save = false;
+            double offset = 0.0, angle = 0.0;
+            bool haveOffset = false, haveAngle = false;
+            List<string> refs = new List<string>();
+            for (int i = 2; i < parts.Length; i++)
+            {
+                string p = parts[i];
+                if (p.StartsWith("offset=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!double.TryParse(p.Substring(7), NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out offset))
+                        return ErrJson("offset is not a number: " + p.Substring(7));
+                    haveOffset = true;
+                }
+                else if (p.StartsWith("angle=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!double.TryParse(p.Substring(6), NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out angle))
+                        return ErrJson("angle is not a number: " + p.Substring(6));
+                    haveAngle = true;
+                }
+                else if (p.StartsWith("save=", StringComparison.OrdinalIgnoreCase))
+                {
+                    save = p.Substring(5).Trim() == "1";
+                }
+                else
+                {
+                    refs.Add(p);
+                }
+            }
+            int needRefs = (typeTok == "fix") ? 1 : 2;
+            if (refs.Count != needRefs)
+                return ErrJson("constraint type " + typeTok + " needs " + needRefs
+                    + " reference(s), got " + refs.Count
+                    + " (fix: bare component; others: ref1 ref2)");
+
+            NXOpen.Positioning.ComponentPositioner pos =
+                _part.ComponentAssembly.Positioner;
+            if (pos == null) return ErrJson("part has no assembly positioner");
+            try
+            {
+                NXOpen.Assemblies.Arrangement act =
+                    _part.ComponentAssembly.ActiveArrangement;
+                if (act != null) pos.PrimaryArrangement = act;
+            }
+            catch { }
+
+            // resolve all references BEFORE opening the constraint block
+            NXObject[] movables = new NXObject[refs.Count];
+            NXObject[] geoms = new NXObject[refs.Count];
+            bool[] axes = new bool[refs.Count];
+            string lblTmp;
+            for (int i = 0; i < refs.Count; i++)
+            {
+                string merr = ResolveConstraintRef(refs[i],
+                    out movables[i], out geoms[i], out axes[i], out lblTmp);
+                if (merr != null) return ErrJson("reference " + (i + 1) + ": " + merr);
+            }
+
+            // capture component origins before the solve
+            var originsBefore = new List<string>();
+            var seenComps = new List<NXOpen.Assemblies.Component>();
+            foreach (NXObject mv in movables)
+            {
+                NXOpen.Assemblies.Component mc = mv as NXOpen.Assemblies.Component;
+                if (mc == null || seenComps.Contains(mc)) continue;
+                seenComps.Add(mc);
+                Point3d po; Matrix3x3 mo;
+                try { mc.GetPosition(out po, out mo); } catch { continue; }
+                originsBefore.Add("{\"component\":\""
+                    + Esc(ComponentName(mc)) + "\",\"origin\":["
+                    + V3(po.X) + "," + V3(po.Y) + "," + V3(po.Z) + "]}");
+            }
+
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp constraint");
+            NXOpen.Positioning.Constraint c = null;
+            try
+            {
+                pos.BeginAssemblyConstraints();
+                c = pos.CreateConstraint();
+                if (c == null) return ErrJson("CreateConstraint returned null");
+                c.ConstraintType = (NXOpen.Positioning.Constraint.Type)
+                    Enum.Parse(typeof(NXOpen.Positioning.Constraint.Type), enumName);
+                for (int i = 0; i < refs.Count; i++)
+                {
+                    c.CreateConstraintReference(movables[i], geoms[i],
+                        axes[i], false);
+                }
+                if (typeTok == "fix")
+                {
+                    try { c.GetReferences()[0].SetFixHint(true); }
+                    catch (Exception e) { Log("fix hint warn: " + e.Message); }
+                }
+                if (haveOffset && typeTok == "distance")
+                    c.SetExpression(F(offset));
+                if (haveAngle && (typeTok == "angle" || typeTok == "orient_angle"))
+                    c.SetExpression(F(angle));
+                pos.EndAssemblyConstraints();
+            }
+            catch (Exception ce)
+            {
+                // roll the failed constraint back out - a dangling unsolved
+                // constraint would poison every later solve
+                if (c != null) DeleteConstraintViaUpdate(c);
+                try { pos.EndAssemblyConstraints(); } catch { }
+                try { _session.UpdateManager.DoUpdate(mark); } catch { }
+                return ErrJson("create constraint failed: " + ce.Message);
+            }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("constraint update warn: " + eu.Message); }
+            if (updErrs != 0) Log("constraint update warn: " + updErrs + " failed object(s)");
+
+            // read-back: references + solver status must be Solved
+            NXOpen.Positioning.ConstraintReference[] rbRefs = c.GetReferences();
+            NXOpen.Positioning.Constraint.SolverStatus st =
+                c.GetConstraintStatus();
+            string stName = st.ToString();
+            if (st != NXOpen.Positioning.Constraint.SolverStatus.Solved)
+            {
+                DeleteConstraintViaUpdate(c);
+                return ErrJson("constraint did not solve (status " + stName
+                    + ") - deleted again; check references/offset");
+            }
+
+            string jid = "";
+            try { jid = c.JournalIdentifier ?? ""; } catch { }
+            var refsSb = new StringBuilder();
+            for (int i = 0; i < rbRefs.Length; i++)
+            {
+                if (i > 0) refsSb.Append(",");
+                NXObject mv = null, ge = null;
+                try { mv = rbRefs[i].GetMovableObject(); } catch { }
+                try { ge = rbRefs[i].GetGeometry(); } catch { }
+                refsSb.Append("{\"movable\":\"")
+                    .Append(Esc(NxObjLabel(mv))).Append("\",\"geometry\":\"")
+                    .Append(Esc(NxObjLabel(ge))).Append("\"}");
+            }
+
+            var originsAfter = new List<string>();
+            foreach (NXOpen.Assemblies.Component mc in seenComps)
+            {
+                Point3d po; Matrix3x3 mo;
+                try { mc.GetPosition(out po, out mo); } catch { continue; }
+                originsAfter.Add("{\"component\":\""
+                    + Esc(ComponentName(mc)) + "\",\"origin\":["
+                    + V3(po.X) + "," + V3(po.Y) + "," + V3(po.Z) + "]}");
+            }
+
+            bool saved = false;
+            if (save)
+            {
+                _part.Save(NXOpen.BasePart.SaveComponents.@True,
+                           NXOpen.BasePart.CloseAfterSave.@False);
+                saved = true;
+            }
+            return "{\"ok\":true,\"constraint\":\"" + Esc(jid) + "\""
+                + ",\"type\":\"" + Esc(typeTok) + "\""
+                + ",\"status\":\"" + Esc(stName) + "\""
+                + ",\"references\":[" + refsSb.ToString() + "]"
+                + ",\"origins_before\":[" + string.Join(",", originsBefore.ToArray()) + "]"
+                + ",\"origins_after\":[" + string.Join(",", originsAfter.ToArray()) + "]"
+                + ",\"saved\":" + (saved ? "true" : "false")
+                + ",\"message\":\"constraint " + typeTok + " solved ("
+                + rbRefs.Length + " references)"
+                + (haveOffset ? " offset=" + F(offset) : "")
+                + (haveAngle ? " angle=" + F(angle) : "")
+                + (saved ? " (part saved)" : "") + "\"}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_constraint failed: " + e.Message);
+        }
+    }
+
+    private static string ComponentName(NXOpen.Assemblies.Component c)
+    {
+        try { if (!string.IsNullOrEmpty(c.Name)) return c.Name; } catch { }
+        try { return c.DisplayName ?? ""; } catch { }
+        return "";
+    }
+
+    // short label of an NXObject for constraint read-backs: component name,
+    // face "type@tag", datum registry-style name
+    private static string NxObjLabel(NXObject o)
+    {
+        if (o == null) return "";
+        NXOpen.Assemblies.Component oc = o as NXOpen.Assemblies.Component;
+        if (oc != null) return ComponentName(oc);
+        try
+        {
+            string nm = o.Name;
+            if (!string.IsNullOrEmpty(nm)) return nm;
+        }
+        catch { }
+        Face f = o as Face;
+        if (f != null)
+        {
+            string t = "";
+            try { t = f.SolidFaceType.ToString(); } catch { }
+            return "face(" + t + ")@" + f.Tag;
+        }
+        return o.GetType().Name + "@" + o.Tag;
+    }
+
+    // nx_list_constraints - all constraints of the work part positioner.
+    // index c<i> (this session's listing order) + JournalIdentifier address
+    // nx_delete_constraint.
+    private static string ListConstraints(string[] parts)
+    {
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            NXOpen.Positioning.ComponentPositioner pos =
+                _part.ComponentAssembly.Positioner;
+            if (pos == null) return ErrJson("part has no assembly positioner");
+            NXOpen.Positioning.Constraint[] cons = pos.Constraints.ToArray();
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"count\":").Append(cons.Length)
+              .Append(",\"constraints\":[");
+            for (int i = 0; i < cons.Length; i++)
+            {
+                if (i > 0) sb.Append(",");
+                NXOpen.Positioning.Constraint c = cons[i];
+                string jid = "", tname = "", stName = "";
+                try { jid = c.JournalIdentifier ?? ""; } catch { }
+                try { tname = c.ConstraintType.ToString(); } catch { }
+                try { stName = c.GetConstraintStatus().ToString(); } catch { }
+                string expr = "";
+                try { expr = c.OffsetRightHandSide ?? ""; } catch { }
+                if (expr.Length == 0)
+                {
+                    // distance/angle values set via SetExpression land on
+                    // Expression (OffsetRightHandSide stays empty on NX12)
+                    try
+                    {
+                        NXOpen.Expression ex = c.Expression;
+                        if (ex != null) expr = ex.RightHandSide ?? "";
+                    }
+                    catch { }
+                }
+                sb.Append("{\"index\":\"c").Append(i).Append("\"")
+                  .Append(",\"jid\":\"").Append(Esc(jid)).Append("\"")
+                  .Append(",\"type\":\"").Append(Esc(tname)).Append("\"")
+                  .Append(",\"status\":\"").Append(Esc(stName)).Append("\"");
+                if (expr.Length > 0)
+                {
+                    // the right-hand side can be a literal ("12") or a part
+                    // expression name ("P5") - only emit a number when it parses
+                    double offVal;
+                    if (double.TryParse(expr, NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out offVal))
+                        sb.Append(",\"offset\":").Append(F(offVal));
+                    else
+                        sb.Append(",\"offset_expr\":\"").Append(Esc(expr)).Append("\"");
+                }
+                sb.Append(",\"references\":[");
+                NXOpen.Positioning.ConstraintReference[] rr = null;
+                try { rr = c.GetReferences(); } catch { }
+                if (rr != null)
+                {
+                    for (int k = 0; k < rr.Length; k++)
+                    {
+                        if (k > 0) sb.Append(",");
+                        NXObject mv = null, ge = null;
+                        try { mv = rr[k].GetMovableObject(); } catch { }
+                        try { ge = rr[k].GetGeometry(); } catch { }
+                        sb.Append("{\"movable\":\"").Append(Esc(NxObjLabel(mv)))
+                          .Append("\",\"geometry\":\"").Append(Esc(NxObjLabel(ge)))
+                          .Append("\"}");
+                    }
+                }
+                sb.Append("]}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("list_constraints failed: " + e.Message);
+        }
+    }
+
+    // nx_delete_constraint <c<i>|journal_id> [save=1]
+    // Journal identifiers can contain spaces ("HANDLE O-34"), so trailing
+    // tokens are re-joined (save= is the only option token).
+    private static string DeleteConstraintCmd(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_delete_constraint <c<i>|journal_id> [save=1]");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            var wantSb = new StringBuilder();
+            bool save = false;
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string p = parts[i];
+                if (p.StartsWith("save=", StringComparison.OrdinalIgnoreCase))
+                {
+                    save = p.Substring(5).Trim() == "1";
+                }
+                else
+                {
+                    if (wantSb.Length > 0) wantSb.Append(" ");
+                    wantSb.Append(p);
+                }
+            }
+            string want = wantSb.ToString().Trim();
+            if (want.Length == 0)
+                return ErrJson("usage: nx_delete_constraint <c<i>|journal_id> [save=1]");
+
+            NXOpen.Positioning.ComponentPositioner pos =
+                _part.ComponentAssembly.Positioner;
+            if (pos == null) return ErrJson("part has no assembly positioner");
+            NXOpen.Positioning.Constraint[] cons = pos.Constraints.ToArray();
+            NXOpen.Positioning.Constraint target = null;
+            string how = "";
+            int idx;
+            if (want.StartsWith("c", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(want.Substring(1), out idx))
+            {
+                if (idx < 0 || idx >= cons.Length)
+                    return ErrJson("constraint index out of range 0.."
+                        + (cons.Length - 1) + " (nx_list_constraints order)");
+                target = cons[idx];
+                how = "index " + want;
+            }
+            else
+            {
+                foreach (NXOpen.Positioning.Constraint c in cons)
+                {
+                    string jid = "";
+                    try { jid = c.JournalIdentifier ?? ""; } catch { }
+                    if (jid == want) { target = c; how = "jid " + want; break; }
+                }
+                if (target == null)
+                    return ErrJson("unknown constraint: " + want
+                        + " (see nx_list_constraints)");
+            }
+            string delJid = "";
+            try { delJid = target.JournalIdentifier ?? ""; } catch { }
+
+            string delErr = DeleteConstraintViaUpdate(target);
+            if (delErr != null)
+                return ErrJson("delete constraint failed: " + delErr);
+
+            // read-back: the constraint must be gone from the collection
+            int remaining = 0;
+            bool stillThere = false;
+            try
+            {
+                NXOpen.Positioning.Constraint[] now = pos.Constraints.ToArray();
+                remaining = now.Length;
+                foreach (NXOpen.Positioning.Constraint c in now)
+                {
+                    string jid = "";
+                    try { jid = c.JournalIdentifier ?? ""; } catch { }
+                    if (jid == delJid && delJid.Length > 0) { stillThere = true; break; }
+                }
+            }
+            catch { }
+            if (stillThere)
+                return ErrJson("constraint " + delJid + " still present after delete");
+
+            if (save)
+            {
+                _part.Save(NXOpen.BasePart.SaveComponents.@True,
+                           NXOpen.BasePart.CloseAfterSave.@False);
+            }
+            return OkJson("deleted " + how + " (" + delJid + "), " + remaining
+                + " constraint(s) remain" + (save ? " (part saved)" : ""));
+        }
+        catch (Exception e)
+        {
+            return ErrJson("delete_constraint failed: " + e.Message);
+        }
+    }
+
+    // nx_list_component_faces <component>
+    // Lists the faces of a component's PROTOTYPE part (flat over solid bodies,
+    // body order = Bodies collection). The f<i> index here is the SAME index
+    // space nx_create_constraint's <component>:f<i> references use. Per face:
+    // solid face type + UF type + param-span-center point/normal (the
+    // ListHoles sampling route - AskFaceData reads zeros for this project's
+    // swept walls) + edge count. Read-only.
+    private static string ListComponentFaces(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_list_component_faces <component>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            NXOpen.Assemblies.Component comp;
+            string merr = ResolveComponent(parts[1].Trim(), out comp);
+            if (merr != null) return ErrJson(merr);
+            NXOpen.BasePart proto;
+            try { proto = comp.Prototype as NXOpen.BasePart; }
+            catch (Exception e) { return ErrJson("component prototype unavailable: " + e.Message); }
+            if (proto == null)
+                return ErrJson("component " + parts[1].Trim()
+                    + " part is not loaded in session (nx_add_component loads fully,"
+                    + " manually opened assemblies need nx_open_part on the child)");
+            Face[] faces = CollectProtoFaces(proto);
+            NXOpen.UF.UFSession ufL = NXOpen.UF.UFSession.GetUFSession();
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"component\":\"")
+              .Append(Esc(ComponentName(comp))).Append("\"")
+              .Append(",\"part\":\"").Append(Esc(proto.FullPath ?? "")).Append("\"")
+              .Append(",\"face_count\":").Append(faces.Length)
+              .Append(",\"address_syntax\":\"")
+              .Append(Esc(ComponentName(comp))).Append(":f<i>\"")
+              .Append(",\"faces\":[");
+            for (int i = 0; i < faces.Length; i++)
+            {
+                Face fc = faces[i];
+                if (i > 0) sb.Append(",");
+                string ftype = "Other";
+                try { ftype = fc.SolidFaceType.ToString(); } catch { }
+                string tagStr = "0";
+                try { tagStr = fc.Tag.ToString(); } catch { }
+                // occurrence diagnostics: constraint references need the
+                // occurrence face (see ResolveConstraintRef) - surface
+                // whether the UF lookup resolved for this face
+                string pjid = "";
+                try { pjid = fc.JournalIdentifier ?? ""; } catch { }
+                bool occOk = false;
+                string occTag = "0";
+                try
+                {
+                    Face occ = OccurrenceFace(comp, fc);
+                    if (occ != null) { occOk = true; occTag = occ.Tag.ToString(); }
+                }
+                catch { occOk = false; }
+                int ufType = 0;
+                try
+                {
+                    double[] fPoint = new double[3];
+                    double[] fDir = new double[3];
+                    double[] fBox = new double[6];
+                    double fRad = 0.0, fRadData = 0.0;
+                    int fNorm = 0;
+                    ufL.Modl.AskFaceData(fc.Tag, out ufType, fPoint, fDir, fBox,
+                        out fRad, out fRadData, out fNorm);
+                }
+                catch { }
+                string ptStr = "null", dirStr = "null";
+                try
+                {
+                    double[] mm = new double[4];
+                    ufL.Modl.AskFaceUvMinmax(fc.Tag, mm);
+                    double u0 = mm[0], umax = mm[1], v0 = mm[2], vmax = mm[3];
+                    if (umax > u0 && vmax > v0)
+                    {
+                        double[] cpt = new double[3];
+                        double[] cnm = new double[3];
+                        double[] crr = new double[2];
+                        if (FacePropsAt(ufL, fc.Tag,
+                            u0 + 0.5 * (umax - u0), v0 + 0.5 * (vmax - v0),
+                            cpt, cnm, crr))
+                        {
+                            ptStr = "[" + F(cpt[0]) + "," + F(cpt[1]) + ","
+                                + F(cpt[2]) + "]";
+                            dirStr = "[" + F(cnm[0]) + "," + F(cnm[1]) + ","
+                                + F(cnm[2]) + "]";
+                        }
+                    }
+                }
+                catch { }
+                int nAdj = 0;
+                try { Edge[] ed = fc.GetEdges(); nAdj = (ed != null) ? ed.Length : 0; }
+                catch { }
+                sb.Append("{\"index\":").Append(i)
+                  .Append(",\"tag\":").Append(tagStr)
+                  .Append(",\"face_type\":\"").Append(ftype).Append("\"")
+                  .Append(",\"uf_type\":").Append(ufType)
+                  .Append(",\"jid\":\"").Append(Esc(pjid)).Append("\"")
+                  .Append(",\"occ_resolved\":").Append(occOk ? "true" : "false")
+                  .Append(",\"occ_tag\":\"").Append(occTag).Append("\"")
+                  .Append(",\"point\":").Append(ptStr)
+                  .Append(",\"dir\":").Append(dirStr)
+                  .Append(",\"adjacent_edges\":").Append(nAdj)
+                  .Append("}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("list_component_faces failed: " + e.Message);
         }
     }
 }
