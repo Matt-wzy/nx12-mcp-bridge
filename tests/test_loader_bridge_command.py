@@ -1425,6 +1425,26 @@ def test_mirror_wire_format_planes():
     )
 
 
+def test_trim_split_wire_format():
+    # dir/keep_tool only ride the wire when non-default (mirror offset style)
+    assert (
+        _command("nx_trim_body", {"body_id": "BODY_1", "tool": "PLANE_3", "dir": False})
+        == "nx_trim_body BODY_1 PLANE_3"
+    )
+    assert (
+        _command("nx_trim_body", {"body_id": "BODY_1", "tool": "PLANE_3", "dir": True})
+        == "nx_trim_body BODY_1 PLANE_3 dir=1"
+    )
+    assert (
+        _command("nx_trim_body", {"body_id": "BODY_2", "tool": "PLANE_5", "dir": False})
+        == "nx_trim_body BODY_2 PLANE_5"
+    )
+    assert (
+        _command("nx_split_body", {"body_id": "BODY_1", "tool": "PLANE_3"})
+        == "nx_split_body BODY_1 PLANE_3"
+    )
+
+
 # ---- work coordinate system (工作坐标系：工序坐标系/对刀点) -------------------
 
 

@@ -599,6 +599,91 @@ async def test_plane_args_reject_malformed_ids_before_bridge(tool, params):
     assert bridge.calls == []
 
 
+# ---- trim/split body (2026-11-11 第十六班：切料头/拆件) ----------------------
+
+
+def _trim_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "object": {"id": "BODY_1", "kind": "body", "name": "", "part_id": ""},
+        "message": "trimmed BODY_1 with PLANE_1 dir=0",
+    }
+
+
+def _split_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "objects": [
+            {"id": "BODY_2", "kind": "body", "name": "", "part_id": ""},
+            {"id": "BODY_3", "kind": "body", "name": "", "part_id": ""},
+        ],
+        "message": "split BODY_1 into 2 bodies",
+    }
+
+
+@pytest.mark.asyncio
+async def test_trim_body_normalizes_tool_and_passes_dir():
+    bridge = RecordingBridge(_trim_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_trim_body",
+            {"body_id": "BODY_1", "tool": " plane_3 ", "dir": True},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_trim_body", {"body_id": "BODY_1", "tool": "PLANE_3", "dir": True})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_split_body_maps_object_list():
+    bridge = RecordingBridge(_split_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_split_body",
+            {"body_id": "BODY_1", "tool": "PLANE_4"},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_split_body", {"body_id": "BODY_1", "tool": "PLANE_4"})
+    ]
+    ids = [o["id"] for o in result.structured_content["objects"]]
+    assert ids == ["BODY_2", "BODY_3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "params"),
+    [
+        ("nx_trim_body", {"body_id": "BODY_1", "tool": "PLANE_X"}),
+        ("nx_trim_body", {"body_id": "BODY_1", "tool": "XY"}),
+        ("nx_trim_body", {"body_id": "BODY_1", "tool": ""}),
+        # NX12 UF trim rejects solid tool bodies and UF split runs in carve
+        # mode (live 2026-11-11): the Python layer rejects BODY_<n> tools
+        # for BOTH commands before the bridge
+        ("nx_trim_body", {"body_id": "BODY_1", "tool": "BODY_5"}),
+        ("nx_split_body", {"body_id": "BODY_1", "tool": "BODY_5"}),
+        ("nx_split_body", {"body_id": "BODY_1", "tool": "SKETCH_1"}),
+    ],
+)
+async def test_trim_split_reject_malformed_tool_before_bridge(tool, params):
+    bridge = RecordingBridge(_trim_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(tool, params)
+
+    assert result.is_error
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
 # ---- datum axis (2026-11-09 第九班第二批) -----------------------------------
 
 

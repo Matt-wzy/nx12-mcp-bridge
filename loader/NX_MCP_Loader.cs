@@ -28,6 +28,17 @@
 //   nx_edge_blend <body_id> <radius> [edge_indices csv]
 //   nx_chamfer <body_id> <offset> [edge_indices csv]
 //   nx_unite <target_body_id> <tool_body_ids csv>
+//   nx_trim_body <body_id> <PLANE_n> [dir=0|1]
+//                                          (修剪体/切料头：切掉工具面法向一侧
+//                                           的材料；工具=基准面 PLANE_n（dir=
+//                                           相对其框架 Z 轴，dir=0 切正侧/
+//                                           1 切负侧，live 钉死）；UF trim
+//                                           不收实心工具；无效果=显式报错)
+//   nx_split_body <body_id> <PLANE_n>
+//                                          (拆分体/拆件：沿基准面一分为二不丢
+//                                           料，两半都注册新 BODY_<n>，原 id
+//                                           注销；UF 实心刀具是"削交集"模式
+//                                           已禁用，去料走 nx_subtract)
 //   nx_revolve <sketch_id> <ax> <ay> <bx> <by> <angle> [reverse=0|1]
 //   nx_mirror <body_id> <XY|XZ|YZ|PLANE_n> [offset]  (PLANE_n 按基准面自身框架镜像)
 //   nx_linear_pattern <body_id> <X|Y|Z> <count> <spacing> [reverse=0|1]
@@ -503,6 +514,10 @@ public static class NX_MCP_Loader
                 return Unite(parts);
             case "nx_subtract":
                 return Subtract(parts);
+            case "nx_trim_body":
+                return TrimBodyCmd(parts);
+            case "nx_split_body":
+                return SplitBodyCmd(parts);
             case "nx_revolve":
                 return Revolve(parts);
             case "nx_mirror":
@@ -7413,6 +7428,232 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("subtract failed: " + e.Message);
+        }
+    }
+
+    // ---- trim / split body (切料头 / 拆件, process-engineering body surgery)
+    // Shared tool resolution: a registered datum plane (PLANE_<n> -> fresh
+    // fixed datum plane built from its stored frame, same route as Mirror).
+    // Live 2026-11-11 pinned the walls: UF trim REJECTS solid tool bodies
+    // ("无法创建工具体"), and UF split with a solid cutter runs in CARVE
+    // mode - it silently subtracts the target-inter-tool volume and counts
+    // the remainder pieces (a "1 body" answer behind a mutated model; both
+    // RetainTool variants behave the same). So both commands take planes
+    // only: plane trim = GUI 修剪体, plane split = GUI 拆分体 (no material
+    // loss). Solid removal belongs to nx_subtract. Returns null on success,
+    // else an error message.
+    private static string ResolveTrimToolSpec(string spec,
+        out Tag toolTag, out string toolDesc)
+    {
+        toolTag = Tag.Null;
+        toolDesc = "";
+        string name = spec.Trim().ToUpperInvariant();
+        if (!name.StartsWith("PLANE_"))
+            return "tool must be a PLANE_<n> datum plane id from"
+                + " nx_create_datum_plane, got: " + spec
+                + " (solid tool bodies are not supported here - use"
+                + " nx_subtract to remove a solid's overlap)";
+        PlaneFrame fr;
+        if (!_planeFrames.TryGetValue(name, out fr))
+        {
+            string known = _planeFrames.Count > 0
+                ? " (registered planes: " + string.Join(", ", new List<string>(_planeFrames.Keys).ToArray()) + ")"
+                : " (no datum planes registered in this session)";
+            return "unknown plane id: " + spec + " - use a PLANE_<n> from nx_create_datum_plane" + known;
+        }
+        Point3d org = new Point3d(fr.O[0], fr.O[1], fr.O[2]);
+        var m = new Matrix3x3();
+        m.Xx = fr.X[0]; m.Xy = fr.X[1]; m.Xz = fr.X[2];
+        m.Yx = fr.Y[0]; m.Yy = fr.Y[1]; m.Yz = fr.Y[2];
+        m.Zx = fr.Z[0]; m.Zy = fr.Z[1]; m.Zz = fr.Z[2];
+        try { toolTag = _part.Datums.CreateFixedDatumPlane(org, m).Tag; }
+        catch (Exception e) { return "datum plane tool creation failed: " + e.Message; }
+        toolDesc = name;
+        return null;
+    }
+
+    private static string BbStr(double[] bb)
+    {
+        return V3(bb[0]) + "," + V3(bb[1]) + "," + V3(bb[2]) + ","
+             + V3(bb[3]) + "," + V3(bb[4]) + "," + V3(bb[5]);
+    }
+
+    // nx_trim_body <body_id> <PLANE_n|BODY_n> [dir=0|1]
+    // Trim away the material of the target on ONE side of the tool (切料头/
+    // 切断). Tool is a registered datum plane (dir= refers to its stored
+    // frame Z normal) or a solid body. UF_MODL_trim_body route - the same
+    // UF family as the shipped unite/subtract, which never showed the
+    // suppressed-feature corruption the .NET BooleanBuilder did. Response
+    // carries bbox before/after + volume readback; "no effect" is an
+    // explicit error, never a silent success. dir= side semantics pinned by
+    // live test work/test_trimsplit_live_20261111.py.
+    private static string TrimBodyCmd(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_trim_body <body_id> <PLANE_n|BODY_n> [dir=0|1]");
+        if (_part == null) return ErrJson("no active part");
+        Body target;
+        try { target = ResolveBodyStrict(parts[1], "target"); }
+        catch (Exception e) { return ErrJson(e.Message); }
+        int dir = 0;
+        for (int i = 3; i < parts.Length; i++)
+        {
+            if (parts[i] == "dir=0") dir = 0;
+            else if (parts[i] == "dir=1") dir = 1;
+            else return ErrJson("unknown option: " + parts[i] + " (dir=0|1)");
+        }
+        Tag toolTag; string toolDesc;
+        string terr = ResolveTrimToolSpec(parts[2], out toolTag, out toolDesc);
+        if (terr != null) return ErrJson(terr);
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            double[] bbBefore = new double[6];
+            uf.Modl.AskBoundingBox(target.Tag, bbBefore);
+            double volBefore = SolidsVolume(new Body[] { target });
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp trim_body");
+            Tag trimFeat;
+            try { uf.Modl.TrimBody(target.Tag, toolTag, dir, out trimFeat); }
+            catch (Exception e) { return ErrJson("trim[UF] failed: " + e.Message); }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("trim update warn: " + eu.Message); }
+            if (updErrs != 0) Log("trim update warn: " + updErrs + " failed object(s)");
+            // The target tag normally survives a trim (the feature is applied
+            // to the body); fall back to the first solid that still has
+            // faces so the registry id keeps pointing at live geometry
+            // either way (same guard as Unite).
+            Body result = null;
+            try { if (target.GetFaces().Length > 0) result = target; } catch { }
+            if (result == null)
+            {
+                foreach (Body b in _part.Bodies.ToArray())
+                {
+                    if (!b.IsSolidBody) continue;
+                    try { if (b.GetFaces().Length > 0) { result = b; break; } }
+                    catch { }
+                }
+            }
+            if (result == null)
+                return ErrJson("trim produced no readable body");
+            RegisterBody(parts[1], result);
+            double[] bbAfter = new double[6];
+            uf.Modl.AskBoundingBox(result.Tag, bbAfter);
+            double volAfter = SolidsVolume(new Body[] { result });
+            double bbDelta = 0.0;
+            for (int i = 0; i < 6; i++)
+                bbDelta = Math.Max(bbDelta, Math.Abs(bbAfter[i] - bbBefore[i]));
+            bool noEffect = bbDelta <= 1e-6
+                && Math.Abs(volAfter - volBefore) <= Math.Max(1e-6, volBefore * 1e-9);
+            if (noEffect)
+                return ErrJson("trim had no effect (bbox and volume unchanged)"
+                    + " - wrong dir= side or tool does not intersect the body"
+                    + " (dir=" + dir + " tool=" + toolDesc + ")");
+            return OkJson("body_id", parts[1],
+                "trimmed " + parts[1] + " with " + toolDesc + " dir=" + dir
+                + ", volume " + V3(volBefore) + "->" + V3(volAfter) + " mm3"
+                + ", bbox [" + BbStr(bbBefore) + "] -> [" + BbStr(bbAfter) + "]");
+        }
+        catch (Exception e)
+        {
+            return ErrJson("trim_body failed: " + e.Message);
+        }
+    }
+
+    // nx_split_body <body_id> <PLANE_n>
+    // Split (拆件): cut the target into the pieces on both sides of the
+    // plane and keep them all (GUI 拆分体 plane route, no material loss).
+    // Live 2026-11-11: UF split with a SOLID cutter runs in carve mode
+    // (subtracts the intersection, counts remainder pieces - silent
+    // material loss), so solid cutters are rejected here; removal work
+    // belongs to nx_subtract. Every result piece registers as a fresh
+    // BODY_<n> and the original id is dropped so it can never alias one
+    // half (same registry hygiene as the subtract result-tag lesson).
+    private static string SplitBodyCmd(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_split_body <body_id> <PLANE_n>");
+        if (_part == null) return ErrJson("no active part");
+        Body target;
+        try { target = ResolveBodyStrict(parts[1], "target"); }
+        catch (Exception e) { return ErrJson(e.Message); }
+        if (parts.Length > 3)
+            return ErrJson("unknown option: " + parts[3] + " (nx_split_body takes no options)");
+        Tag toolTag; string toolDesc;
+        string terr = ResolveTrimToolSpec(parts[2], out toolTag, out toolDesc);
+        if (terr != null) return ErrJson(terr);
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp split_body");
+            int nRes = 0;
+            Tag[] resTags = null;
+            try
+            {
+                uf.Modl.SplitBody(1, new Tag[] { target.Tag }, toolTag,
+                    out nRes, out resTags);
+            }
+            catch (Exception e)
+            {
+                // native failure path: UF throws before mutating, but roll
+                // the mark back anyway so no partial state can leak
+                try { _session.UndoToMark(mark, "nx_mcp split_body"); }
+                catch (Exception eu2) { Log("split rollback warn: " + eu2.Message); }
+                return ErrJson("split[UF] failed: " + e.Message);
+            }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("split update warn: " + eu.Message); }
+            if (updErrs != 0) Log("split update warn: " + updErrs + " failed object(s)");
+            if (nRes < 2)
+            {
+                // Defensive rollback: any "success" that is not a real
+                // 2+ piece split must not leave a mutated model behind.
+                try { _session.UndoToMark(mark, "nx_mcp split_body"); }
+                catch (Exception eu2) { Log("split rollback warn: " + eu2.Message); }
+                return ErrJson("split produced " + nRes + " body(ies) - the"
+                    + " plane does not cross the target (tool=" + toolDesc
+                    + "); rolled back");
+            }
+            // map result tags to bodies (same scan as Subtract)
+            List<Body> results = new List<Body>();
+            foreach (Tag rt in resTags)
+            {
+                foreach (Body b in _part.Bodies.ToArray())
+                    if (b.Tag.Equals(rt)) { results.Add(b); break; }
+            }
+            if (results.Count < 2)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp split_body"); }
+                catch (Exception eu2) { Log("split rollback warn: " + eu2.Message); }
+                return ErrJson("split results not readable ("
+                    + results.Count + "/" + nRes + "); rolled back");
+            }
+            // Registry hygiene: the original id must not alias one of the
+            // halves - drop it and register every piece fresh.
+            _bodies.Remove(parts[1]);
+            List<string> newIds = new List<string>();
+            string msg = "";
+            foreach (Body rb in results)
+            {
+                _bodyCounter++;
+                string rid = "BODY_" + _bodyCounter;
+                RegisterBody(rid, rb);
+                newIds.Add(rid);
+                double v = SolidsVolume(new Body[] { rb });
+                msg += rid + " volume=" + v.ToString("R", CultureInfo.InvariantCulture) + " mm3; ";
+            }
+            return OkJsonList("body_ids", newIds,
+                "split " + parts[1] + " with " + toolDesc + " into "
+                + results.Count + " bodies: " + msg);
+        }
+        catch (Exception e)
+        {
+            return ErrJson("split_body failed: " + e.Message);
         }
     }
 

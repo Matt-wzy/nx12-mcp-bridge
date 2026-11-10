@@ -448,6 +448,32 @@ def _write_process_card(
 # (sketches on / mirrors about registered datum planes).
 _PLANE_ARG_RE = re.compile(r"^(XY|XZ|YZ|PLANE_\d+)$")
 
+# Tool spec for trim/split body: a registered datum plane id. Solid tool
+# bodies are rejected (NX12 UF trim errors on them and UF split runs in
+# carve mode - live 2026-11-11).
+_TRIM_TOOL_RE = re.compile(r"^PLANE_\d+$")
+
+
+def _resolve_trim_tool(tool: str) -> str:
+    """Normalize a trim/split tool argument to upper case and validate shape.
+
+    Raises MCPToolError (NX_BAD_TOOL_PARAMS envelope) for anything that is
+    not a PLANE_<n> datum plane id - solid tool bodies are not supported
+    (NX12 UF trim rejects them outright; UF split with a solid cutter runs
+    in carve mode and silently loses the intersection material, live
+    2026-11-11). A malformed spec must fail fast here (same philosophy as
+    _resolve_plane)."""
+    key = str(tool).strip().upper()
+    if not _TRIM_TOOL_RE.match(key):
+        err = NXToolError(
+            "NX_BAD_TOOL_PARAMS",
+            "tool must be a PLANE_<n> id returned by nx_create_datum_plane,"
+            f" got {tool!r} (solid tool bodies are not supported - use"
+            " nx_subtract to remove a solid's overlap)",
+        )
+        raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+    return key
+
 
 def _resolve_plane(plane: str) -> str:
     """Normalize a plane argument to upper case and validate its shape.
@@ -582,6 +608,8 @@ CERTIFIED_TOOL_NAMES = {
     "nx_chamfer",
     "nx_unite",
     "nx_subtract",
+    "nx_trim_body",
+    "nx_split_body",
     "nx_revolve",
     "nx_mirror",
     "nx_linear_pattern",
@@ -1137,6 +1165,59 @@ def create_certified_server(
                     "keep_tools": keep_tools,
                     "keep_target": keep_target,
                 },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_trim_body(
+        body_id: str,
+        tool: str,
+        dir: bool = False,
+    ) -> ObjectResult:
+        """Trim away the material of the body on ONE side of a plane (切料头).
+
+        ``tool`` is a "PLANE_<n>" datum plane id from nx_create_datum_plane
+        (solid tool bodies are rejected by NX12's UF trim - to remove a
+        solid's overlap use ``nx_subtract``). ``dir`` selects which side of
+        the plane's normal disappears: False removes the positive side,
+        True the negative side (live-pinned 2026-11-11). The trimmed body
+        keeps its id; the response message carries bbox before/after and a
+        volume readback. A trim that changes nothing (wrong side or plane
+        not intersecting the body) is an explicit error, never a silent
+        success. Unknown or stale body ids are rejected - run
+        ``nx_list_bodies`` for current ids.
+        """
+        key = _resolve_trim_tool(tool)
+        return ObjectResult(
+            **await call(
+                "nx_trim_body",
+                {"body_id": body_id, "tool": key, "dir": dir},
+            )
+        )
+
+    @mcp.tool()
+    async def nx_split_body(
+        body_id: str,
+        tool: str,
+    ) -> ObjectListResult:
+        """Split the body into the pieces on both sides of a plane (拆件).
+
+        ``tool`` is a "PLANE_<n>" datum plane id from nx_create_datum_plane.
+        The split keeps ALL material (GUI 拆分体 semantics, no loss); every
+        result piece is registered as a fresh body id returned in
+        ``objects`` and the original id is retired so it can never alias
+        one half. Solid cutting bodies are rejected (NX12's UF split runs
+        in carve mode and silently loses the intersection material, live
+        2026-11-11) - removal work belongs to ``nx_subtract``. The response
+        message carries each piece's volume readback. A plane that does not
+        cross the body is an explicit error. Unknown or stale body ids are
+        rejected - run ``nx_list_bodies`` for current ids.
+        """
+        key = _resolve_trim_tool(tool)
+        return ObjectListResult(
+            **await call(
+                "nx_split_body",
+                {"body_id": body_id, "tool": key},
             )
         )
 

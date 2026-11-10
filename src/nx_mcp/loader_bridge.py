@@ -769,6 +769,13 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if params.get("keep_target", False):
             cmd += " keep_target=1"
         return cmd
+    if method == "nx_trim_body":
+        cmd = "nx_trim_body %s %s" % (params["body_id"], params["tool"])
+        if params.get("dir", False):
+            cmd += " dir=1"
+        return cmd
+    if method == "nx_split_body":
+        return "nx_split_body %s %s" % (params["body_id"], params["tool"])
     if method == "nx_revolve":
         sx, sy = _p2(params, "axis_start")
         ex, ey = _p2(params, "axis_end")
@@ -1479,6 +1486,20 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {
             "status": "success",
             "object": _ref("body", body_id, part_id),
+            "message": msg,
+        }
+    if method == "nx_trim_body":
+        body_id = resp.get("body_id", params.get("body_id", ""))
+        return {
+            "status": "success",
+            "object": _ref("body", body_id, part_id),
+            "message": msg,
+        }
+    if method == "nx_split_body":
+        ids = resp.get("body_ids") or []
+        return {
+            "status": "success",
+            "objects": [_ref("body", str(i), part_id) for i in ids],
             "message": msg,
         }
     if method == "nx_sketch_rectangle":
