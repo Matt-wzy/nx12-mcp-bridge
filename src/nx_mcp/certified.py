@@ -1009,7 +1009,12 @@ def create_certified_server(
         """Boolean-unite one or more tool bodies into the target body.
 
         The target body keeps its id; the tool bodies are consumed and
-        disappear from ``nx_list_bodies`` after the boolean.
+        disappear from ``nx_list_bodies`` after the boolean. The response
+        message carries a face-count readback ("faces 6->11"); a zero-face
+        result is an explicit error. Unknown or stale body ids (registered
+        before a part switch / reopen) are rejected - run
+        ``nx_list_bodies`` for current ids. Body ids persist across
+        save/reopen.
         """
         return ObjectResult(
             **await call(

@@ -4100,6 +4100,7 @@ public static class NX_MCP_Loader
             _bodyCounter++;
             string bid = "BODY_" + _bodyCounter;
             _bodies[bid] = newBody;
+            try { newBody.SetName(bid); } catch { }
             return OkJson("body_id", bid, "extruded " + dist + (reverse ? " (rev)" : ""));
         }
         return OkJson("extruded subtract ok");
@@ -4162,6 +4163,7 @@ public static class NX_MCP_Loader
             _bodyCounter++;
             string bid = "BODY_" + _bodyCounter;
             _bodies[bid] = newBody;
+            try { newBody.SetName(bid); } catch { }
             return OkJson("body_id", bid, "revolved " + angle + " deg");
         }
         return ErrJson("revolve produced no body");
@@ -4252,6 +4254,7 @@ public static class NX_MCP_Loader
             _bodyCounter++;
             string bid = "BODY_" + _bodyCounter;
             _bodies[bid] = newBody;
+            try { newBody.SetName(bid); } catch { }
             return OkJson("body_id", bid, "mirrored about " + planeName);
         }
         return ErrJson("mirror produced no new body");
@@ -4337,6 +4340,7 @@ public static class NX_MCP_Loader
                 _bodyCounter++;
                 string bid = "BODY_" + _bodyCounter;
                 _bodies[bid] = b;
+                try { b.SetName(bid); } catch { }
                 newIds.Add(bid);
             }
         }
@@ -4435,6 +4439,7 @@ public static class NX_MCP_Loader
                 _bodyCounter++;
                 string bid = "BODY_" + _bodyCounter;
                 _bodies[bid] = b;
+                try { b.SetName(bid); } catch { }
                 newIds.Add(bid);
             }
         }
@@ -4468,11 +4473,19 @@ public static class NX_MCP_Loader
         _sketches[id] = sk;
 
         double r = dia / 2.0;
-        var ell = _part.Curves.CreateEllipse(
+        // True circle via CreateArc (was: equal-radii ellipse). Both routes
+        // cut identically (probed 2026-11-11 with a 10-hole position map on
+        // one plate: interior holes exact, edge-crossing holes clip to the
+        // material, fully-outside holes error), but CreateArc walls are
+        // analytic type-16 cylinders - nx_list_holes then reads the axis
+        // direction/point back non-zero instead of a B-surface with
+        // axis_uf=[0,0,0]. The hole-table rim classifier accepts Circular
+        // and Elliptical edges, so nothing downstream changes.
+        var circ = _part.Curves.CreateArc(
             new Point3d(cx, cy, 0.0),
             new Vector3d(1.0, 0.0, 0.0), new Vector3d(0.0, 1.0, 0.0),
-            r, r, 0.0, 2.0 * Math.PI);
-        sk.AddGeometry(ell, Sketch.InferConstraintsOption.InferNoConstraints);
+            r, 0.0, 2.0 * Math.PI);
+        sk.AddGeometry(circ, Sketch.InferConstraintsOption.InferNoConstraints);
         try { sk.Deactivate(Sketch.ViewReorient.True, Sketch.UpdateLevel.Model); } catch { }
 
         ExtrudeSketchCore(sk, startOff, startOff + depth,
@@ -7080,11 +7093,33 @@ public static class NX_MCP_Loader
         return OkJson("chamfer done=" + done);
     }
 
+    // Strict body resolution for MUTATING booleans: no silent fallback.
+    // GetBody falls back to the first solid body for unknown ids, which is
+    // tolerable for read-only tools but let a stale "BODY_1" (registered
+    // before a part switch / reopen) silently unite wrong geometry -
+    // caught live 2026-11-11: tool body consumed, zero volume added.
+    private static Body UniteResolveBody(string id, string role)
+    {
+        if (string.IsNullOrEmpty(id)) throw new Exception("empty " + role + " body id");
+        Body b;
+        if (_bodies.TryGetValue(id, out b))
+        {
+            if (_part != null)
+            {
+                foreach (Body cur in _part.Bodies.ToArray())
+                    if (cur.Tag.Equals(b.Tag)) return b;
+            }
+            throw new Exception(id + " is stale (part switched or reopened since it was registered); see nx_list_bodies");
+        }
+        throw new Exception("unknown " + role + " body id: " + id + " (see nx_list_bodies)");
+    }
+
     private static string Unite(string[] parts)
     {
         if (parts.Length < 3) return ErrJson("usage: nx_unite <target_body_id> <tool_body_ids csv>");
+        if (_part == null) return ErrJson("no active part");
         Body target;
-        try { target = GetBody(parts[1]); }
+        try { target = UniteResolveBody(parts[1], "target"); }
         catch (Exception e) { return ErrJson(e.Message); }
         List<Body> tools = new List<Body>();
         string[] ids = parts[2].Split(',');
@@ -7092,35 +7127,64 @@ public static class NX_MCP_Loader
         {
             string t = id.Trim();
             if (t.Length == 0) continue;
-            try { tools.Add(GetBody(t)); }
+            try { tools.Add(UniteResolveBody(t, "tool")); }
             catch (Exception e) { return ErrJson(e.Message); }
         }
         if (tools.Count == 0) return ErrJson("no tool bodies given");
         try
         {
             if (_session == null) _session = Session.GetSession();
-            NXOpen.Features.BooleanBuilder bld = null;
-            try { bld = _part.Features.CreateBooleanBuilder(null); }
-            catch (Exception e) { return ErrJson("unite[create] failed: " + e.Message); }
-            try { bld.Operation = NXOpen.Features.Feature.BooleanType.Unite; }
-            catch (Exception e) { return ErrJson("unite[op] failed: " + e.Message); }
-            try { bld.Target = target; }
-            catch (Exception e) { return ErrJson("unite[target] failed: " + e.Message); }
-            NXOpen.DisplayableObject[] objs = new NXOpen.DisplayableObject[tools.Count];
-            for (int i = 0; i < tools.Count; i++) objs[i] = tools[i];
-            try { bld.Tools.Add(objs); }
-            catch (Exception e) { return ErrJson("unite[tools] failed: " + e.Message); }
-            NXOpen.NXObject obj = null;
-            try { obj = bld.Commit(); }
-            catch (Exception e) { return ErrJson("unite[commit] failed: " + e.Message); }
-            try { bld.Destroy(); } catch { }
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+
+            // UF_MODL_unite_bodies route (2026-11-11). The .NET route
+            // (Features.CreateBooleanBuilder + bld.Tools.Add) commits OK but
+            // leaves the UNITE feature SUPPRESSED on NX12: every body then
+            // reads GetFaces()=0 and the next feature dies with "cannot add
+            // features to the tool body of a suppressed boolean" (blocked
+            // items doc #10). Plain target-absorbs-tool UF booleans are the
+            // same machinery as CreateBlock1/CreateCylinder, which never
+            // showed this state corruption in this loader.
+            int facesBefore = 0;
+            try { facesBefore = target.GetFaces().Length; } catch { }
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp unite");
+            foreach (Body tool in tools)
+            {
+                try { uf.Modl.UniteBodies(target.Tag, tool.Tag); }
+                catch (Exception e) { return ErrJson("unite[UF] failed: " + e.Message); }
+            }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("unite update warn: " + eu.Message); }
+            if (updErrs != 0) Log("unite update warn: " + updErrs + " failed object(s)");
+            // Readback: the target tag survives a UF unite; if NX ever hands
+            // back a fresh result body instead, fall back to the first solid
+            // body that still has faces (consumed tools read 0) so the
+            // registry id keeps pointing at live geometry either way.
+            Body result = null;
+            try { if (target.GetFaces().Length > 0) result = target; } catch { }
+            if (result == null)
+            {
+                foreach (Body b in _part.Bodies.ToArray())
+                {
+                    if (!b.IsSolidBody) continue;
+                    try { if (b.GetFaces().Length > 0) { result = b; break; } }
+                    catch { }
+                }
+            }
+            if (result == null)
+                return ErrJson("unite produced no body with faces (boolean likely suppressed)");
+            RegisterBody(parts[1], result);
             // tool bodies are consumed by the boolean; drop their stale ids
             foreach (string id in ids)
             {
                 string t = id.Trim();
                 if (t.Length > 0) _bodies.Remove(t);
             }
-            return OkJson("body_id", parts[1], "united " + tools.Count + " tool body(ies)");
+            int facesAfter = 0;
+            try { facesAfter = result.GetFaces().Length; } catch { }
+            return OkJson("body_id", parts[1], "united " + tools.Count +
+                " tool body(ies), faces " + facesBefore + "->" + facesAfter);
         }
         catch (Exception e)
         {
@@ -7283,6 +7347,17 @@ public static class NX_MCP_Loader
     // Resolves a body by its MCP id (from _bodies) or falls back to the first
     // solid body in the work part. This lets edge_blend/chamfer/hole work on
     // parts that were opened (not created) by the loader, where _bodies is empty.
+    // Registry write + persistent name. Naming the body with its registry
+    // id makes RegisterExistingBodies (nx_open_part / nx_create_wave_link)
+    // find the SAME id again after save/reopen - without it the old ids die
+    // with the session and a stale "BODY_1" wrapper silently unites wrong
+    // geometry (caught live 2026-11-11: tool consumed, zero volume added).
+    private static void RegisterBody(string bid, Body b)
+    {
+        _bodies[bid] = b;
+        try { b.SetName(bid); } catch { }
+    }
+
     private static Body GetBody(string id)
     {
         if (!string.IsNullOrEmpty(id))
@@ -7425,6 +7500,30 @@ public static class NX_MCP_Loader
         sk.AddGeometry(curve, Sketch.InferConstraintsOption.InferNoConstraints);
     }
 
+    // Explicit model update after a feature commit. Interactive journals
+    // wrap every boolean/feature with SetUndoMark + DoUpdate; this loader
+    // never did, and NX12 headless occasionally left the new feature
+    // PARTIALLY EVALUATED: a full-circle hole ellipse extruded as a 90-deg
+    // pie sector (2026-11-11), a hole subtract cutting half its depth, and
+    // the 2026-11-06 unite feature stuck "suppressed" with 0-face bodies -
+    // one family, one missing update. The mark keeps DoUpdate scoped to the
+    // changes since the commit; failures are logged, never fatal.
+    private static void UpdateModel(string why)
+    {
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp update");
+            int errs = _session.UpdateManager.DoUpdate(mark);
+            if (errs != 0) Log("update warn(" + why + "): " + errs + " failed object(s)");
+        }
+        catch (Exception e)
+        {
+            Log("update warn(" + why + "): " + e.Message);
+        }
+    }
+
     private static void ExtrudeSketchCore(Sketch sk, double startZ, double endZ,
         BooleanOperation.BooleanType bt, Body target)
     {
@@ -7439,6 +7538,9 @@ public static class NX_MCP_Loader
         var b = _part.Features.CreateExtrudeBuilder(null);
         try
         {
+            if (_session == null) _session = Session.GetSession();
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp extrude");
             b.Section = section;
             b.Direction = dir;
             b.Limits.StartExtend.Value.RightHandSide = startZ.ToString("0.###", CultureInfo.InvariantCulture);
@@ -7447,6 +7549,8 @@ public static class NX_MCP_Loader
             if (target != null) b.BooleanOperation.SetTargetBodies(new Body[] { target });
             b.AllowSelfIntersectingSection(true);
             b.CommitFeature();
+            int errs = _session.UpdateManager.DoUpdate(mark);
+            if (errs != 0) Log("extrude update warn: " + errs + " failed object(s)");
         }
         finally
         {
@@ -7534,7 +7638,23 @@ public static class NX_MCP_Loader
                 string bid = "";
                 try { bid = b.Name; } catch { }
                 if (string.IsNullOrEmpty(bid)) { try { bid = b.JournalIdentifier; } catch { } }
-                if (string.IsNullOrEmpty(bid)) bid = "BODY_" + (++_bodyCounter);
+                if (string.IsNullOrEmpty(bid))
+                {
+                    bid = "BODY_" + (++_bodyCounter);
+                    // name it so the NEXT reopen maps the same id back
+                    try { b.SetName(bid); } catch { }
+                }
+                else if (bid.StartsWith("BODY_") && bid.Length > 5)
+                {
+                    // persisted ids ride again after reopen: keep the counter
+                    // above every existing number so fresh bodies never
+                    // collide with a reopened "BODY_1" (live-caught
+                    // 2026-11-11: the reset counter handed a new extrude the
+                    // reopened plate's id and the registry key got clobbered)
+                    int n;
+                    if (int.TryParse(bid.Substring(5), out n) && n > _bodyCounter)
+                        _bodyCounter = n;
+                }
                 _bodies[bid] = b;
             }
         }
@@ -7825,7 +7945,7 @@ public static class NX_MCP_Loader
             // 7) 登记链接实体，并把工作部件状态切到目标件
             _bodyCounter++;
             string newId = "BODY_" + _bodyCounter;
-            if (linked != null) _bodies[newId] = linked;
+            if (linked != null) RegisterBody(newId, linked);
             _part = targetPart;
             _partPath = targetPart.FullPath;
             RegisterExistingBodies(targetPart);
@@ -10119,7 +10239,7 @@ public static class NX_MCP_Loader
             string bid = "";
             _bodyCounter++;
             bid = "BODY_" + _bodyCounter;
-            _bodies[bid] = stockBody;
+            RegisterBody(bid, stockBody);
 
             double stockVol = SolidsVolume(new Body[] { stockBody });
             double util = (stockVol > 0.0 && !double.IsNaN(stockVol) && !double.IsNaN(partVol))
