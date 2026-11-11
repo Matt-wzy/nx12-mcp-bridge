@@ -591,7 +591,8 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             str(params.get("face_index", 0)),
         )
     if method == "nx_create_detail_view":
-        # 边界中心/半径按模型坐标；px/py 是新视图在图纸上的放置点（mm）
+        # 边界中心/半径与放置点 px/py 均为图纸坐标（mm，原点左下）——2026-11-11
+        # journal 实测定案（GUI 的 BoundaryPoint1/2 就是图纸坐标）
         cmd = "nx_create_detail_view %s %s %s %s %s %s" % (
             str(params.get("parent_view_id", "")),
             _fmt(params.get("center_x", 0.0)),

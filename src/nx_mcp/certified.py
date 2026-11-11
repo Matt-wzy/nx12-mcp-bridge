@@ -620,6 +620,7 @@ CERTIFIED_TOOL_NAMES = {
     # drafting (2D drawing) - backed by the C# Loader on NX 12
     "nx_create_drawing_sheet",
     "nx_create_projected_view",
+    "nx_create_detail_view",
     "nx_list_drawing_sheets",
     "nx_list_drafting_views",
     "nx_update_views",
@@ -1390,6 +1391,11 @@ def create_certified_server(
         """Project a view from an existing drafting view at sheet position (x, y).
 
         Leave parent_view_id empty to use the first drafting view on the sheet.
+        2026-11-11: rewritten to the GUI-verified ProjectedViewBuilder route -
+        the view now renders its content and survives save/reopen (was a
+        single-line ghost before, see 受阻项调研档案 §4b). In-plane view
+        orientation follows NX's ProjectedViewBuilder convention, identical to
+        interactive projected views (verified against GUI journals).
         explosion optionally names an assembly explosion (created with
         nx_create_explosion + nx_explode_component) to attach to this view;
         the message reports attachment success or the reason it failed.
@@ -2687,19 +2693,45 @@ def create_certified_server(
             )
         )
 
-    # nx_create_detail_view: 暂不暴露（局部放大内容不渲染，修复未实测，
-    # 见 受阻项调研档案 第 4 节）。恢复暴露时把下面的函数原样
-    # 挂回 @mcp.tool() 并把 "nx_create_detail_view" 加回 CERTIFIED_TOOL_NAMES。
-    _DETAIL_VIEW_PARAMS = {
-        "parent_view_id": "",
-        "center_x": 0.0,
-        "center_y": 0.0,
-        "radius": 10.0,
-        "pos_x": 0.0,
-        "pos_y": 0.0,
-        "scale": 0.0,
-        "view_name": "",
-    }
+    @mcp.tool()
+    async def nx_create_detail_view(
+        parent_view_id: str,
+        center_x: float,
+        center_y: float,
+        radius: float,
+        pos_x: float,
+        pos_y: float,
+        scale: float = 0.0,
+        view_name: str = "",
+    ) -> OperationResult:
+        """Create an enlarged detail view (局部放大图) of an existing view.
+
+        The circular boundary (center_x, center_y + radius) and the placement
+        (pos_x, pos_y) are all in SHEET coordinates (mm, origin bottom-left) -
+        put the circle over the region of the parent view you want enlarged.
+        parent_view_id follows nx_list_drafting_views conventions ("Top@1",
+        "0", ...). scale > 0 sets the enlargement ratio (2.0 = "SCALE 2:1");
+        0 keeps the NX default. view_name optionally names the new view.
+        2026-11-11: ported the GUI journal recipe (DetailViewBuilder +
+        Style.PartName + sheet-coords boundary points) - the magnified
+        content renders now and survives save/reopen (it was an empty
+        circle before, see 受阻项调研档案 §4).
+        """
+        return OperationResult(
+            **await call(
+                "nx_create_detail_view",
+                {
+                    "parent_view_id": parent_view_id,
+                    "center_x": center_x,
+                    "center_y": center_y,
+                    "radius": radius,
+                    "pos_x": pos_x,
+                    "pos_y": pos_y,
+                    "scale": scale,
+                    "view_name": view_name,
+                },
+            )
+        )
 
     @mcp.tool()
     async def nx_create_note(

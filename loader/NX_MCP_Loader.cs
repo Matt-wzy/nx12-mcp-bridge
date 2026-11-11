@@ -893,13 +893,51 @@ public static class NX_MCP_Loader
         }
     }
 
+    // model-space anchor point for view builders: bbox centre of the first
+    // solid body. The GUI journals anchor AlignmentPoint at a model point of
+    // the parent view; the bbox centre is a sane part-agnostic choice for
+    // orthographic views.
+    private static Point ModelAnchorPoint(out Point3d centre)
+    {
+        centre = new Point3d(0.0, 0.0, 0.0);
+        try
+        {
+            double[] bb = new double[6];
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            Body[] bodies = _part.Bodies.ToArray();
+            foreach (Body b in bodies)
+            {
+                if (!b.IsSolidBody) continue;
+                uf.Modl.AskBoundingBox(b.Tag, bb);
+                centre = new Point3d((bb[0] + bb[3]) / 2.0,
+                                     (bb[1] + bb[4]) / 2.0,
+                                     (bb[2] + bb[5]) / 2.0);
+                break;
+            }
+        }
+        catch (Exception e) { Log("anchor bbox warn: " + e.Message); }
+        return _part.Points.CreatePoint(centre);
+    }
+
     // nx_create_projected_view <x> <y> [parent_view_id] [view_name]
+    // 2026-11-11 journal port (受阻项 §4b): the SheetDraftingViews
+    // .CreateProjectedView one-liner creates a view object whose content never
+    // renders (§4b). The GUI never uses it - it goes through
+    // DraftingViews.CreateProjectedViewBuilder with Parent / AlignmentPoint /
+    // Placement / Style (work/journal_capture/projected_view.cs + aux_view.cs:
+    // three committed samples, incl. the Hingeline.Inferred orthogonal one).
+    // The one-liner stays as a fallback if the builder route throws.
     private static string CreateProjectedView(string[] parts)
     {
         if (parts.Length < 3)
             return ErrJson("usage: nx_create_projected_view <x> <y> [parent_view_id] [view_name]");
         try
         {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            try { _session.ApplicationSwitchImmediate("UG_APP_DRAFTING"); }
+            catch (Exception ea) { Log("app switch warn: " + ea.Message); }
+
             DrawingSheet sheet = CurrentSheet();
             DraftingView[] views = sheet.GetDraftingViews();
             if (views == null || views.Length == 0) return ErrJson("sheet has no drafting views");
@@ -925,7 +963,60 @@ public static class NX_MCP_Loader
 
             double x = D(parts[1]);
             double y = D(parts[2]);
-            DraftingView pv = sheet.SheetDraftingViews.CreateProjectedView(parent, new Point3d(x, y, 0.0));
+
+            int before = 0;
+            try { before = sheet.GetDraftingViews().Length; } catch { }
+
+            DraftingView pv = null;
+            string route = "";
+            // builder route - the GUI-verified sequence (§4b journal port)
+            try
+            {
+                NXOpen.Drawings.ProjectedViewBuilder pvb =
+                    _part.DraftingViews.CreateProjectedViewBuilder(null);
+                try
+                {
+                    pvb.Placement.Associative = true;
+                    pvb.Placement.AlignmentMethod =
+                        NXOpen.Drawings.ViewPlacementBuilder.Method.PerpendicularToHingeLine;
+                    pvb.Placement.AlignmentOption =
+                        NXOpen.Drawings.ViewPlacementBuilder.Option.ModelPoint;
+                    pvb.Placement.Associative = false;
+                    pvb.SecondaryComponents.ObjectType =
+                        NXOpen.Drawings.DraftingComponentSelectionBuilder.Geometry.PrimaryGeometry;
+                    // orthogonal projection: auto hinge line (J4 aux_view.cs
+                    // builder3 sample - the committed Inferred orthogonal view)
+                    pvb.Style.ViewStyleOrientation.HingeLine.VectorOption =
+                        NXOpen.Drawings.HingeLineBuilder.Hingeline.Inferred;
+                    pvb.Parent.View.Value = parent;
+                    try { pvb.Style.ViewStyleBase.PartName = _part.FullPath; } catch { }
+                    try { pvb.Style.ViewStyleGeneral.ExtractedEdges =
+                        NXOpen.Preferences.GeneralExtractedEdgesOption.Associative; } catch { }
+                    Point3d anchor;
+                    Point anchorPt = ModelAnchorPoint(out anchor);
+                    pvb.Placement.AlignmentPoint.SetValue(anchorPt, parent, anchor);
+                    pvb.Placement.AlignmentView.Value = parent;
+                    pvb.Placement.Placement.SetValue(null, _part.Views.WorkView,
+                        new Point3d(x, y, 0.0));
+                    pvb.Commit();
+                    route = "builder";
+                }
+                finally { try { pvb.Destroy(); } catch { } }
+
+                DraftingView[] after = sheet.GetDraftingViews();
+                if (after.Length > before) pv = after[after.Length - 1];
+            }
+            catch (Exception eb)
+            {
+                Log("projected builder route failed (" + eb.Message + "); one-liner fallback");
+            }
+
+            // one-liner fallback (known not to render content, keeps tool alive)
+            if (pv == null)
+            {
+                pv = sheet.SheetDraftingViews.CreateProjectedView(parent, new Point3d(x, y, 0.0));
+                route = "one-liner";
+            }
 
             if (parts.Length > 4 && !string.IsNullOrEmpty(parts[4].Trim()))
             {
@@ -958,7 +1049,8 @@ public static class NX_MCP_Loader
             string id = ""; try { id = pv.JournalIdentifier; } catch { }
             int count = 0;
             try { count = sheet.GetDraftingViews().Length; } catch { }
-            return OkJson("view", id, "projected view created views=" + count + expNote);
+            return OkJson("view", id, "projected view created via " + route
+                + " views=" + count + expNote);
         }
         catch (Exception e)
         {
@@ -2544,12 +2636,14 @@ public static class NX_MCP_Loader
     }
 
     // nx_create_detail_view <parent_view_id> <cx> <cy> <radius> <px> <py> [scale] [view_name]
-    // Detail (enlarged) view via UFDraw.AddDetailView - the UFUN route is the
-    // one actually designed for programmatic creation. The NXOpen
-    // DetailViewBuilder path creates view/label/boundary but the enlarged
-    // geometry never renders (empty circle; see 受阻项调研档案 section 4).
-    // The user-facing semantics stay "circular-ish": centre + radius are converted
-    // to the rectangle (cx-r, cy-r)..(cx+r, cy+r) in parent-view coordinates.
+    // Detail (enlarged) view. 2026-11-11 journal port (受阻项 §4 route A
+    // completed): the GUI goes through NXOpen DetailViewBuilder and renders
+    // fine (work/journal_capture/detail_view.cs). What the old 8-round attempt
+    // was missing: Style.ViewStyleBase.PartName, plain boundary points in SHEET
+    // coordinates, Origin.Placement.SetValue and builder.Associative=true right
+    // before Commit. The UF routes (AddCircDetailView / AddDetailView) stay as
+    // fallback - they create the view shell but the content never renders (§4).
+    // Boundary semantics (both routes): centre + radius in SHEET coordinates.
     private static string CreateDetailView(string[] parts)
     {
         if (parts.Length < 7)
@@ -2581,75 +2675,123 @@ public static class NX_MCP_Loader
             if (radius <= 0.0) return ErrJson("radius must be > 0");
             double px = D(parts[5]);
             double py = D(parts[6]);
-            double scale = (parts.Length > 7 && !string.IsNullOrEmpty(parts[7].Trim())) ? D(parts[7]) : 0.0;
+            double scale = 0.0;
             string name = (parts.Length > 8) ? parts[8].Trim() : "";
+            // tolerate a name in the scale slot (scale omitted, name shifted left)
+            if (parts.Length > 7 && !string.IsNullOrEmpty(parts[7].Trim()))
+            {
+                double s;
+                if (double.TryParse(parts[7].Trim(), out s)) scale = s;
+                else if (string.IsNullOrEmpty(name)) name = parts[7].Trim();
+            }
 
             int before = 0;
             try { before = sheet.GetDraftingViews().Length; } catch { }
 
-            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            Tag dvTag = Tag.Null;
             string usedRoute = "";
-            // Optional model-space height (parts[9]) for the circular-boundary
-            // smart points: the points must be VISIBLE in the parent member view
-            // (unobstructed), e.g. z = top face height or hovering above the
-            // solid for a top view. 0 (inside the block) fails with
-            // "点在成员视图中不可见".
-            double detZ = (parts.Length > 9 && !string.IsNullOrEmpty(parts[9].Trim()))
-                ? D(parts[9]) : 0.0;
+            DraftingView created = null;
+
+            // route 1: NXOpen DetailViewBuilder - the GUI-verified sequence (§4)
             try
             {
-                // circular route first: smart points + true circular boundary
-                Tag cP = CreateSmartPoint(uf, cx, cy, detZ);
-                Tag rP = CreateSmartPoint(uf, cx + radius, cy, detZ);
-                if (cP == Tag.Null || rP == Tag.Null)
-                    throw new Exception("smart point creation failed");
-                // dwg_reference_point behaves like METRES while the xy boundary
-                // behaves like millimetres (empirically: refPt in mm places the
-                // detail view ~1000x off-sheet and the PDF shows only the parent
-                // boundary box; refPt/1000 puts it where asked).
-                double[] refPtC = new double[] { px / 1000.0, py / 1000.0 };
-                uf.Draw.AddCircDetailView(sheet.Tag, parent.Tag, cP, rP,
-                    scale > 0.0 ? scale : 1.0, refPtC, out dvTag);
-                usedRoute = "circular";
-            }
-            catch (Exception ec)
-            {
-                Log("circ detail route failed (" + ec.Message + "); trying rectangle");
-                // rectangular fallback: plain 2D doubles in drawing coordinates
-                // (uf_draw.h: "Left lower / right upper corner of area to create
-                // detailed view, in drawing coordinates")
-                dvTag = Tag.Null;
+                NXOpen.Drawings.DetailViewBuilder dvb =
+                    _part.DraftingViews.CreateDetailViewBuilder(null);
                 try
                 {
-                    double[] xy1 = new double[] { cx - radius, cy - radius };
-                    double[] xy2 = new double[] { cx + radius, cy + radius };
-                    double[] refPt = new double[] { px / 1000.0, py / 1000.0 };
-                    uf.Draw.AddDetailView(sheet.Tag, parent.Tag, xy1, xy2,
-                        scale > 0.0 ? scale : 1.0, refPt, out dvTag);
-                    usedRoute = "rectangle";
+                    dvb.Type = NXOpen.Drawings.DetailViewBuilder.Types.Circular;
+                    dvb.Parent.View.Value = parent;
+                    try { dvb.Style.ViewStyleBase.PartName = _part.FullPath; } catch { }
+                    try { dvb.Style.ViewStyleGeneral.ExtractedEdges =
+                        NXOpen.Preferences.GeneralExtractedEdgesOption.Associative; } catch { }
+                    // boundary points are SHEET coordinates (§4 route A experiment;
+                    // the journal's final points are plain/RemoveParameters points)
+                    dvb.BoundaryPoint1 = _part.Points.CreatePoint(new Point3d(cx, cy, 0.0));
+                    dvb.BoundaryPoint2 = _part.Points.CreatePoint(new Point3d(cx + radius, cy, 0.0));
+                    if (scale > 0.0)
+                    {
+                        dvb.Scale.Numerator = scale;
+                        dvb.Scale.Denominator = 1.0;
+                    }
+                    dvb.Origin.Placement.SetValue(null, _part.Views.WorkView,
+                        new Point3d(px, py, 0.0));
+                    dvb.Associative = true;
+                    NXOpen.NXObject dobj = dvb.Commit();
+                    created = dobj as DraftingView;
+                    usedRoute = "builder";
                 }
-                catch (Exception eu)
-                {
-                    return ErrJson("AddDetailView failed: " + eu.Message);
-                }
+                finally { try { dvb.Destroy(); } catch { } }
             }
-            if (dvTag == Tag.Null)
-                return ErrJson("detail view returned a null view tag");
+            catch (Exception xb)
+            {
+                Log("detail builder route failed (" + xb.Message + "); UF fallback");
+                created = null;
+            }
 
-            DraftingView created = null;
-            try
-            {
-                created = NXOpen.Utilities.NXObjectManager.Get(dvTag) as DraftingView;
-            }
-            catch { }
+            // route 2: UF fallback - shell only, content may not render (§4)
             if (created == null)
             {
-                DraftingView[] after = sheet.GetDraftingViews();
-                if (after.Length > before) created = after[after.Length - 1];
+                NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+                Tag dvTag = Tag.Null;
+                // Optional model-space height (parts[9]) for the circular-boundary
+                // smart points: the points must be VISIBLE in the parent member view
+                // (unobstructed), e.g. z = top face height or hovering above the
+                // solid for a top view. 0 (inside the block) fails with
+                // "点在成员视图中不可见".
+                double detZ = (parts.Length > 9 && !string.IsNullOrEmpty(parts[9].Trim()))
+                    ? D(parts[9]) : 0.0;
+                try
+                {
+                    // circular route first: smart points + true circular boundary
+                    Tag cP = CreateSmartPoint(uf, cx, cy, detZ);
+                    Tag rP = CreateSmartPoint(uf, cx + radius, cy, detZ);
+                    if (cP == Tag.Null || rP == Tag.Null)
+                        throw new Exception("smart point creation failed");
+                    // dwg_reference_point behaves like METRES while the xy boundary
+                    // behaves like millimetres (empirically: refPt in mm places the
+                    // detail view ~1000x off-sheet and the PDF shows only the parent
+                    // boundary box; refPt/1000 puts it where asked).
+                    double[] refPtC = new double[] { px / 1000.0, py / 1000.0 };
+                    uf.Draw.AddCircDetailView(sheet.Tag, parent.Tag, cP, rP,
+                        scale > 0.0 ? scale : 1.0, refPtC, out dvTag);
+                    usedRoute = "circular";
+                }
+                catch (Exception ec)
+                {
+                    Log("circ detail route failed (" + ec.Message + "); trying rectangle");
+                    // rectangular fallback: plain 2D doubles in drawing coordinates
+                    // (uf_draw.h: "Left lower / right upper corner of area to create
+                    // detailed view, in drawing coordinates")
+                    dvTag = Tag.Null;
+                    try
+                    {
+                        double[] xy1 = new double[] { cx - radius, cy - radius };
+                        double[] xy2 = new double[] { cx + radius, cy + radius };
+                        double[] refPt = new double[] { px / 1000.0, py / 1000.0 };
+                        uf.Draw.AddDetailView(sheet.Tag, parent.Tag, xy1, xy2,
+                            scale > 0.0 ? scale : 1.0, refPt, out dvTag);
+                        usedRoute = "rectangle";
+                    }
+                    catch (Exception eu)
+                    {
+                        return ErrJson("AddDetailView failed: " + eu.Message);
+                    }
+                }
+                if (dvTag == Tag.Null)
+                    return ErrJson("detail view returned a null view tag");
+
+                try
+                {
+                    created = NXOpen.Utilities.NXObjectManager.Get(dvTag) as DraftingView;
+                }
+                catch { }
+                if (created == null)
+                {
+                    DraftingView[] after = sheet.GetDraftingViews();
+                    if (after.Length > before) created = after[after.Length - 1];
+                }
+                if (created == null)
+                    return ErrJson("detail view tag could not be resolved to a view");
             }
-            if (created == null)
-                return ErrJson("detail view tag could not be resolved to a view");
 
             if (!string.IsNullOrEmpty(name))
             {
