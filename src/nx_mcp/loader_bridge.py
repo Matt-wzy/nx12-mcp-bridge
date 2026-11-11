@@ -821,7 +821,9 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         return "nx_split_body %s %s" % (params["body_id"], params["tool"])
     if method == "nx_create_slot":
         # 键槽 UF 表单特征：face=PLANE_n|BODY_n:f<i>，location 落在放置面上，
-        # tool_axis 指向材料内部，direction 为槽长方向（必须在放置面内）
+        # tool_axis 背向材料（槽切在相反侧，2026-11-12 live 钉死），direction
+        # 为槽长方向（必须在放置面内）。type=u 需 corner_radius，type=t 需
+        # bottom_width/bottom_depth，type=dovetail 需 dovetail_angle（度）
         cmd = "nx_create_slot %s %s %s %s %s %s %s %s %s %s %s %s %s" % (
             params["face"],
             _fmt(params["location"]["x"]), _fmt(params["location"]["y"]), _fmt(params["location"]["z"]),
@@ -830,8 +832,18 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             _fmt(params.get("width", 0.0)), _fmt(params.get("depth", 0.0)),
             _fmt(params.get("length", 0.0)),
         )
-        if str(params.get("type", "rect")) == "ball":
+        slot_type = str(params.get("type", "rect"))
+        if slot_type == "ball":
             cmd += " type=ball"
+        elif slot_type == "u":
+            cmd += " type=u cr=%s" % _fmt(params.get("corner_radius", 0.0))
+        elif slot_type == "t":
+            cmd += " type=t w2=%s d2=%s" % (
+                _fmt(params.get("bottom_width", 0.0)),
+                _fmt(params.get("bottom_depth", 0.0)),
+            )
+        elif slot_type == "dovetail":
+            cmd += " type=dovetail angle=%s" % _fmt(params.get("dovetail_angle", 0.0))
         if params.get("body"):
             cmd += " body=" + str(params["body"])
         return cmd

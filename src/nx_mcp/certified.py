@@ -507,6 +507,31 @@ def _bad_datum_axis(message: str) -> MCPToolError:
     raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
 
 
+_SLOT_TYPES = ("rect", "ball", "u", "t", "dovetail")
+
+
+def _resolve_slot_type(slot_type: str) -> str:
+    """Normalize a slot_type argument and validate its shape.
+
+    Raises MCPToolError (NX_BAD_SLOT_PARAMS envelope) for anything outside
+    rect/ball/u/t/dovetail - the loader would reject it anyway, but failing
+    here keeps the error envelope consistent with the other bad-param paths."""
+    key = str(slot_type).strip().lower()
+    if key not in _SLOT_TYPES:
+        err = NXToolError(
+            "NX_BAD_SLOT_PARAMS",
+            "slot_type must be one of " + "|".join(_SLOT_TYPES)
+            + f", got {slot_type!r}",
+        )
+        raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+    return key
+
+
+def _bad_slot(message: str) -> MCPToolError:
+    err = NXToolError("NX_BAD_SLOT_PARAMS", message)
+    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+
 def _bad_constraint(message: str) -> MCPToolError:
     err = NXToolError("NX_BAD_CONSTRAINT_PARAMS", message)
     raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
@@ -1250,6 +1275,10 @@ def create_certified_server(
         depth: Annotated[float, Field(gt=0, allow_inf_nan=False)],
         length: Annotated[float, Field(gt=0, allow_inf_nan=False)],
         slot_type: str = "rect",
+        corner_radius: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.0,
+        bottom_width: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.0,
+        bottom_depth: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.0,
+        dovetail_angle: Annotated[float, Field(ge=0, le=180, allow_inf_nan=False)] = 0.0,
         body: str = "",
     ) -> ObjectResult:
         """Cut a keyway/slot (键槽) into a placement face.
@@ -1267,13 +1296,48 @@ def create_certified_server(
         "tool body outside target"); ``direction`` = slot length direction
         lying IN the placement face (e.g. along the shaft axis). Plan
         shape is a STADIUM (full-round ends, radius = width/2) and
-        ``length`` includes the round ends. ``width``/``depth``/``length``
-        in mm; slot_type "rect" (矩形键槽) or "ball" (圆头键槽 - width is
-        the ball diameter and depth must exceed the ball radius).
+        ``length`` is the TOTAL plan length INCLUDING the round ends
+        (tool-center path = length - width; live-pinned volume
+        ((L-W)*W + pi*(W/2)^2)*depth).
+        ``width``/``depth``/``length`` in mm.
+
+        ``slot_type``: "rect" (矩形键槽), "ball" (圆头键槽 - width is the
+        ball diameter and depth must exceed the ball radius), "u" (U型
+        键槽 - give ``corner_radius`` 0 < r < width/2 STRICTLY, the
+        bottom corner fillets; NX rejects r = width/2), "t" (T型槽 -
+        give ``bottom_width``/``bottom_depth`` for the wider bottom slot
+        under the neck; both levels share the tool path length -
+        bottom_width, so the neck opening is shorter than the bottom
+        cavity), or "dovetail" (燕尾槽 - give ``dovetail_angle`` as the
+        flank-vs-placement-face angle in degrees, 0 < a < 90; the slot
+        WIDENS going down - female dovetail undercut, ``width`` is the
+        opening at the placement face).
         ``body`` names the target when the part has multiple solids. The
-        response carries a volume readback; a slot that removes nothing
-        is an explicit error.
+        response carries a volume readback plus the UF Ask*SlotParms
+        readback of what NX recorded; a slot that removes nothing is an
+        explicit error.
         """
+        st = _resolve_slot_type(slot_type)
+        if st == "u":
+            if corner_radius <= 0:
+                _bad_slot("slot_type=u requires corner_radius > 0"
+                          " (bottom corner fillet radius)")
+            if corner_radius >= width / 2:
+                _bad_slot(f"corner_radius {corner_radius} must be strictly less"
+                          f" than width/2 ({width / 2}) - NX rejects"
+                          " cr = width/2 (live-pinned 2026-11-12)")
+        if st == "t":
+            if bottom_width <= 0 or bottom_depth <= 0:
+                _bad_slot("slot_type=t requires bottom_width > 0 and"
+                          " bottom_depth > 0 for the wider bottom slot")
+            if bottom_width < width:
+                _bad_slot(f"bottom_width {bottom_width} < width {width} -"
+                          " a T-slot is wider at the bottom than the neck")
+        if st == "dovetail":
+            if dovetail_angle <= 0 or dovetail_angle >= 90:
+                _bad_slot("slot_type=dovetail requires dovetail_angle strictly"
+                          " between 0 and 90 degrees (flank vs placement face;"
+                          " the slot widens going down)")
         return ObjectResult(
             **await call(
                 "nx_create_slot",
@@ -1285,7 +1349,11 @@ def create_certified_server(
                     "width": width,
                     "depth": depth,
                     "length": length,
-                    "type": slot_type,
+                    "type": st,
+                    "corner_radius": corner_radius,
+                    "bottom_width": bottom_width,
+                    "bottom_depth": bottom_depth,
+                    "dovetail_angle": dovetail_angle,
                     "body": body,
                 },
             )

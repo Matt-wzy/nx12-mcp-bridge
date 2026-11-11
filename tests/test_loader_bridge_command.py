@@ -1954,6 +1954,29 @@ def test_create_slot_wire_format_rect_is_default():
     assert cmd == "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30"
 
 
+def test_create_slot_wire_format_u():
+    cmd = _command(
+        "nx_create_slot",
+        _slot_params(type="u", corner_radius=2.0),
+    )
+    assert cmd == "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30 type=u cr=2"
+
+
+def test_create_slot_wire_format_t():
+    cmd = _command(
+        "nx_create_slot",
+        _slot_params(type="t", bottom_width=14.0, bottom_depth=6.5),
+    )
+    assert cmd == "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30 type=t w2=14 d2=6.5"
+
+
+def test_create_slot_wire_format_dovetail():
+    cmd = _command(
+        "nx_create_slot",
+        _slot_params(type="dovetail", dovetail_angle=60.0, body="BODY_3"),
+    )
+    assert cmd == "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30 type=dovetail angle=60 body=BODY_3"
+
 
 def test_create_sweep_wire_format():
     assert (

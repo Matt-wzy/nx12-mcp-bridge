@@ -7810,12 +7810,30 @@ public static class NX_MCP_Loader
     //          cut INTO the face on the side OPPOSITE tool_axis (axis into
     //          the body = "工具体完全在目标体外"); direction = slot length
     //          direction lying IN the placement face. Plan shape = STADIUM
-    //          (full-round ends r=width/2, live-verified to 6 decimals:
-    //          (22*8 + pi*16)*4 = 905.061930); length INCLUDES the round
-    //          ends; depth = into the material along -tool_axis. Non-thru
-    //          form sets face_t1/face_t2 = NULL. face_li accepts a datum
-    //          plane; a fixed datum is absolute, so UF_MODL_active_part
-    //          must select the target body first.
+    //          (full-round ends r=width/2); length = distance BETWEEN the
+    //          end-arc centres, the round ends extend BEYOND it (total
+    //          plan length = length + width; live volume pin 2026-11-12:
+    //          (L*W + pi*(W/2)^2)*depth = (22*8 + pi*16)*4 = 905.061930
+    //          six decimals - a "length includes the ends" reading gives
+    //          649.09 which is NOT what NX builds); depth = into the
+    //          material along -tool_axis. Non-thru form sets
+    //          face_t1/face_t2 = NULL. face_li accepts a datum plane; a
+    //          fixed datum is absolute, so UF_MODL_active_part must
+    //          select the target body first.
+    //          2026-11-12 (shift 19): type=u (U-slot, extra cr= corner
+    //          radius, 0 < cr < width/2 STRICTLY - cr = width/2 is
+    //          rejected by NX with a misleading "half the depth" message,
+    //          live-pinned), type=t (T-slot, extra w2= bottom width /
+    //          d2= bottom depth; BOTH levels are stadiums along the same
+    //          tool-center path P = length - bottom_width, so the neck
+    //          opening (total length P + width) is SHORTER than the
+    //          bottom cavity (P + bottom_width) - volume pinned to 6
+    //          decimals), type=dovetail (extra angle= flank-vs-placement-
+    //          face degrees, 0 < angle < 90; the slot WIDENS going down -
+    //          female dovetail undercut, walls each tilt (90-angle) from
+    //          vertical, conical end faces; volume formula in the live
+    //          test). CreateTSlot's .NET wrapper takes Int32 face tags
+    //          (wrapper inconsistency, not Tag like its siblings).
     //   groove: face must be UF_cylinder_type / UF_cone_type (extruded-
     //          circle walls are Swept/20 and get rejected - use a revolved
     //          shaft); location's AXIAL component does NOT position the
@@ -7900,32 +7918,56 @@ public static class NX_MCP_Loader
     }
 
     // nx_create_slot <PLANE_n|BODY_n:f<i>> <lx> <ly> <lz> <tax> <tay> <taz>
-    //                <dx> <dy> <dz> <width> <depth> <length> [type=ball] [body=BODY_n]
-    // 键槽: rectangular or ball-end slot cut INTO the placement face.
-    // location = slot centre on the face; tool_axis = OUT of the material
-    // (the slot is cut on the opposite side - live-pinned); direction =
-    // slot length direction (e.g. along the shaft axis for a keyway on a
-    // tangent datum plane). Plan shape is a stadium (full-round ends).
-    // type=ball: width is the ball diameter (uf_modl_slots.h
-    // AskBallSlotParms: ball_dia/depth/distance).
+    //                <dx> <dy> <dz> <width> <depth> <length>
+    //                [type=rect|ball|u|t|dovetail] [cr=] [w2=] [d2=]
+    //                [angle=] [body=BODY_n]
+    // 键槽: slot cut INTO the placement face. location = slot centre on
+    // the face; tool_axis = OUT of the material (the slot is cut on the
+    // opposite side - live-pinned); direction = slot length direction
+    // (e.g. along the shaft axis for a keyway on a tangent datum plane).
+    // Plan shape is a stadium (full-round ends r=width/2); length =
+    // TOTAL plan length INCLUDING the round ends (tool-center path =
+    // length - width; live volume pin: ((L-w)*w + pi*(w/2)^2)*depth).
+    // type=ball: width is the ball diameter (depth > ball radius).
+    // type=u: U 槽 - cr= corner radius fillets the bottom corners
+    // (0 < cr < width/2 strictly; NX rejects cr = width/2).
+    // type=t: T 型槽 - w2=/d2= bottom (wider) slot width/depth under the
+    // neck (width x depth at the placement face); both levels are
+    // stadiums along the shared tool path P = length - bottom_width.
+    // type=dovetail: 燕尾槽 - angle= flank vs placement face in degrees
+    // (0 < angle < 90); the slot WIDENS going down (undercut, female
+    // dovetail); width is the opening at the placement face.
     private static string CreateSlotCmd(string[] parts)
     {
         if (_part == null) return ErrJson("no active part");
         if (parts.Length < 14)
             return ErrJson("usage: nx_create_slot <PLANE_n|BODY_n:f<i>> <lx> <ly> <lz> <tax> <tay> <taz> "
-                + "<dx> <dy> <dz> <width> <depth> <length> [type=ball|rect] [body=BODY_n]");
+                + "<dx> <dy> <dz> <width> <depth> <length> [type=rect|ball|u|t|dovetail] "
+                + "[cr=<corner_radius>] [w2=<bottom_width>] [d2=<bottom_depth>] "
+                + "[angle=<deg>] [body=BODY_n]");
         try
         {
             if (_session == null) _session = Session.GetSession();
             NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            string bodyOpt = "";
-            bool ball = false;
+            string bodyOpt = "", kind = "rect";
+            string crOpt = "", w2Opt = "", d2Opt = "", angOpt = "";
             for (int i = 14; i < parts.Length; i++)
             {
-                if (parts[i] == "type=ball") ball = true;
-                else if (parts[i] == "type=rect") ball = false;
+                if (parts[i].StartsWith("type="))
+                {
+                    string tv = parts[i].Substring(5).Trim();
+                    if (tv == "rect" || tv == "ball" || tv == "u" || tv == "t" || tv == "dovetail")
+                        kind = tv;
+                    else
+                        return ErrJson("unknown slot type: " + tv + " (rect|ball|u|t|dovetail)");
+                }
+                else if (parts[i].StartsWith("cr=")) crOpt = parts[i].Substring(3).Trim();
+                else if (parts[i].StartsWith("w2=")) w2Opt = parts[i].Substring(3).Trim();
+                else if (parts[i].StartsWith("d2=")) d2Opt = parts[i].Substring(3).Trim();
+                else if (parts[i].StartsWith("angle=")) angOpt = parts[i].Substring(6).Trim();
                 else if (parts[i].StartsWith("body=")) bodyOpt = parts[i].Substring(5).Trim();
-                else return ErrJson("unknown option: " + parts[i] + " (type=ball|rect, body=BODY_n)");
+                else return ErrJson("unknown option: " + parts[i]
+                    + " (type=rect|ball|u|t|dovetail, cr=, w2=, d2=, angle=, body=BODY_n)");
             }
             Tag faceTag; Body targetBody; string faceDesc;
             string ferr = ResolveSlotFace(parts[1], bodyOpt, out faceTag, out targetBody, out faceDesc);
@@ -7951,6 +7993,40 @@ public static class NX_MCP_Loader
             double width = D(parts[11]), depth = D(parts[12]), length = D(parts[13]);
             if (width <= 0 || depth <= 0 || length <= 0)
                 return ErrJson("width/depth/length must be > 0");
+            double cornerR = 0, bWidth = 0, bDepth = 0, dovAngle = 0;
+            if (kind == "u")
+            {
+                if (crOpt.Length == 0)
+                    return ErrJson("type=u requires cr=<corner radius> (0 < cr < width/2)");
+                cornerR = D(crOpt);
+                if (cornerR <= 0) return ErrJson("corner radius must be > 0");
+                if (cornerR >= width / 2)
+                    return ErrJson("corner radius " + V3(cornerR)
+                        + " must be strictly less than width/2 (" + V3(width / 2)
+                        + ") - NX rejects cr = width/2 (live-pinned 2026-11-12)");
+            }
+            if (kind == "t")
+            {
+                if (w2Opt.Length == 0 || d2Opt.Length == 0)
+                    return ErrJson("type=t requires w2=<bottom width> and d2=<bottom depth>");
+                bWidth = D(w2Opt); bDepth = D(d2Opt);
+                if (bWidth <= 0 || bDepth <= 0)
+                    return ErrJson("bottom width/depth must be > 0");
+                if (bWidth < width)
+                    return ErrJson("bottom width " + V3(bWidth) + " < top width "
+                        + V3(width) + " - a T-slot is wider at the bottom than"
+                        + " the neck at the placement face");
+            }
+            if (kind == "dovetail")
+            {
+                if (angOpt.Length == 0)
+                    return ErrJson("type=dovetail requires angle=<flank vs face angle in degrees>");
+                dovAngle = D(angOpt);
+                if (dovAngle <= 0 || dovAngle >= 90)
+                    return ErrJson("dovetail angle must be strictly between 0 and 90"
+                        + " degrees (flank vs placement face; the slot widens going"
+                        + " down - NX rejects vertical flanks)");
+            }
             double tLen = Math.Sqrt(tool[0] * tool[0] + tool[1] * tool[1] + tool[2] * tool[2]);
             double dLen = Math.Sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
             if (tLen < 1e-9 || dLen < 1e-9)
@@ -7969,19 +8045,31 @@ public static class NX_MCP_Loader
             try { uf.Modl.ActivePart(targetBody.Tag, 0); }
             catch (Exception ea) { Log("active_part warn: " + ea.Message); }
             Tag featTag = Tag.Null;
+            string
+                w = width.ToString("0.###", CultureInfo.InvariantCulture),
+                d = depth.ToString("0.###", CultureInfo.InvariantCulture),
+                l = length.ToString("0.###", CultureInfo.InvariantCulture);
             try
             {
-                if (ball)
-                    uf.Modl.CreateBallSlot(loc, tool, dir,
-                        width.ToString("0.###", CultureInfo.InvariantCulture),
-                        depth.ToString("0.###", CultureInfo.InvariantCulture),
-                        length.ToString("0.###", CultureInfo.InvariantCulture),
+                if (kind == "ball")
+                    uf.Modl.CreateBallSlot(loc, tool, dir, w, d, l,
+                        faceTag, Tag.Null, Tag.Null, out featTag);
+                else if (kind == "u")
+                    uf.Modl.CreateUSlot(loc, tool, dir, w, d,
+                        cornerR.ToString("0.###", CultureInfo.InvariantCulture), l,
+                        faceTag, Tag.Null, Tag.Null, out featTag);
+                else if (kind == "t")
+                    // wrapper inconsistency: this one takes Int32 face tags
+                    uf.Modl.CreateTSlot(loc, tool, dir, w, d,
+                        bWidth.ToString("0.###", CultureInfo.InvariantCulture),
+                        bDepth.ToString("0.###", CultureInfo.InvariantCulture), l,
+                        (int)(object)faceTag, 0, 0, out featTag);
+                else if (kind == "dovetail")
+                    uf.Modl.CreateDoveTailSlot(loc, tool, dir, w, d,
+                        dovAngle.ToString("0.###", CultureInfo.InvariantCulture), l,
                         faceTag, Tag.Null, Tag.Null, out featTag);
                 else
-                    uf.Modl.CreateRectSlot(loc, tool, dir,
-                        width.ToString("0.###", CultureInfo.InvariantCulture),
-                        depth.ToString("0.###", CultureInfo.InvariantCulture),
-                        length.ToString("0.###", CultureInfo.InvariantCulture),
+                    uf.Modl.CreateRectSlot(loc, tool, dir, w, d, l,
                         faceTag, Tag.Null, Tag.Null, out featTag);
             }
             catch (Exception e)
@@ -7999,6 +8087,45 @@ public static class NX_MCP_Loader
             catch (Exception eu) { Log("slot update warn: " + eu.Message); }
             if (updErrs != 0) Log("slot update warn: " + updErrs + " failed object(s)");
 
+            // UF Ask*SlotParms readback - what NX actually recorded (the
+            // strings may be expression text, echoed raw; best-effort)
+            string parms = "";
+            try
+            {
+                if (kind == "u")
+                {
+                    string pw, pd, pcr, pdist; int pthru;
+                    uf.Modl.AskUSlotParms(featTag, 0, out pw, out pd, out pcr, out pdist, out pthru);
+                    parms = "w=" + pw + " d=" + pd + " cr=" + pcr + " len=" + pdist;
+                }
+                else if (kind == "t")
+                {
+                    string ptw, ptd, pbw, pbd, pdist; int pthru;
+                    uf.Modl.AskTSlotParms(featTag, 0, out ptw, out ptd, out pbw, out pbd, out pdist, out pthru);
+                    parms = "top_w=" + ptw + " top_d=" + ptd + " bot_w=" + pbw
+                        + " bot_d=" + pbd + " len=" + pdist;
+                }
+                else if (kind == "dovetail")
+                {
+                    string pw, pd, pang, pdist; int pthru;
+                    uf.Modl.AskDovetailSlotParms(featTag, 0, out pw, out pd, out pang, out pdist, out pthru);
+                    parms = "w=" + pw + " d=" + pd + " angle=" + pang + " len=" + pdist;
+                }
+                else if (kind == "ball")
+                {
+                    string pw, pd, pdist; int pthru;
+                    uf.Modl.AskBallSlotParms(featTag, 0, out pw, out pd, out pdist, out pthru);
+                    parms = "ball_dia=" + pw + " d=" + pd + " len=" + pdist;
+                }
+                else
+                {
+                    string pw, pd, pdist; int pthru;
+                    uf.Modl.AskRectSlotParms(featTag, 0, out pw, out pd, out pdist, out pthru);
+                    parms = "w=" + pw + " d=" + pd + " len=" + pdist;
+                }
+            }
+            catch (Exception ep) { Log("slot parms readback warn: " + ep.Message); }
+
             Body result = targetBody;
             try { if (result.GetFaces().Length == 0) result = null; } catch { result = null; }
             if (result == null)
@@ -8013,8 +8140,9 @@ public static class NX_MCP_Loader
                     + " is cut on the side opposite tool_axis) (face=" + faceDesc + ")");
             }
             return OkJson("body_id", BodyIdOf(result),
-                "slot created on " + faceDesc + (ball ? " (ball)" : " (rect)")
+                "slot created on " + faceDesc + " (" + kind + ")"
                 + ", volume " + V3(volBefore) + "->" + V3(volAfter) + " mm3"
+                + (parms.Length > 0 ? ", parms " + parms : "")
                 + ", feature_tag " + featTag);
         }
         catch (Exception e)

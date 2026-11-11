@@ -684,6 +684,92 @@ async def test_trim_split_reject_malformed_tool_before_bridge(tool, params):
     assert bridge.calls == []
 
 
+# ---- slot types u/t/dovetail (2026-11-12 第十九班) ---------------------------
+
+
+def _slot_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "object": {"id": "BODY_1", "kind": "body", "name": "", "part_id": ""},
+        "message": "slot created on PLANE_1 (u), volume 1000.000->905.061930 mm3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_slot_u_passes_extras_and_normalizes_type():
+    bridge = RecordingBridge(_slot_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_slot",
+            {
+                "face": "PLANE_1",
+                "location": {"x": 0.0, "y": 20.0, "z": 30.0},
+                "tool_axis": {"x": 0.0, "y": -1.0, "z": 0.0},
+                "direction": {"x": 0.0, "y": 0.0, "z": 1.0},
+                "width": 8.0,
+                "depth": 4.0,
+                "length": 30.0,
+                "slot_type": " U ",
+                "corner_radius": 2.0,
+            },
+        )
+
+    assert result.is_error is False
+    assert len(bridge.calls) == 1
+    method, params = bridge.calls[0]
+    assert method == "nx_create_slot"
+    assert params["type"] == "u"
+    assert params["corner_radius"] == 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        # unknown type
+        {"slot_type": "oval"},
+        # u needs a corner radius
+        {"slot_type": "u"},
+        {"slot_type": "u", "corner_radius": 0.0},
+        # u corner radius must be strictly below width/2 (width=8 -> 4)
+        {"slot_type": "u", "corner_radius": 4.0},
+        {"slot_type": "u", "corner_radius": 5.0},
+        # t needs the bottom slot dims
+        {"slot_type": "t"},
+        {"slot_type": "t", "bottom_width": 14.0},
+        # t bottom must be wider than the neck
+        {"slot_type": "t", "bottom_width": 6.0, "bottom_depth": 5.0},
+        # dovetail angle range (flank vs face, < 90 strictly)
+        {"slot_type": "dovetail", "dovetail_angle": 0.0},
+        {"slot_type": "dovetail", "dovetail_angle": 90.0},
+        {"slot_type": "dovetail", "dovetail_angle": 180.0},
+    ],
+)
+async def test_create_slot_rejects_bad_type_params_before_bridge(params):
+    bridge = RecordingBridge(_slot_bridge_response())
+    server = create_server(bridge)
+
+    call_params = {
+        "face": "PLANE_1",
+        "location": {"x": 0.0, "y": 20.0, "z": 30.0},
+        "tool_axis": {"x": 0.0, "y": -1.0, "z": 0.0},
+        "direction": {"x": 0.0, "y": 0.0, "z": 1.0},
+        "width": 8.0,
+        "depth": 4.0,
+        "length": 30.0,
+    }
+    call_params.update(params)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_create_slot", call_params)
+
+    assert result.is_error
+    assert "NX_BAD_SLOT_PARAMS" in result.content[0].text
+    assert bridge.calls == []
+
+
 # ---- datum axis (2026-11-09 第九班第二批) -----------------------------------
 
 
