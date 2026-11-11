@@ -467,6 +467,48 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             _fmt(float(params["cut_x1"])), _fmt(float(params["cut_y1"])),
             _fmt(float(params["cut_x2"])), _fmt(float(params["cut_y2"])),
         )
+    if method == "nx_create_revolved_section":
+        # Loader 语法: nx_create_revolved_section <view> <rx> <ry> <x1> <y1> <x2> <y2> <px> <py> [k=v]
+        # 全部坐标为图纸坐标（mm）；旋转点+两腿点；type=half 半剖（同一属性）
+        cmd = "nx_create_revolved_section %s %s %s %s %s %s %s %s %s" % (
+            str(params.get("parent_view_id", "")),
+            _fmt(float(params["rot_x"])), _fmt(float(params["rot_y"])),
+            _fmt(float(params["leg1_x"])), _fmt(float(params["leg1_y"])),
+            _fmt(float(params["leg2_x"])), _fmt(float(params["leg2_y"])),
+            _fmt(float(params["pos_x"])), _fmt(float(params["pos_y"])),
+        )
+        if str(params.get("section_type", "revolved")) == "half":
+            cmd += " type=half"
+        if params.get("scale") and float(params["scale"]) != 1.0:
+            cmd += " scale=" + _fmt(float(params["scale"]))
+        name = str(params.get("view_name", "") or "")
+        if name:
+            cmd += " name=" + name
+        return cmd
+    if method == "nx_create_auxiliary_view":
+        # Loader 语法: nx_create_auxiliary_view <view> <face=BODY_n:f<i>|hinge=dx,dy> <px> <py> [k=v]
+        # 图纸坐标；face= 斜面引用（铰链=面内水平线 n x z），hinge= 图纸方向；
+        # 注意 live 钉死：NX 会把铰链压平到图纸投影 —— 出展开向视图（非斜面实形）
+        spec = ""
+        if params.get("face_ref"):
+            spec = "face=" + str(params["face_ref"])
+        elif params.get("hinge_dx") is not None and params.get("hinge_dy") is not None:
+            spec = "hinge=%s,%s" % (_fmt(float(params["hinge_dx"])), _fmt(float(params["hinge_dy"])))
+        else:
+            raise ValueError("nx_create_auxiliary_view needs face_ref or hinge_dx/hinge_dy")
+        cmd = "nx_create_auxiliary_view %s %s %s %s" % (
+            str(params.get("parent_view_id", "")),
+            spec,
+            _fmt(float(params["pos_x"])), _fmt(float(params["pos_y"])),
+        )
+        if params.get("scale") and float(params["scale"]) != 1.0:
+            cmd += " scale=" + _fmt(float(params["scale"]))
+        if params.get("flip"):
+            cmd += " flip=1"
+        name = str(params.get("view_name", "") or "")
+        if name:
+            cmd += " name=" + name
+        return cmd
     if method == "nx_create_id_symbol":
         # Loader 语法: nx_create_id_symbol <type> <x> <y> [size=k] [lower=t] [upper text...]
         # 上部文字放最后可含空格；图纸坐标
@@ -1711,6 +1753,20 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {"status": "success", "name": str(resp.get("refset", "")), "message": msg}
     if method == "nx_create_section_view":
         return {"status": "success", "view": str(resp.get("view", "")), "message": msg}
+    if method == "nx_create_revolved_section":
+        return {
+            "status": "success",
+            "view": str(resp.get("view", "")),
+            "sxline_type": str(resp.get("sxline_type", "")),
+            "message": msg,
+        }
+    if method == "nx_create_auxiliary_view":
+        return {
+            "status": "success",
+            "view": str(resp.get("view", "")),
+            "sxline_type": "",
+            "message": msg,
+        }
     if method == "nx_add_section_segment":
         return {"status": "success", "message": msg}
     if method == "nx_delete_view":

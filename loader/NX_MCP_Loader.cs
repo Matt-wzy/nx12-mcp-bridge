@@ -57,7 +57,12 @@
 //                                                    step=剖切线方向 arrow=视向，二者平行则 NX 报零矢量错误)
 //   nx_add_section_segment <section_view> <x1> <y1> <x2> <y2>  (向剖切线追加割段=阶梯剖，
 //                                                   AskSxlineOfSxview + AddSxlineSxseg，NX 自动生成转折)
-//   nx_create_auxiliary_view <parent_view> <hx1> <hy1> <hx2> <hy2> <px> <py>  (辅助视图，试验性)
+//   nx_create_auxiliary_view <parent_view> <face=BODY_n:f<i>|hinge=dx,dy> <px> <py> [scale=f] [name=t] [flip=1] [arrow=dx,dy]
+//                                                   (辅助视图，ProjectedViewBuilder + HingeLine.Defined 路线，
+//                                                    face=斜面引用出实形；UF AddAuxiliaryView 智能线墙已弃)
+//   nx_create_revolved_section <view> <rx> <ry> <x1> <y1> <x2> <y2> <px> <py> [scale=f] [name=t] [type=half]
+//                                                   (旋转剖/半剖，SectionViewBuilder.Revolved 路线：旋转点+两腿
+//                                                    图纸坐标普通点；UF 升级 Revolved 死锁已绕开)
 //   nx_delete_view <view_id>                        (删除图纸视图，GTAC 路线 UF_OBJ_delete_object)
 //   nx_list_assembly                                (装配树拍平 -> BOM 行，工艺路线表数据源)
 //   nx_set_component_attribute <component> <name> <value...> [save=1]
@@ -690,6 +695,8 @@ public static class NX_MCP_Loader
                 return AddSectionSegment(parts);
             case "nx_create_auxiliary_view":
                 return CreateAuxiliaryView(parts);
+            case "nx_create_revolved_section":
+                return CreateRevolvedSection(parts);
             case "nx_delete_view":
                 return DeleteViewCmd(parts);
             case "nx_list_assembly":
@@ -702,6 +709,8 @@ public static class NX_MCP_Loader
                 return CreateSymbThreadCmd(parts);
             case "nx_probe_symb_thread":
                 return ProbeSymbThread(parts);
+            case "nx_probe_sxline":
+                return ProbeSxline(parts);
             case "nx_probe_tabnot":
                 return ProbeTabnot(parts);
             case "nx_probe_tabnot2":
@@ -1247,6 +1256,48 @@ public static class NX_MCP_Loader
             string ji = ""; try { ji = v.JournalIdentifier; } catch { }
             string tg = ""; try { tg = v.Tag.ToString(); } catch { }
             if (token == nm || token == ji || token == tg) return v;
+        }
+        return null;
+    }
+
+    // strict view resolver for the new drafting commands: name/JournalIdentifier/
+    // numeric index only - no silent "first view" fallback (an AI passing a wrong
+    // view id must get an explicit error, not a section of the wrong view)
+    private static DraftingView ResolveViewStrict(string token, out DrawingSheet sheet)
+    {
+        sheet = null;
+        try
+        {
+            DrawingSheet cur = _part.DrawingSheets.CurrentDrawingSheet;
+            if (cur != null)
+            {
+                DraftingView v = TryResolveIndexed(cur, token);
+                if (v != null) { sheet = cur; return v; }
+            }
+        }
+        catch { }
+        foreach (DrawingSheet sh in _part.DrawingSheets)
+        {
+            DraftingView v = TryResolveIndexed(sh, token);
+            if (v != null) { sheet = sh; return v; }
+        }
+        throw new Exception("view id '" + token + "' did not match a drafting view"
+            + " (use a name/journal id/index from nx_list_drafting_views)");
+    }
+
+    private static DraftingView TryResolveIndexed(DrawingSheet sheet, string token)
+    {
+        DraftingView[] views = sheet.GetDraftingViews();
+        if (views == null || views.Length == 0) return null;
+        if (string.IsNullOrEmpty(token)) return null;
+        int idx;
+        if (int.TryParse(token, out idx) && idx >= 0 && idx < views.Length)
+            return views[idx];
+        foreach (DraftingView v in views)
+        {
+            string nm = ""; try { nm = v.Name; } catch { }
+            string ji = ""; try { ji = v.JournalIdentifier; } catch { }
+            if (token == nm || token == ji) return v;
         }
         return null;
     }
@@ -9626,17 +9677,32 @@ public static class NX_MCP_Loader
         }
     }
 
-    // nx_create_auxiliary_view <parent_view_id> <hx1> <hy1> <hx2> <hy2> <px> <py>
-    // Auxiliary view (辅助视图) via UFDraw.AddAuxiliaryView(drawing, parent,
-    // hinge_line, ref_xy[2], out view). The docs demand a "smart hinge line";
-    // we first try a plain member-view line drawn in the expanded parent (the
-    // route that worked for section cuts) - if NX rejects it with the smart
-    // object error, the command reports it and the route stays experimental.
+    // nx_create_auxiliary_view <parent_view_id> <face=BODY_n:f<i>|hinge=dx,dy> <px> <py>
+    //                          [scale=<f>] [name=<token>] [flip=1] [arrow=<dx,dy>]
+    // Auxiliary view (辅助视图) via the GUI-verified ProjectedViewBuilder route
+    // (J4 journal, work/journal_capture/aux_view.cs). The old UFDraw
+    // .AddAuxiliaryView route died on "点必须是一个智能点": it wants a SMART
+    // hinge line that the NX12 .NET UFSo wrapper cannot create (受阻项 §5).
+    // The builder route reveals the hinge line is NOT a line at all:
+    //   HingeLine.VectorOption = Hingeline.Defined + HingeLine.SpecifyVector =
+    //   a Direction. Journal-proven direction sources:
+    //   - model face: CreateDirection(face, Sense.Forward) mapped into the
+    //     parent's view space via CreateXformWithView(parent) +
+    //     CreateDirection(dir, xform) - the aux view shows the TRUE SHAPE of
+    //     the inclined face (斜面实形, the classic process-planning need)
+    //   - plain vector: CreateDirection(origin, Vector3d) (journal-proven for
+    //     the alignment vector; live 2026-11-12 also accepted as SpecifyVector)
+    // Placement.AlignmentVector = viewing direction (hinge normal in sheet
+    // space) signed toward the placement point; AlignmentMethod =
+    // PerpendicularToHingeLine aligns the new view along it. The sheet-space
+    // hinge XY is taken from the mapped direction's XY - exact for base-view
+    // parents (Top/Front/... where view space == sheet space), the dominant
+    // use case. arrow=<dx,dy> overrides it explicitly.
     private static string CreateAuxiliaryView(string[] parts)
     {
-        if (parts.Length < 8)
-            return ErrJson("usage: nx_create_auxiliary_view <parent_view_id> <hx1> <hy1> <hx2> <hy2> <px> <py>"
-                + " (hinge line + placement, all drawing coordinates)");
+        if (parts.Length < 5)
+            return ErrJson("usage: nx_create_auxiliary_view <parent_view_id> <face=BODY_n:f<i>|hinge=dx,dy> <px> <py>"
+                + " [scale=<f>] [name=<token>] [flip=1] [arrow=<dx,dy>] (px/py = sheet coords)");
         try
         {
             _session = Session.GetSession();
@@ -9645,76 +9711,387 @@ public static class NX_MCP_Loader
             catch (Exception ea) { Log("app switch warn: " + ea.Message); }
 
             DrawingSheet sheet;
-            DraftingView parent = ResolveViewAnySheet(parts[1].Trim(), out sheet);
+            DraftingView parent = ResolveViewStrict(parts[1].Trim(), out sheet);
             try { sheet.Open(); } catch { }
 
-            double x1 = D(parts[2]), y1 = D(parts[3]);
-            double x2 = D(parts[4]), y2 = D(parts[5]);
-            double px = D(parts[6]), py = D(parts[7]);
-            if (Math.Abs(x2 - x1) < 1e-9 && Math.Abs(y2 - y1) < 1e-9)
-                return ErrJson("hinge line is degenerate: (x1,y1) == (x2,y2)");
+            string hingeSpec = parts[2].Trim();
+            double px = 0.0, py = 0.0;
+            int posFound = 0;
+            double scale = 1.0, adx = 0.0, ady = 0.0;
+            bool hasArrow = false, flip = false;
+            string name = "";
+            for (int i = 3; i < parts.Length; i++)
+            {
+                string tok = parts[i].Trim();
+                int eq = tok.IndexOf('=');
+                if (eq > 0)
+                {
+                    string k = tok.Substring(0, eq).ToLowerInvariant();
+                    string v = tok.Substring(eq + 1);
+                    if (k == "scale") { scale = D(v); }
+                    else if (k == "name") { name = v; }
+                    else if (k == "flip") { flip = (v == "1" || v.ToLowerInvariant() == "true"); }
+                    else if (k == "arrow")
+                    {
+                        string[] xy = v.Split(',');
+                        if (xy.Length != 2)
+                            return ErrJson("arrow must be <dx,dy>, got '" + v + "'");
+                        adx = D(xy[0].Trim()); ady = D(xy[1].Trim());
+                        double an = Math.Sqrt(adx * adx + ady * ady);
+                        if (an < 1e-9) return ErrJson("arrow direction is zero-length");
+                        adx /= an; ady /= an; hasArrow = true;
+                    }
+                    // unknown k=v tokens are ignored (forward compat)
+                }
+                else
+                {
+                    // positional px / py (options may precede them)
+                    if (posFound == 0) px = D(tok);
+                    else if (posFound == 1) py = D(tok);
+                    posFound++;
+                }
+            }
+            if (posFound < 2)
+                return ErrJson("missing placement point: need <px> <py> (sheet coords)");
+            if (scale <= 0.0) return ErrJson("scale must be > 0");
 
             int before = 0;
             try { before = sheet.GetDraftingViews().Length; } catch { }
 
-            bool activated = false;
+            // hinge direction: model-space source -> parent view space
+            NXOpen.Direction hingeView = null;
+            double hdx = 0.0, hdy = 0.0;
+            string stage = "hinge direction";
             try
             {
-                if (!parent.IsActiveForSketching) { parent.ActivateForSketching(); activated = true; }
-            }
-            catch (Exception ea) { Log("activate warn: " + ea.Message); }
-
-            Tag auxTag = Tag.Null;
-            string stage = "hinge line";
-            try
-            {
-                NXOpen.Line hinge = _part.Curves.CreateLine(
-                    new Point3d(x1, y1, 0.0), new Point3d(x2, y2, 0.0));
-                if (hinge == null)
-                    return ErrJson("failed to create the hinge line inside the parent view");
-                stage = "AddAuxiliaryView";
-                NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-                uf.Draw.AddAuxiliaryView(sheet.Tag, parent.Tag, hinge.Tag,
-                    new double[] { px, py }, out auxTag);
-            }
-            catch (Exception ex)
-            {
-                return ErrJson("create_auxiliary_view failed at " + stage + ": " + ex.Message);
-            }
-            finally
-            {
-                if (activated)
+                if (hingeSpec.StartsWith("hinge=", StringComparison.OrdinalIgnoreCase))
                 {
-                    try
-                    {
-                        _session.ApplicationSwitchImmediate("UG_APP_MODELING");
-                        _session.ApplicationSwitchImmediate("UG_APP_DRAFTING");
-                    }
-                    catch (Exception ea) { Log("app switch back warn: " + ea.Message); }
+                    string[] xy = hingeSpec.Substring(6).Split(',');
+                    if (xy.Length != 2)
+                        return ErrJson("hinge must be <dx,dy>, got '" + hingeSpec + "'");
+                    hdx = D(xy[0].Trim()); hdy = D(xy[1].Trim());
+                    double hn = Math.Sqrt(hdx * hdx + hdy * hdy);
+                    if (hn < 1e-9) return ErrJson("hinge direction is zero-length");
+                    hdx /= hn; hdy /= hn;
+                    hingeView = _part.Directions.CreateDirection(
+                        new Point3d(0.0, 0.0, 0.0), new Vector3d(hdx, hdy, 0.0),
+                        NXOpen.SmartObject.UpdateOption.AfterModeling);
+                }
+                else if (hingeSpec.StartsWith("face=", StringComparison.OrdinalIgnoreCase))
+                {
+                    // BODY_n:f<i> -> model face. Live-pinned 2026-11-12: NX
+                    // flattens HingeLine.SpecifyVector to its sheet projection,
+                    // so the tool delivers an UNFOLDED VIEW perpendicular to the
+                    // face normal's sheet projection (elevation family) - the
+                    // tilted-face TRUE SHAPE needs a GUI journal (人工操作待办 J5;
+                    // Ovt/ProjectedViewOrientation/model-view-reorient all
+                    // ignored by NX12 builders, six variants in 受阻项 §5).
+                    // The hinge handed to NX = the face's in-plane horizontal
+                    // direction n x z = (ny,-nx,0) (the fold line).
+                    string spec = hingeSpec.Substring(5).Trim();
+                    int ci = spec.IndexOf(':');
+                    if (ci < 0 || !spec.Substring(ci + 1).Trim().StartsWith("f", StringComparison.OrdinalIgnoreCase))
+                        return ErrJson("face= expects BODY_<n>:f<i>, got '" + hingeSpec + "'");
+                    Body body = ResolveBodyStrict(spec.Substring(0, ci), "aux view face");
+                    int idx;
+                    if (!int.TryParse(spec.Substring(ci + 2), out idx) || idx < 0)
+                        return ErrJson("bad face index in '" + hingeSpec + "'");
+                    Face[] faces = body.GetFaces();
+                    if (idx >= faces.Length)
+                        return ErrJson("face index out of range: " + idx + " (" + spec.Substring(0, ci)
+                            + " has " + faces.Length + ")");
+                    NXOpen.Direction modelDir = _part.Directions.CreateDirection(
+                        faces[idx], NXOpen.Sense.Forward,
+                        NXOpen.SmartObject.UpdateOption.AfterModeling);
+                    Vector3d nm = modelDir.Vector;   // model-space face normal
+                    double nx = nm.X, ny = nm.Y, nz = nm.Z;
+                    double nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nl < 1e-9) return ErrJson("degenerate face normal");
+                    // fold / X direction: in-face + horizontal (n x z); zero when
+                    // the face is parallel to the sheet (aux view unnecessary)
+                    double fx = ny / nl, fy = -nx / nl;
+                    double fl = Math.Sqrt(fx * fx + fy * fy);
+                    if (fl < 1e-9)
+                        return ErrJson("face is parallel to the sheet "
+                            + "- an auxiliary view adds nothing; pick an inclined face");
+                    // viewing direction sheet projection for the alignment vector
+                    hdx = nx / nl; hdy = ny / nl;
+                    if (Math.Sqrt(hdx * hdx + hdy * hdy) < 1e-9)
+                        return ErrJson("face normal is perpendicular to the sheet "
+                            + "- no in-plane viewing component; pick a differently inclined face");
+                    // map the fold direction into the parent view space
+                    NXOpen.Xform xform = _part.Xforms.CreateXformWithView(
+                        parent, NXOpen.SmartObject.UpdateOption.AfterModeling);
+                    NXOpen.Direction foldModel = _part.Directions.CreateDirection(
+                        new Point3d(0.0, 0.0, 0.0),
+                        new Vector3d(fx / fl, fy / fl, 0.0),
+                        NXOpen.SmartObject.UpdateOption.AfterModeling);
+                    hingeView = _part.Directions.CreateDirection(
+                        foldModel, xform, NXOpen.SmartObject.UpdateOption.AfterModeling);
+                }
+                else
+                {
+                    return ErrJson("hinge source must be face=BODY_<n>:f<i> or hinge=<dx,dy>, got '"
+                        + hingeSpec + "'");
                 }
             }
-            if (auxTag == Tag.Null)
-                return ErrJson("auxiliary view returned a null view tag");
-            DraftingView created = null;
-            try { created = NXOpen.Utilities.NXObjectManager.Get(auxTag) as DraftingView; } catch { }
-            if (created == null)
+            catch (Exception eh)
             {
-                DraftingView[] now = sheet.GetDraftingViews();
-                if (now.Length > before) created = now[now.Length - 1];
+                return ErrJson("create_auxiliary_view failed at " + stage + ": " + eh.Message);
+            }
+
+            // alignment vector = hinge normal signed toward the placement point
+            double tox = px, toy = py;
+            try
+            {
+                double[] borders = new double[4];
+                NXOpen.UF.UFSession.GetUFSession().Draw.AskViewBorders(parent.Tag, borders);
+                tox = px - (borders[0] + borders[2]) / 2.0;
+                toy = py - (borders[1] + borders[3]) / 2.0;
+            }
+            catch { }
+            double tl = Math.Sqrt(tox * tox + toy * toy);
+            if (!hasArrow)
+            {
+                // perpendiculars of the hinge: (-hdy,hdx) / (hdy,-hdx)
+                adx = -hdy; ady = hdx;
+                if (tl > 1e-9 && (adx * tox + ady * toy) < 0) { adx = -adx; ady = -ady; }
+            }
+
+            DraftingView created = null;
+            string route = "builder";
+            try
+            {
+                NXOpen.Drawings.ProjectedViewBuilder pvb =
+                    _part.DraftingViews.CreateProjectedViewBuilder(null);
+                try
+                {
+                    pvb.Placement.Associative = true;
+                    pvb.Placement.AlignmentMethod =
+                        NXOpen.Drawings.ViewPlacementBuilder.Method.PerpendicularToHingeLine;
+                    pvb.Placement.AlignmentOption =
+                        NXOpen.Drawings.ViewPlacementBuilder.Option.ModelPoint;
+                    pvb.Placement.Associative = false;
+                    pvb.SecondaryComponents.ObjectType =
+                        NXOpen.Drawings.DraftingComponentSelectionBuilder.Geometry.PrimaryGeometry;
+                    pvb.Parent.View.Value = parent;
+                    try { pvb.Style.ViewStyleBase.PartName = _part.FullPath; } catch { }
+                    try
+                    {
+                        pvb.Style.ViewStyleGeneral.ExtractedEdges =
+                            NXOpen.Preferences.GeneralExtractedEdgesOption.Associative;
+                    }
+                    catch { }
+                    pvb.Style.ViewStyleOrientation.HingeLine.VectorOption =
+                        NXOpen.Drawings.HingeLineBuilder.Hingeline.Defined;
+                    pvb.Style.ViewStyleOrientation.HingeLine.SpecifyVector = hingeView;
+                    if (flip)
+                        pvb.Style.ViewStyleOrientation.HingeLine.ReverseDirection = true;
+                    pvb.Placement.AlignmentVector = _part.Directions.CreateDirection(
+                        new Point3d(0.0, 0.0, 0.0), new Vector3d(adx, ady, 0.0),
+                        NXOpen.SmartObject.UpdateOption.AfterModeling);
+                    Point3d anchor;
+                    Point anchorPt = ModelAnchorPoint(out anchor);
+                    pvb.Placement.AlignmentPoint.SetValue(anchorPt, parent, anchor);
+                    pvb.Placement.AlignmentView.Value = parent;
+                    pvb.Placement.Placement.SetValue(null, _part.Views.WorkView,
+                        new Point3d(px, py, 0.0));
+                    pvb.Commit();
+                }
+                finally { try { pvb.Destroy(); } catch { } }
+
+                DraftingView[] after = sheet.GetDraftingViews();
+                if (after.Length > before) created = after[after.Length - 1];
+            }
+            catch (Exception eb)
+            {
+                return ErrJson("create_auxiliary_view failed at builder commit: " + eb.Message);
             }
             if (created == null)
-                return ErrJson("auxiliary view tag did not resolve to a DraftingView");
+                return ErrJson("auxiliary view commit produced no new view on the sheet");
+            if (!string.IsNullOrEmpty(name)) { try { created.SetName(name); } catch { } }
             try { ForceUpdateSheet(sheet); } catch { }
+
             string id = ""; try { id = created.JournalIdentifier; } catch { }
             int count = 0;
             try { count = sheet.GetDraftingViews().Length; } catch { }
-            return "{\"ok\":true,\"view\":\"" + Esc(id)
-                + "\",\"result\":\"" + Esc("auxiliary view created views=" + count)
-                + "\"}";
+            return OkJson("view", id, "auxiliary view created via " + route
+                + " views=" + count + " (hinge " + F(hdx) + "," + F(hdy)
+                + " -> placement " + F(adx) + "," + F(ady)
+                + (flip ? ", reversed" : "") + ", parent '" + parent.Name + "')");
         }
         catch (Exception e)
         {
             return ErrJson("create_auxiliary_view failed: " + e.Message);
+        }
+    }
+
+    // nx_create_revolved_section <parent_view_id> <rx> <ry> <x1> <y1> <x2> <y2> <px> <py>
+    //                            [scale=<f>] [name=<token>] [type=revolved|half]
+    // Revolved section (旋转剖) via the GUI-verified SectionViewBuilder route
+    // (J3 journal, work/journal_capture/revolved_section.cs). The UF route is
+    // a dead end (no CreateRevolvedSxview; MoveSxlineRotpt rejects any line NX
+    // has not already typed as Revolved - the "鸡生蛋死锁" of 受阻项 §7); on
+    // the builder the type is just a property:
+    //   SectionViewType = SectionLineType.Revolved
+    //   SectionLineSegments.RotationPoint = <point>          (the bend centre)
+    //   SectionLineSegments.SegmentLocation.AddCutSegment(<leg1 point>)
+    //   SectionLineSegments.SegmentLocationForSecondLeg.AddCutSegment(<leg2>)
+    // Legs run from the rotation point through each leg point - the two leg
+    // rays must not be collinear. Points are plain drawing-space smart points
+    // (CreatePoint(Point3d), live 2026-11-12); the journal's member-curve
+    // chain (extract xform + view xform) is only needed for legs that must
+    // follow model geometry edits. type=half gives 半剖 (SectionLineType.Half,
+    // same property - live-pinned same session).
+    private static string CreateRevolvedSection(string[] parts)
+    {
+        if (parts.Length < 10)
+            return ErrJson("usage: nx_create_revolved_section <parent_view_id> <rx> <ry> <x1> <y1> <x2> <y2> <px> <py>"
+                + " [scale=<f>] [name=<token>] [type=revolved|half] (all coords are drawing coords)");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+            try { _session.ApplicationSwitchImmediate("UG_APP_DRAFTING"); }
+            catch (Exception ea) { Log("app switch warn: " + ea.Message); }
+
+            DrawingSheet sheet;
+            DraftingView parent = ResolveViewStrict(parts[1].Trim(), out sheet);
+            try { sheet.Open(); } catch { }
+
+            double rx = D(parts[2]), ry = D(parts[3]);
+            double x1 = D(parts[4]), y1 = D(parts[5]);
+            double x2 = D(parts[6]), y2 = D(parts[7]);
+            double px = D(parts[8]), py = D(parts[9]);
+            double scale = 1.0;
+            bool half = false;
+            string name = "";
+            for (int i = 10; i < parts.Length; i++)
+            {
+                string tok = parts[i].Trim();
+                int eq = tok.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = tok.Substring(0, eq).ToLowerInvariant();
+                string v = tok.Substring(eq + 1);
+                if (k == "scale") { scale = D(v); }
+                else if (k == "name") { name = v; }
+                else if (k == "type") { half = (v.Trim().ToLowerInvariant() == "half"); }
+            }
+            if (scale <= 0.0) return ErrJson("scale must be > 0");
+
+            // leg directions from the rotation point must be non-collinear
+            double d1x = x1 - rx, d1y = y1 - ry;
+            double d2x = x2 - rx, d2y = y2 - ry;
+            double l1 = Math.Sqrt(d1x * d1x + d1y * d1y);
+            double l2 = Math.Sqrt(d2x * d2x + d2y * d2y);
+            if (l1 < 1e-9 || l2 < 1e-9)
+                return ErrJson("a leg point coincides with the rotation point - degenerate revolved section");
+            if (Math.Abs(d1x * d2y - d1y * d2x) / (l1 * l2) < 1e-6)
+                return ErrJson("the two legs are collinear through the rotation point "
+                    + "- a revolved section needs two distinct cut directions");
+
+            // Live-pinned 2026-11-12: RotationPoint stores ABSOLUTE sheet coords,
+            // but AddCutSegment plain points are stored as offsets from the
+            // PARENT VIEW's drawing reference point (probe: input (231.4,168.5)
+            // with ref (176.4,148.5) -> segment anchored at (407.8,317) = ref +
+            // input, exactly). Convert leg coords to that space: subtract the
+            // parent reference point so the ray rotpt->point hits the requested
+            // absolute sheet position.
+            double refx = 0.0, refy = 0.0;
+            try
+            {
+                Point3d rp = parent.GetDrawingReferencePoint();
+                refx = rp.X; refy = rp.Y;
+            }
+            catch (Exception er)
+            {
+                Log("drawing reference point warn: " + er.Message);
+            }
+
+            int before = 0;
+            try { before = sheet.GetDraftingViews().Length; } catch { }
+
+            DraftingView created = null;
+            try
+            {
+                NXOpen.Drawings.SectionViewBuilder svb =
+                    _part.DraftingViews.CreateSectionViewBuilder(null);
+                try
+                {
+                    svb.ViewPlacement.Associative = true;
+                    svb.ViewPlacement.AlignmentMethod =
+                        NXOpen.Drawings.ViewPlacementBuilder.Method.PerpendicularToHingeLine;
+                    svb.ViewPlacement.AlignmentOption =
+                        NXOpen.Drawings.ViewPlacementBuilder.Option.ModelPoint;
+                    svb.SecondaryComponents.ObjectType =
+                        NXOpen.Drawings.DraftingComponentSelectionBuilder.Geometry.PrimaryGeometry;
+                    svb.ParentView.View.Value = parent;
+                    try { svb.ViewStyle.ViewStyleBase.PartName = _part.FullPath; } catch { }
+                    svb.SectionViewType = half
+                        ? NXOpen.Drawings.SectionViewBuilder.SectionLineType.Half
+                        : NXOpen.Drawings.SectionViewBuilder.SectionLineType.Revolved;
+                    svb.ViewStyle.ViewStyleOrientation.HingeLine.Associative = true;
+                    svb.ViewPlacement.Associative = false;
+
+                    svb.SectionLineSegments.RotationPoint =
+                        _part.Points.CreatePoint(new Point3d(rx, ry, 0.0));
+                    svb.SectionLineSegments.SegmentLocation.AddCutSegment(
+                        _part.Points.CreatePoint(new Point3d(x1 - refx, y1 - refy, 0.0)));
+                    svb.SectionLineSegments.SegmentLocationForSecondLeg.AddCutSegment(
+                        _part.Points.CreatePoint(new Point3d(x2 - refx, y2 - refy, 0.0)));
+
+                    Point3d anchor;
+                    Point anchorPt = ModelAnchorPoint(out anchor);
+                    svb.ViewPlacement.AlignmentPoint.SetValue(anchorPt, parent, anchor);
+                    svb.ViewPlacement.AlignmentView.Value = parent;
+                    svb.ViewPlacement.Placement.SetValue(null, _part.Views.WorkView,
+                        new Point3d(px, py, 0.0));
+                    svb.Commit();
+                }
+                finally { try { svb.Destroy(); } catch { } }
+
+                DraftingView[] after = sheet.GetDraftingViews();
+                if (after.Length > before) created = after[after.Length - 1];
+            }
+            catch (Exception eb)
+            {
+                return ErrJson("create_revolved_section failed at builder commit: " + eb.Message);
+            }
+            if (created == null)
+                return ErrJson("revolved section commit produced no new view on the sheet");
+            if (!string.IsNullOrEmpty(name)) { try { created.SetName(name); } catch { } }
+            try { ForceUpdateSheet(sheet); } catch { }
+
+            // section line type readback - must be RevolvedSxline (the whole
+            // point of the builder route; the UF route never got past Stepped)
+            string sxType = "";
+            try
+            {
+                NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+                Tag sxline;
+                uf.Draw.AskSxlineOfSxview(created.Tag, out sxline);
+                if (sxline != Tag.Null)
+                {
+                    NXOpen.UF.UFDraw.SxlineType stype;
+                    uf.Draw.AskSxlineType(sxline, out stype);
+                    sxType = stype.ToString();
+                }
+            }
+            catch (Exception et) { sxType = "readback_failed: " + et.Message; }
+
+            string id = ""; try { id = created.JournalIdentifier; } catch { }
+            int count = 0;
+            try { count = sheet.GetDraftingViews().Length; } catch { }
+            return "{\"ok\":true,\"view\":\"" + Esc(id)
+                + "\",\"sxline_type\":\"" + Esc(sxType)
+                + "\",\"result\":\"" + Esc((half ? "half" : "revolved") + " section created"
+                    + " views=" + count + " (sxline " + sxType + ", rot " + F(rx) + ","
+                    + F(ry) + ", parent '" + parent.Name + "')")
+                + "\"}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_revolved_section failed: " + e.Message);
         }
     }
 
@@ -10214,6 +10591,104 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("create_symb_thread failed: " + e.Message);
+        }
+    }
+
+    // nx_probe_sxline <section_view_id>  (诊断探针，未暴露 MCP)
+    // Dumps a section view's section-line internals: type + revolved/simple
+    // readback (angles, rotation-point object, legs) + per-segment assoc
+    // objects - used to pin down where NX actually stored builder leg points.
+    private static string ProbeSxline(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_probe_sxline <section_view_id>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewAnySheet(parts[1].Trim(), out sheet);
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            Tag sxline;
+            uf.Draw.AskSxlineOfSxview(view.Tag, out sxline);
+            if (sxline == Tag.Null) return ErrJson("no section line for this view");
+            NXOpen.UF.UFDraw.SxlineType stype;
+            uf.Draw.AskSxlineType(sxline, out stype);
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"sxline_type\":\"").Append(stype.ToString()).Append("\"");
+            try
+            {
+                double[] stepDir = new double[3];   // .NET wrapper wants length-3 buffers
+                double[] arrowDir = new double[3];
+                Tag pview;
+                NXOpen.UF.UFDrf.Object rotpt;
+                int numSxviews;
+                Tag[] sxviewTags;
+                int numSxsegs, numLeg1;
+                NXOpen.UF.UFDraw.SxlineLeg cutLeg;
+                Tag[] sxsegTags;
+                NXOpen.UF.UFDraw.SxlineStatus status;
+                uf.Draw.AskRevolvedSxline(sxline, stepDir, arrowDir, out pview, out rotpt,
+                    out numSxviews, out sxviewTags, out numSxsegs, out numLeg1,
+                    out cutLeg, out sxsegTags, out status);
+                sb.Append(",\"step_dir\":[").Append(V3(stepDir[0])).Append(",")
+                  .Append(V3(stepDir[1])).Append("]");
+                sb.Append(",\"arrow_dir\":[").Append(V3(arrowDir[0])).Append(",")
+                  .Append(V3(arrowDir[1])).Append("]");
+                sb.Append(",\"rotpt_assoc\":\"").Append(rotpt.object_assoc_type.ToString()).Append("\"");
+                sb.Append(",\"rotpt_dwg_pos\":[");
+                if (rotpt.assoc_dwg_pos != null && rotpt.assoc_dwg_pos.Length >= 2)
+                    sb.Append(V3(rotpt.assoc_dwg_pos[0])).Append(",").Append(V3(rotpt.assoc_dwg_pos[1]));
+                sb.Append("]");
+                sb.Append(",\"num_sxviews\":").Append(numSxviews);
+                sb.Append(",\"num_sxsegs\":").Append(numSxsegs);
+                sb.Append(",\"num_leg1_sxsegs\":").Append(numLeg1);
+                sb.Append(",\"cut_plane_leg\":\"").Append(cutLeg.ToString()).Append("\"");
+                sb.Append(",\"status\":\"").Append(status.ToString()).Append("\"");
+                // per-segment detail (AskSxlineSxseg wants a SEGMENT tag)
+                sb.Append(",\"segs\":[");
+                if (sxsegTags != null)
+                {
+                    for (int i = 0; i < sxsegTags.Length; i++)
+                    {
+                        if (i > 0) sb.Append(",");
+                        sb.Append("{\"tag\":").Append(sxsegTags[i]);
+                        try
+                        {
+                            NXOpen.UF.UFDraw.SxsegInfo info;
+                            Tag curveTag;
+                            NXOpen.UF.UFDrf.Object[] objs;
+                            uf.Draw.AskSxlineSxseg(sxsegTags[i], out info, out curveTag, out objs);
+                            sb.Append(",\"seg_type\":\"").Append(info.sxseg_type.ToString())
+                              .Append("\",\"leg\":\"").Append(info.leg_num.ToString())
+                              .Append("\",\"angle\":").Append(V3(info.sxseg_angle));
+                            if (objs != null && objs.Length > 0 && objs[0].assoc_dwg_pos != null
+                                && objs[0].assoc_dwg_pos.Length >= 2)
+                                sb.Append(",\"dwg_pos\":[").Append(V3(objs[0].assoc_dwg_pos[0]))
+                                  .Append(",").Append(V3(objs[0].assoc_dwg_pos[1])).Append("]");
+                        }
+                        catch (Exception ex2)
+                        {
+                            sb.Append(",\"err\":\"").Append(Esc(ex2.Message.Replace('\n', ' ')
+                                .Replace('\r', ' '))).Append("\"");
+                        }
+                        sb.Append("}");
+                    }
+                }
+                sb.Append("]");
+            }
+            catch (Exception er)
+            {
+                sb.Append(",\"revolved_readback\":\"")
+                  .Append(Esc(er.Message.Replace('\n', ' ').Replace('\r', ' ')))
+                  .Append("\"");
+            }
+            sb.Append("}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_sxline failed: " + e.Message);
         }
     }
 

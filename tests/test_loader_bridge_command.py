@@ -1999,3 +1999,114 @@ def test_create_loft_rejects_single_section():
 
     with pytest.raises(ValueError):
         _command("nx_create_loft", {"sketch_ids": ["SKETCH_1"]})
+
+
+# ---- revolved/half section + auxiliary view (旋转剖/半剖/辅助视图) ------------
+
+
+def test_create_revolved_section_wire_format():
+    assert _command(
+        "nx_create_revolved_section",
+        {
+            "parent_view_id": "Top@1",
+            "rot_x": 176.4, "rot_y": 148.5,
+            "leg1_x": 201.4, "leg1_y": 148.5,
+            "leg2_x": 176.4, "leg2_y": 173.5,
+            "pos_x": 266.4, "pos_y": 208.5,
+        },
+    ) == "nx_create_revolved_section Top@1 176.4 148.5 201.4 148.5 176.4 173.5 266.4 208.5"
+
+
+def test_create_revolved_section_wire_format_half_and_name():
+    cmd = _command(
+        "nx_create_revolved_section",
+        {
+            "parent_view_id": "Top@1",
+            "rot_x": 10.0, "rot_y": 20.0,
+            "leg1_x": 30.0, "leg1_y": 20.0,
+            "leg2_x": 10.0, "leg2_y": 45.0,
+            "pos_x": 120.0, "pos_y": 200.0,
+            "section_type": "half",
+            "scale": 2.0,
+            "view_name": "REVSEC",
+        },
+    )
+    assert cmd == (
+        "nx_create_revolved_section Top@1 10 20 30 20 10 45 120 200"
+        " type=half scale=2 name=REVSEC"
+    )
+
+
+def test_adapt_create_revolved_section():
+    from nx_mcp.loader_bridge import _adapt
+    from nx_mcp.contracts import DrawingViewResult
+
+    adapted = _adapt(
+        "nx_create_revolved_section",
+        {},
+        {
+            "ok": True,
+            "view": "REVSEC",
+            "sxline_type": "RevolvedSxline",
+            "result": "revolved section created views=2 (sxline RevolvedSxline)",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["view"] == "REVSEC"
+    assert adapted["sxline_type"] == "RevolvedSxline"
+    DrawingViewResult(**adapted)
+
+
+def test_create_auxiliary_view_wire_format_face():
+    assert _command(
+        "nx_create_auxiliary_view",
+        {
+            "parent_view_id": "Top@1",
+            "face_ref": "BODY_1:f4",
+            "pos_x": 256.4, "pos_y": 108.5,
+        },
+    ) == "nx_create_auxiliary_view Top@1 face=BODY_1:f4 256.4 108.5"
+
+
+def test_create_auxiliary_view_wire_format_hinge_and_options():
+    cmd = _command(
+        "nx_create_auxiliary_view",
+        {
+            "parent_view_id": "Top@1",
+            "hinge_dx": 1.0, "hinge_dy": 0.0,
+            "pos_x": 176.4, "pos_y": 28.5,
+            "scale": 1.5, "flip": True, "view_name": "AUXH",
+        },
+    )
+    assert cmd == (
+        "nx_create_auxiliary_view Top@1 hinge=1,0 176.4 28.5 scale=1.5 flip=1 name=AUXH"
+    )
+
+
+def test_create_auxiliary_view_requires_hinge_source():
+    import pytest
+
+    with pytest.raises(ValueError):
+        _command(
+            "nx_create_auxiliary_view",
+            {"parent_view_id": "Top@1", "pos_x": 1.0, "pos_y": 2.0},
+        )
+
+
+def test_adapt_create_auxiliary_view():
+    from nx_mcp.loader_bridge import _adapt
+    from nx_mcp.contracts import DrawingViewResult
+
+    adapted = _adapt(
+        "nx_create_auxiliary_view",
+        {},
+        {
+            "ok": True,
+            "view": "AUX1",
+            "result": "auxiliary view created via builder views=2",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["view"] == "AUX1"
+    assert adapted["sxline_type"] == ""
+    DrawingViewResult(**adapted)

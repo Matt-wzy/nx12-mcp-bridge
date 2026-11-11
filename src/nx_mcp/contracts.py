@@ -703,6 +703,21 @@ class OperationResult(BaseModel):
     message: str
 
 
+class DrawingViewResult(BaseModel):
+    """Result of view-creating drafting commands (nx_create_revolved_section /
+    nx_create_auxiliary_view). ``view`` is the new view's JournalIdentifier;
+    ``sxline_type`` (revolved/half section only) echoes the NX section-line
+    type readback - RevolvedSxline/HalfSxline is the acceptance fingerprint
+    the UF route could never reach (受阻项 §7)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    view: str = ""
+    sxline_type: str = ""
+    message: str = ""
+
+
 class ComponentAddResult(BaseModel):
     """Result of nx_add_component: the new component instance plus the
     assembly child count after the add (verification-by-counting)."""

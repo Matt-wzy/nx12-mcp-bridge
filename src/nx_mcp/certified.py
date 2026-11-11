@@ -21,6 +21,7 @@ from nx_mcp.contracts import (
     ComponentAttrResult,
     ComponentEdgeListResult,
     ComponentFaceListResult,
+    DrawingViewResult,
     ComponentMoveResult,
     AnnotationListResult,
     CurveResult,
@@ -699,6 +700,12 @@ CERTIFIED_TOOL_NAMES = {
     "nx_check_drawing_layout",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
     "nx_add_section_segment",
+    # 旋转剖/半剖（轮盘类零件工艺图核心；SectionViewBuilder.Revolved 路线——
+    # UF 升级 Revolved 死锁已绕开，live 钉死腿点=父视图参考点相对坐标）
+    "nx_create_revolved_section",
+    # 辅助视图（ProjectedViewBuilder + HingeLine.Defined；face=斜面引用出铰链，
+    # hinge=图纸方向；NX 压平铰链出展开向视图，斜面实形待 GUI journal——§5）
+    "nx_create_auxiliary_view",
     # 删图纸视图（改图前必用）
     "nx_delete_view",
     # 装配树拍平 + BOM CSV 导出（工艺路线表基础）
@@ -2246,6 +2253,115 @@ def create_certified_server(
                 },
             )
         )
+
+    @mcp.tool()
+    async def nx_create_revolved_section(
+        parent_view_id: str,
+        rot_x: float,
+        rot_y: float,
+        leg1_x: float,
+        leg1_y: float,
+        leg2_x: float,
+        leg2_y: float,
+        pos_x: float,
+        pos_y: float,
+        section_type: Literal["revolved", "half"] = "revolved",
+        scale: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0,
+        view_name: str = "",
+    ) -> DrawingViewResult:
+        """Create a REVOLVED (or half) SECTION view of a parent view (旋转剖/半剖).
+
+        For disc/plate parts whose holes or pockets sit on different rays of a
+        common centre: the section line is two legs from the rotation point
+        (rot_x, rot_y) - leg 1 through (leg1_x, leg1_y), leg 2 through
+        (leg2_x, leg2_y), all in SHEET coordinates across the parent view.
+        NX rotates leg 2 into leg 1's cutting plane (展开), so both cuts land
+        in ONE section view placed at (pos_x, pos_y). section_type "half"
+        gives 半剖 (SectionLineType.Half, same builder property). The two leg
+        rays must not be collinear. The response carries the NX section-line
+        type readback - RevolvedSxline / HalfSxline is the acceptance
+        fingerprint (the UF route could never upgrade a section line past
+        Stepped, 受阻项 §7). Route: GUI-verified SectionViewBuilder
+        (work/journal_capture/revolved_section.cs).
+
+        Implementation note (live-pinned 2026-11-12): the builder stores leg
+        points RELATIVE to the parent view's drawing reference point while the
+        rotation point is absolute - this tool converts sheet coordinates for
+        you, so give everything in absolute sheet coordinates. Plain smart
+        points are used (the section line does not follow model geometry
+        edits; rebuild the view after model changes).
+        """
+        return DrawingViewResult(
+            **await call(
+                "nx_create_revolved_section",
+                {
+                    "parent_view_id": parent_view_id,
+                    "rot_x": rot_x,
+                    "rot_y": rot_y,
+                    "leg1_x": leg1_x,
+                    "leg1_y": leg1_y,
+                    "leg2_x": leg2_x,
+                    "leg2_y": leg2_y,
+                    "pos_x": pos_x,
+                    "pos_y": pos_y,
+                    "section_type": section_type,
+                    "scale": scale,
+                    "view_name": view_name,
+                },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_create_auxiliary_view(
+        parent_view_id: str,
+        face_ref: str = "",
+        hinge_dx: float | None = None,
+        hinge_dy: float | None = None,
+        pos_x: float = 0.0,
+        pos_y: float = 0.0,
+        scale: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0,
+        view_name: str = "",
+        flip: bool = False,
+    ) -> DrawingViewResult:
+        """Create an AUXILIARY view of a parent view (辅助视图/斜视图).
+
+        Exactly one hinge source: ``face_ref`` = "BODY_<n>:f<i>" (a model
+        face, e.g. an inclined/chamfer face - the hinge/fold line is that
+        face's in-plane horizontal direction n x z), or ``hinge_dx``/``hinge_dy``
+        = an explicit fold direction in SHEET coordinates. The view is placed
+        at (pos_x, pos_y) on the far side of the fold (NX aligns along the
+        fold's perpendicular; give the placement point roughly there).
+        scale is relative to the parent view (1.0 = same); flip=1 reverses
+        the fold direction.
+
+        SEMANTICS (live-pinned 2026-11-12): NX flattens the hinge line to its
+        sheet projection, so the view shows the part seen perpendicular to
+        that sheet direction (an unfolded elevation-family view at the fold's
+        yaw). For a TILTED face this is NOT the true shape (斜面实形) - the
+        NX12 projected-view builders ignore every 3D orientation route
+        (six variants probed, 受阻项 §5); a GUI journal capture (人工操作待办
+        J5) is the recorded way to crack that. For true cross-section
+        dimensions of an inclined face, prefer nx_create_revolved_section or
+        sketch+extrude section geometry. Route: GUI-verified
+        ProjectedViewBuilder + HingeLine.Defined (work/journal_capture/
+        aux_view.cs); the old UFDraw.AddAuxiliaryView route ("点必须是一个
+        智能点") is retired.
+        """
+        params: dict[str, Any] = {
+            "parent_view_id": parent_view_id,
+            "pos_x": pos_x,
+            "pos_y": pos_y,
+            "scale": scale,
+            "view_name": view_name,
+            "flip": flip,
+        }
+        if face_ref:
+            params["face_ref"] = face_ref
+        elif hinge_dx is not None and hinge_dy is not None:
+            params["hinge_dx"], params["hinge_dy"] = hinge_dx, hinge_dy
+        else:
+            raise ValueError("nx_create_auxiliary_view needs face_ref or hinge_dx/hinge_dy")
+        return DrawingViewResult(**await call("nx_create_auxiliary_view", params))
 
     @mcp.tool()
     async def nx_create_id_symbol(
