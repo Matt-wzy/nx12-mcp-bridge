@@ -49,6 +49,9 @@ from nx_mcp.contracts import (
     ObjectListResult,
     ObjectResult,
     OperationResult,
+    FeatureExpItem,
+    FeatureExpListResult,
+    FeatureExpSetResult,
     PartResult,
     Point2D,
     SaveAsResult,
@@ -645,6 +648,8 @@ CERTIFIED_TOOL_NAMES = {
     "nx_trim_body",
     "nx_split_body",
     "nx_create_slot",
+    "nx_list_feature_exps",
+    "nx_set_feature_exp",
     "nx_create_sweep",
     "nx_create_loft",
     "nx_revolve",
@@ -1365,6 +1370,58 @@ def create_certified_server(
     # 位置不稳定，对工艺模型危险。RPO 定位 API（UF_MODL_create_rpo_constraints）
     # 是 UGOPENINT 内部专用，编程态不可达。精确位置走 sketch+extrude+subtract。
     # Loader 命令保留（几何精确），见 受阻项调研记录。
+    # 2026-11-12 第十九班补刀：AskExpsOfFeature/EditExp 全链路 live 验证，
+    # 但退刀槽特征只有直径/宽度两个表达式、轴向锚点不在表达式体系里——
+    # RPO 表达式定位判死（见受阻项 §14）；表达式读写转正为参数化编辑工具。
+
+    @mcp.tool()
+    async def nx_list_feature_exps(
+        feature_tag: Annotated[int, Field(gt=0)],
+    ) -> FeatureExpListResult:
+        """List the expressions of a UF form feature (特征表达式清单).
+
+        ``feature_tag`` is the ``feature_tag`` field returned by the
+        feature-creating tool's response (nx_create_slot / nx_create_sweep
+        / nx_create_loft / nx_create_groove ...). Each item carries the
+        p<n> token (pass it to nx_set_feature_exp), NX's English
+        description ("Groove Diameter"/"Width"/"Length"...), the numeric
+        value, and the raw right-hand-side text.
+
+        2026-11-12 live-pinned: a rect slot reports width/depth/length
+        (p2/p3/p4 in creation order), a groove reports "Groove Diameter"
+        and "Width". NOTE: form features carry NO position expressions -
+        the groove axial anchor is not expression-driven (受阻项 §14), so
+        this tool edits dimensions only, never positions.
+        """
+        return FeatureExpListResult(
+            **await call("nx_list_feature_exps", {"feature_tag": feature_tag})
+        )
+
+    @mcp.tool()
+    async def nx_set_feature_exp(
+        exp_name: Annotated[str, Field(pattern=r"^p\d+$")],
+        value: Annotated[float, Field(allow_inf_nan=False)],
+    ) -> FeatureExpSetResult:
+        """Edit one expression of a UF form feature (特征表达式参数化编辑).
+
+        ``exp_name`` is a p<n> token from nx_list_feature_exps;
+        ``value`` is the new numeric value. NX rebuilds the feature on
+        the spot (journal-style DoUpdate); the response echoes the
+        before/after values. A failed rebuild is rolled back (undo mark)
+        and reported as an explicit error - the model stays untouched.
+
+        Live-pinned 2026-11-12: groove "Groove Diameter" p2 36->46
+        rebuilds the groove immediately. Use for process tweaks
+        (keyway width, stock diameter...) instead of deleting and
+        re-creating the feature. Position expressions do not exist on
+        UF form features (受阻项 §14) - this tool cannot reposition.
+        """
+        return FeatureExpSetResult(
+            **await call(
+                "nx_set_feature_exp",
+                {"exp_name": exp_name.strip(), "value": value},
+            )
+        )
 
     @mcp.tool()
     async def nx_create_sweep(

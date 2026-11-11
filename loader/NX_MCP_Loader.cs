@@ -711,6 +711,12 @@ public static class NX_MCP_Loader
                 return ProbeSymbThread(parts);
             case "nx_probe_sxline":
                 return ProbeSxline(parts);
+            case "nx_probe_feat_exps":
+            case "nx_list_feature_exps":
+                return ProbeFeatExps(parts);
+            case "nx_probe_exp_edit":
+            case "nx_set_feature_exp":
+                return ProbeExpEdit(parts);
             case "nx_probe_tabnot":
                 return ProbeTabnot(parts);
             case "nx_probe_tabnot2":
@@ -8256,6 +8262,138 @@ public static class NX_MCP_Loader
     }
 
     private static int fNorm_dummy;
+
+    // nx_list_feature_exps <feature_tag>  (2026-11-12 shift 19; internal
+    // probe alias nx_probe_feat_exps) — feature expression readback for
+    // UF form features (slot dia/width/length, groove diameter/width...).
+    // The .NET UFModl wrapper of AskExpsOfFeature returns out Tag[]
+    // (wrapper-allocated, NOT the C-header StringList) - the marshal
+    // death sentence feared in §14 does not apply. Exp tags are converted
+    // to NXOpen.Expression via NXObjectManager.Get (name + RightHandSide
+    // + numeric value); descriptions via AskExpDescOfFeat (out arrays).
+    // Live-pinned: a rect slot reports p<w>/p<d>/p<len>, a groove
+    // p2="Groove Diameter" p3="Width" with English descriptions.
+    // IMPORTANT (§14 verdict): a UF groove has NO position expression -
+    // its axial anchor is not expression-driven, so RPO-via-expressions
+    // is dead for groove POSITIONING (dia/width still editable).
+    // Pair with nx_set_feature_exp for live parametric edits.
+    private static string ProbeFeatExps(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_probe_feat_exps <feature_tag>");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            int ftag;
+            if (!int.TryParse(parts[1].Trim(), out ftag) || ftag <= 0)
+                return ErrJson("bad feature tag: " + parts[1]
+                    + " (feature_tag is in nx_create_* responses)");
+            int n = 0;
+            Tag[] exps;
+            uf.Modl.AskExpsOfFeature((Tag)ftag, out n, out exps);
+            string[] descs = null;
+            try
+            {
+                int nd = 0;
+                string[] d2;
+                Tag[] t2;
+                uf.Modl.AskExpDescOfFeat((Tag)ftag, out nd, out d2, out t2);
+                if (nd == n) descs = d2;
+                else Log("exp desc count mismatch " + nd + " vs " + n);
+            }
+            catch (Exception ed) { Log("exp desc warn: " + ed.Message); }
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"feature_tag\":").Append(ftag)
+              .Append(",\"count\":").Append(n).Append(",\"exps\":[");
+            for (int i = 0; i < n; i++)
+            {
+                if (i > 0) sb.Append(',');
+                string name = "", rhs = "";
+                double val = double.NaN;
+                try
+                {
+                    var e = NXOpen.Utilities.NXObjectManager.Get(exps[i]) as NXOpen.Expression;
+                    if (e != null)
+                    {
+                        name = e.Name ?? "";
+                        rhs = e.RightHandSide ?? "";
+                        val = e.Value;
+                    }
+                    else Log("exp tag " + exps[i] + " not an Expression");
+                }
+                catch (Exception ee) { Log("exp obj warn: " + ee.Message); }
+                sb.Append("{\"tag\":").Append(exps[i])
+                  .Append(",\"name\":\"").Append(Esc(name)).Append('"')
+                  .Append(",\"rhs\":\"").Append(Esc(rhs)).Append('"');
+                if (!double.IsNaN(val))
+                    sb.Append(",\"value\":").Append(V3(val));
+                if (descs != null && i < descs.Length && descs[i] != null)
+                    sb.Append(",\"desc\":\"").Append(Esc(descs[i])).Append('"');
+                sb.Append('}');
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_feat_exps failed: " + e.Message);
+        }
+    }
+
+    // nx_set_feature_exp <exp_name> <value>  (2026-11-12 shift 19;
+    // internal probe alias nx_probe_exp_edit) — UF_MODL_edit_exp
+    // ("name=value") + DoUpdate + EvalExp readback; live-pinned on a
+    // groove (p2 dia 36->46 rebuilds the groove, rollback on update
+    // failure). Mutating: undo-mark rolled back on update failure.
+    private static string ProbeExpEdit(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_probe_exp_edit <exp_name> <value>");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            string name = parts[1].Trim();
+            double val;
+            if (!double.TryParse(parts[2], NumberStyles.Float,
+                CultureInfo.InvariantCulture, out val))
+                return ErrJson("bad value: " + parts[2]);
+            double before = double.NaN;
+            try { uf.Modl.EvalExp(name, out before); }
+            catch (Exception eb) { Log("eval before warn: " + eb.Message); }
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp exp_edit");
+            uf.Modl.EditExp(name + "=" + val.ToString("0.#############",
+                CultureInfo.InvariantCulture));
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp exp_edit"); } catch { }
+                return ErrJson("exp_edit update failed: " + eu.Message);
+            }
+            if (updErrs != 0)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp exp_edit"); } catch { }
+                return ErrJson("exp_edit update failed for " + updErrs
+                    + " object(s) - rolled back");
+            }
+            double after = double.NaN;
+            try { uf.Modl.EvalExp(name, out after); }
+            catch (Exception ea) { Log("eval after warn: " + ea.Message); }
+            return "{\"ok\":true,\"exp\":\"" + Esc(name)
+                + "\",\"before\":" + (double.IsNaN(before) ? "null" : V3(before))
+                + ",\"after\":" + (double.IsNaN(after) ? "null" : V3(after))
+                + ",\"result\":\"edited " + Esc(name) + "=" + V3(val) + "\"}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_exp_edit failed: " + e.Message);
+        }
+    }
 
     private static string ResolveTrimToolSpec(string spec,
         out Tag toolTag, out string toolDesc)

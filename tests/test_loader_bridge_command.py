@@ -1669,6 +1669,8 @@ def test_sheet_curve_adapt_readback():
     from nx_mcp.contracts import (
         AnnotationListResult,
         CurveResult,
+        FeatureExpListResult,
+        FeatureExpSetResult,
         MoveAnnotationResult,
         ViewBordersResult,
     )
@@ -1952,6 +1954,62 @@ def test_create_slot_wire_format_rect_is_default():
     # type=rect must NOT ride the wire (default on the loader side)
     cmd = _command("nx_create_slot", _slot_params(type="rect"))
     assert cmd == "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30"
+
+
+def test_feature_exps_wire_format():
+    assert _command("nx_list_feature_exps", {"feature_tag": 43798}) == (
+        "nx_list_feature_exps 43798"
+    )
+    assert _command(
+        "nx_set_feature_exp", {"exp_name": " p2 ", "value": 46.0}
+    ) == "nx_set_feature_exp p2 46"
+
+
+def test_adapt_feature_exps():
+    from nx_mcp.contracts import FeatureExpListResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_list_feature_exps",
+        {"feature_tag": 43798},
+        {
+            "ok": True,
+            "feature_tag": 43798,
+            "count": 2,
+            "exps": [
+                {"tag": 44224, "name": "p2", "rhs": "36", "value": 36,
+                 "desc": "Groove Diameter"},
+                {"tag": 44230, "name": "p3", "rhs": "3", "value": 3,
+                 "desc": "Width"},
+            ],
+            "result": "listed 2 expression(s)",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["count"] == 2
+    assert adapted["exps"][0]["desc"] == "Groove Diameter"
+    FeatureExpListResult(**adapted)
+
+
+def test_adapt_set_feature_exp():
+    from nx_mcp.contracts import FeatureExpSetResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_set_feature_exp",
+        {"exp_name": "p2", "value": 46.0},
+        {
+            "ok": True,
+            "exp": "p2",
+            "before": 36,
+            "after": 46,
+            "result": "edited p2=46",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["value_before"] == 36
+    assert adapted["value_after"] == 46
+    FeatureExpSetResult(**adapted)
 
 
 def test_create_slot_wire_format_u():

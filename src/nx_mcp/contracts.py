@@ -703,6 +703,43 @@ class OperationResult(BaseModel):
     message: str
 
 
+class FeatureExpItem(BaseModel):
+    """One expression of a UF form feature (nx_list_feature_exps).
+
+    ``name`` is the p<n> token to pass to nx_set_feature_exp; ``desc``
+    is NX's English parameter description ("Groove Diameter"/"Width"...);
+    ``value`` is the numeric value when the expression evaluates to a
+    number (None for non-numeric definitions)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tag: int
+    name: str
+    rhs: str = ""
+    value: float | None = None
+    desc: str | None = None
+
+
+class FeatureExpListResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    feature_tag: int
+    count: int
+    exps: list[FeatureExpItem] = Field(default_factory=list)
+    message: str = ""
+
+
+class FeatureExpSetResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    exp: str
+    value_before: float | None = None
+    value_after: float | None = None
+    message: str
+
+
 class DrawingViewResult(BaseModel):
     """Result of view-creating drafting commands (nx_create_revolved_section /
     nx_create_auxiliary_view). ``view`` is the new view's JournalIdentifier;

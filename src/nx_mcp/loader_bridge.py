@@ -849,6 +849,11 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         return cmd
     # nx_create_groove: loader 命令保留但 MCP 不暴露（位置不受控+重锚漂移，
     # 见 certified.py 注释与受阻项调研记录）
+    if method == "nx_list_feature_exps":
+        return "nx_list_feature_exps %d" % int(params["feature_tag"])
+    if method == "nx_set_feature_exp":
+        return "nx_set_feature_exp %s %s" % (
+            str(params["exp_name"]).strip(), _fmt(params["value"]))
     if method == "nx_create_sweep":
         cmd = "nx_create_sweep %s %s" % (
             params["section_sketch_id"], params["guide_sketch_id"])
@@ -1589,6 +1594,22 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {
             "status": "success",
             "object": _ref("body", body_id, part_id),
+            "message": msg,
+        }
+    if method == "nx_list_feature_exps":
+        return {
+            "status": "success",
+            "feature_tag": int(resp.get("feature_tag", 0)),
+            "count": int(resp.get("count", 0)),
+            "exps": resp.get("exps") or [],
+            "message": msg,
+        }
+    if method == "nx_set_feature_exp":
+        return {
+            "status": "success",
+            "exp": str(resp.get("exp", "")),
+            "value_before": resp.get("before"),
+            "value_after": resp.get("after"),
             "message": msg,
         }
     if method in ("nx_create_slot", "nx_create_sweep", "nx_create_loft"):

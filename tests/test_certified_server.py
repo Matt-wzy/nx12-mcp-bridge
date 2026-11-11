@@ -770,6 +770,83 @@ async def test_create_slot_rejects_bad_type_params_before_bridge(params):
     assert bridge.calls == []
 
 
+# ---- feature expression tools (2026-11-12 第十九班) --------------------------
+
+
+def _featexp_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "feature_tag": 43798,
+        "count": 2,
+        "exps": [
+            {"tag": 44224, "name": "p2", "rhs": "36", "value": 36,
+             "desc": "Groove Diameter"},
+            {"tag": 44230, "name": "p3", "rhs": "3", "value": 3,
+             "desc": "Width"},
+        ],
+        "message": "listed 2 expression(s)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_feature_exps_maps_items():
+    bridge = RecordingBridge(_featexp_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_list_feature_exps", {"feature_tag": 43798}
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [("nx_list_feature_exps", {"feature_tag": 43798})]
+    sc = result.structured_content
+    assert sc["count"] == 2
+    assert sc["exps"][0]["desc"] == "Groove Diameter"
+
+
+@pytest.mark.asyncio
+async def test_set_feature_exp_passes_normalized_name():
+    bridge = RecordingBridge(
+        {"status": "success", "exp": "p2", "value_before": 36,
+         "value_after": 46, "message": "edited p2=46"}
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_feature_exp", {"exp_name": "p2", "value": 46.0}
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_set_feature_exp", {"exp_name": "p2", "value": 46.0})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "params"),
+    [
+        ("nx_list_feature_exps", {"feature_tag": 0}),
+        ("nx_list_feature_exps", {"feature_tag": -5}),
+        ("nx_set_feature_exp", {"exp_name": "width", "value": 10.0}),
+        ("nx_set_feature_exp", {"exp_name": "p", "value": 10.0}),
+        ("nx_set_feature_exp", {"exp_name": "P2", "value": 10.0}),
+        ("nx_set_feature_exp", {"exp_name": "p2; drop table", "value": 1.0}),
+    ],
+)
+async def test_feature_exps_reject_bad_params_before_bridge(tool, params):
+    bridge = RecordingBridge(_featexp_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(tool, params)
+
+    assert result.is_error
+    assert bridge.calls == []
+
+
 # ---- datum axis (2026-11-09 第九班第二批) -----------------------------------
 
 
