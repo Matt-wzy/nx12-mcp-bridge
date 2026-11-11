@@ -1912,3 +1912,90 @@ def test_component_edges_adapt_readback():
     assert adapted["status"] == "success"
     assert adapted["edges"][0]["arc"]["radius"] == 10.0
     ComponentEdgeListResult(**adapted)
+
+
+# ---- slot / groove / sweep / loft (键槽/退刀槽/扫掠/放样) ----------------------
+
+
+def _slot_params(**over):
+    p = {
+        "face": "PLANE_1",
+        "location": {"x": 0.0, "y": 20.0, "z": 30.0},
+        "tool_axis": {"x": 0.0, "y": -1.0, "z": 0.0},
+        "direction": {"x": 0.0, "y": 0.0, "z": 1.0},
+        "width": 8.0,
+        "depth": 4.0,
+        "length": 30.0,
+    }
+    p.update(over)
+    return p
+
+
+def test_create_slot_wire_format_rect():
+    assert _command("nx_create_slot", _slot_params()) == (
+        "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30"
+    )
+
+
+def test_create_slot_wire_format_ball_and_body():
+    cmd = _command(
+        "nx_create_slot",
+        _slot_params(
+            face="BODY_1:f3", type="ball", body="BODY_2",
+            location={"x": 1.5, "y": 20.0, "z": 30.0},
+        ),
+    )
+    assert cmd == "nx_create_slot BODY_1:f3 1.5 20 30 0 -1 0 0 0 1 8 4 30 type=ball body=BODY_2"
+
+
+def test_create_slot_wire_format_rect_is_default():
+    # type=rect must NOT ride the wire (default on the loader side)
+    cmd = _command("nx_create_slot", _slot_params(type="rect"))
+    assert cmd == "nx_create_slot PLANE_1 0 20 30 0 -1 0 0 0 1 8 4 30"
+
+
+
+def test_create_sweep_wire_format():
+    assert (
+        _command(
+            "nx_create_sweep",
+            {"section_sketch_id": "SKETCH_1", "guide_sketch_id": "SKETCH_2"},
+        )
+        == "nx_create_sweep SKETCH_1 SKETCH_2"
+    )
+    assert (
+        _command(
+            "nx_create_sweep",
+            {
+                "section_sketch_id": "SKETCH_3",
+                "guide_sketch_id": "SKETCH_4",
+                "sign": "subtract",
+                "target": "BODY_1",
+            },
+        )
+        == "nx_create_sweep SKETCH_3 SKETCH_4 sign=subtract target=BODY_1"
+    )
+
+
+def test_create_loft_wire_format():
+    assert (
+        _command(
+            "nx_create_loft",
+            {"sketch_ids": ["SKETCH_1", "SKETCH_2"], "sheet": False, "closed_v": False},
+        )
+        == "nx_create_loft SKETCH_1 SKETCH_2"
+    )
+    assert (
+        _command(
+            "nx_create_loft",
+            {"sketch_ids": ["SKETCH_1", "SKETCH_2", "SKETCH_3"], "sheet": True, "closed_v": True},
+        )
+        == "nx_create_loft SKETCH_1 SKETCH_2 SKETCH_3 sheet=1 closed_v=1"
+    )
+
+
+def test_create_loft_rejects_single_section():
+    import pytest
+
+    with pytest.raises(ValueError):
+        _command("nx_create_loft", {"sketch_ids": ["SKETCH_1"]})

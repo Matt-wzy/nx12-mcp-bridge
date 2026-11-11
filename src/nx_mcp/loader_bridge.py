@@ -777,6 +777,47 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         return cmd
     if method == "nx_split_body":
         return "nx_split_body %s %s" % (params["body_id"], params["tool"])
+    if method == "nx_create_slot":
+        # 键槽 UF 表单特征：face=PLANE_n|BODY_n:f<i>，location 落在放置面上，
+        # tool_axis 指向材料内部，direction 为槽长方向（必须在放置面内）
+        cmd = "nx_create_slot %s %s %s %s %s %s %s %s %s %s %s %s %s" % (
+            params["face"],
+            _fmt(params["location"]["x"]), _fmt(params["location"]["y"]), _fmt(params["location"]["z"]),
+            _fmt(params["tool_axis"]["x"]), _fmt(params["tool_axis"]["y"]), _fmt(params["tool_axis"]["z"]),
+            _fmt(params["direction"]["x"]), _fmt(params["direction"]["y"]), _fmt(params["direction"]["z"]),
+            _fmt(params.get("width", 0.0)), _fmt(params.get("depth", 0.0)),
+            _fmt(params.get("length", 0.0)),
+        )
+        if str(params.get("type", "rect")) == "ball":
+            cmd += " type=ball"
+        if params.get("body"):
+            cmd += " body=" + str(params["body"])
+        return cmd
+    # nx_create_groove: loader 命令保留但 MCP 不暴露（位置不受控+重锚漂移，
+    # 见 certified.py 注释与受阻项调研记录）
+    if method == "nx_create_sweep":
+        cmd = "nx_create_sweep %s %s" % (
+            params["section_sketch_id"], params["guide_sketch_id"])
+        sign = str(params.get("sign", "create"))
+        if sign != "create":
+            cmd += " sign=" + sign
+        if params.get("target"):
+            cmd += " target=" + str(params["target"])
+        if params.get("first_offset") is not None:
+            cmd += " first=" + _fmt(params["first_offset"])
+        if params.get("second_offset") is not None:
+            cmd += " second=" + _fmt(params["second_offset"])
+        return cmd
+    if method == "nx_create_loft":
+        ids = params.get("sketch_ids") or []
+        if len(ids) < 2:
+            raise ValueError("nx_create_loft needs >= 2 sketch_ids")
+        cmd = "nx_create_loft " + " ".join(str(i) for i in ids)
+        if params.get("sheet"):
+            cmd += " sheet=1"
+        if params.get("closed_v"):
+            cmd += " closed_v=1"
+        return cmd
     if method == "nx_revolve":
         sx, sy = _p2(params, "axis_start")
         ex, ey = _p2(params, "axis_end")
@@ -1494,6 +1535,13 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {
             "status": "success",
             "object": _ref("body", body_id, part_id),
+            "message": msg,
+        }
+    if method in ("nx_create_slot", "nx_create_sweep", "nx_create_loft"):
+        body_id = resp.get("body_id", "")
+        return {
+            "status": "success",
+            "object": _ref("body", body_id, part_id) if body_id else None,
             "message": msg,
         }
     if method == "nx_split_body":

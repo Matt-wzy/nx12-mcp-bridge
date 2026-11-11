@@ -520,6 +520,14 @@ public static class NX_MCP_Loader
                 return SplitBodyCmd(parts);
             case "nx_revolve":
                 return Revolve(parts);
+            case "nx_create_sweep":
+                return SweepCmd(parts);
+            case "nx_create_loft":
+                return LoftCmd(parts);
+            case "nx_create_slot":
+                return CreateSlotCmd(parts);
+            case "nx_create_groove":
+                return CreateGrooveCmd(parts);
             case "nx_mirror":
                 return Mirror(parts);
             case "nx_linear_pattern":
@@ -4397,6 +4405,160 @@ public static class NX_MCP_Loader
         return ErrJson("revolve produced no body");
     }
 
+    // nx_create_sweep <section_sketch_id> <guide_sketch_id> [sign=create|unite|subtract] [target=BODY_n] [first=off] [second=off]
+    // Sweep (扫掠): a closed section sketch swept along a guide sketch
+    // (SweepAlongGuideBuilder - the NXOpen route; NX12 has NO public
+    // SlotBuilder-style FeatureCollection factory for it other than
+    // CreateSweepAlongGuideBuilder, reflection-probed 2026-11-12). Section
+    // and guide reuse the same CreateRuleCurveFeature section plumbing as
+    // extrude/revolve, so both operands are sketch ids from
+    // nx_create_sketch. Body comes back registered as BODY_<n> (Create /
+    // Unite); subtract keeps the target id.
+    private static string SweepCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_create_sweep <section_sketch_id> <guide_sketch_id> "
+                + "[sign=create|unite|subtract] [target=BODY_n] [first=off] [second=off]");
+        string sign = "create";
+        Body target = null;
+        double firstOff = double.NaN, secondOff = double.NaN;
+        for (int i = 3; i < parts.Length; i++)
+        {
+            string p = parts[i];
+            if (p.StartsWith("sign=")) sign = p.Substring(5).Trim().ToLowerInvariant();
+            else if (p.StartsWith("target="))
+            {
+                try { target = ResolveBodyStrict(p.Substring(7), "target"); }
+                catch (Exception e) { return ErrJson(e.Message); }
+            }
+            else if (p.StartsWith("first=")) { if (!double.TryParse(p.Substring(6), NumberStyles.Float, CultureInfo.InvariantCulture, out firstOff)) return ErrJson("bad first= offset"); }
+            else if (p.StartsWith("second=")) { if (!double.TryParse(p.Substring(7), NumberStyles.Float, CultureInfo.InvariantCulture, out secondOff)) return ErrJson("bad second= offset"); }
+            else return ErrJson("unknown option: " + p);
+        }
+        if (sign != "create" && sign != "unite" && sign != "subtract")
+            return ErrJson("sign must be create|unite|subtract");
+        if (sign != "create" && target == null)
+            return ErrJson("sign=" + sign + " needs target=BODY_n");
+
+        Sketch secSk = GetSketch(parts[1]);
+        Sketch guiSk = GetSketch(parts[2]);
+
+        double volBefore = 0.0;
+        if (target != null) volBefore = SolidsVolume(new Body[] { target });
+
+        var b = _part.Features.CreateSweepAlongGuideBuilder(null);
+        Feature feature;
+        try
+        {
+            // Section/Guide are read-only properties on this builder - the
+            // builder owns pre-created Section objects; add curve rules to
+            // them (same CreateRuleCurveFeature plumbing as extrude).
+            var section = b.Section;
+            var ruleS = _part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { secSk.Feature });
+            section.AddToSection(
+                new SelectionIntentRule[] { ruleS }, null, null, null,
+                new Point3d(0.0, 0.0, 0.0), Section.Mode.Create, false);
+            var guide = b.Guide;
+            var ruleG = _part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { guiSk.Feature });
+            guide.AddToSection(
+                new SelectionIntentRule[] { ruleG }, null, null, null,
+                new Point3d(0.0, 0.0, 0.0), Section.Mode.Create, false);
+            b.ChainingTolerance = 0.001;
+            b.DistanceTolerance = 0.001;
+            if (sign == "unite") b.BooleanOperation.Type = BooleanOperation.BooleanType.Unite;
+            else if (sign == "subtract") b.BooleanOperation.Type = BooleanOperation.BooleanType.Subtract;
+            else b.BooleanOperation.Type = BooleanOperation.BooleanType.Create;
+            if (target != null)
+                b.BooleanOperation.SetTargetBodies(new Body[] { target });
+            if (!double.IsNaN(firstOff))
+                b.FirstOffset.RightHandSide = firstOff.ToString("0.###", CultureInfo.InvariantCulture);
+            if (!double.IsNaN(secondOff))
+                b.SecondOffset.RightHandSide = secondOff.ToString("0.###", CultureInfo.InvariantCulture);
+            try { feature = b.CommitFeature(); }
+            catch (Exception e) { return ErrJson("sweep[commit] failed: " + e.Message); }
+        }
+        finally { try { b.Destroy(); } catch { } }
+
+        if (sign == "subtract")
+        {
+            Body after = target;
+            double volAfter = SolidsVolume(new Body[] { after });
+            if (Math.Abs(volAfter - volBefore) <= Math.Max(1e-6, volBefore * 1e-9))
+                return ErrJson("sweep subtract had no effect (volume unchanged)");
+            return OkJson("body_id", BodyIdOf(target),
+                "swept subtract ok, volume " + V3(volBefore) + "->" + V3(volAfter) + " mm3");
+        }
+        Body[] bodies = _part.Bodies.ToArray();
+        Body newBody = (bodies.Length > 0) ? bodies[bodies.Length - 1] : null;
+        if (newBody == null) return ErrJson("sweep produced no body");
+        _bodyCounter++;
+        string bid = "BODY_" + _bodyCounter;
+        _bodies[bid] = newBody;
+        try { newBody.SetName(bid); } catch { }
+        return OkJson("body_id", bid, "swept " + V3(SolidsVolume(new Body[] { newBody })) + " mm3");
+    }
+
+    // nx_create_loft <sketch1> <sketch2> [sketch3...] [sheet=1] [closed_v=1]
+    // Loft (放样 = Through Curves): 2+ section sketches blended into a
+    // body/sheet (ThroughCurvesBuilder, reflection-probed 2026-11-12).
+    // Sections are appended in the order given - the section order defines
+    // the loft direction. BodyPreference defaults to Solid; sheet=1 gives a
+    // sheet body instead. New body registers as BODY_<n>.
+    private static string LoftCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_create_loft <sketch1> <sketch2> [sketch3...] [sheet=1] [closed_v=1]");
+        bool sheet = false, closedV = false;
+        var sketchIds = new System.Collections.Generic.List<string>();
+        for (int i = 1; i < parts.Length; i++)
+        {
+            string p = parts[i];
+            if (p == "sheet=1") sheet = true;
+            else if (p == "sheet=0") sheet = false;
+            else if (p == "closed_v=1") closedV = true;
+            else if (p == "closed_v=0") closedV = false;
+            else if (p.Contains("=")) return ErrJson("unknown option: " + p);
+            else sketchIds.Add(p);
+        }
+        if (sketchIds.Count < 2)
+            return ErrJson("loft needs at least 2 section sketches");
+
+        var b = _part.Features.CreateThroughCurvesBuilder(null);
+        Feature feature;
+        try
+        {
+            foreach (string sid in sketchIds)
+            {
+                Sketch sk = GetSketch(sid);
+                var section = _part.Sections.CreateSection();
+                var rule = _part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sk.Feature });
+                section.AddToSection(
+                    new SelectionIntentRule[] { rule }, null, null, null,
+                    new Point3d(0.0, 0.0, 0.0), Section.Mode.Create, false);
+                b.SectionsList.Append(section);
+            }
+            b.BodyPreference = sheet
+                ? ThroughCurvesBuilder.BodyPreferenceTypes.Sheet
+                : ThroughCurvesBuilder.BodyPreferenceTypes.Solid;
+            if (closedV) b.ClosedInV = true;
+            try { feature = b.CommitFeature(); }
+            catch (Exception e) { return ErrJson("loft[commit] failed: " + e.Message); }
+        }
+        finally { try { b.Destroy(); } catch { } }
+
+        Body[] bodies = _part.Bodies.ToArray();
+        Body newBody = (bodies.Length > 0) ? bodies[bodies.Length - 1] : null;
+        if (newBody == null) return ErrJson("loft produced no body");
+        _bodyCounter++;
+        string bid = "BODY_" + _bodyCounter;
+        _bodies[bid] = newBody;
+        try { newBody.SetName(bid); } catch { }
+        return OkJson("body_id", bid,
+            "lofted " + sketchIds.Count + " sections, volume " + V3(SolidsVolume(new Body[] { newBody })) + " mm3");
+    }
+
     private static string Mirror(string[] parts)
     {
         if (parts.Length < 3) return ErrJson("usage: nx_mirror <body_id> <XY|XZ|YZ|PLANE_n> [offset]");
@@ -7584,6 +7746,338 @@ public static class NX_MCP_Loader
     // only: plane trim = GUI 修剪体, plane split = GUI 拆分体 (no material
     // loss). Solid removal belongs to nx_subtract. Returns null on success,
     // else an error message.
+    // ---- slot / groove form features (键槽 / 退刀槽) 2026-11-12 ----------
+    // UF_MODL form-feature route (uf_modl_slots.h / uf_modl_grooves.h;
+    // .NET UFModl wrappers reflection-probed 2026-11-12: CreateRectSlot /
+    // CreateBallSlot / CreateRectGroove / CreateUGroove / CreateBallGroove).
+    // The NX12 .NET assembly has NO public SlotBuilder/GrooveBuilder, so UF
+    // is the only route. Header semantics + live-pinned (probe
+    // work/probe_slot_sem_20261112.py / probe_slot_full_20261112.py):
+    //   slot:  location = slot CENTRE point ON the placement face (a point
+    //          off the face plane -> UF "不是平的面"); tool_axis points
+    //          AWAY from the material (viewing direction) - the slot is
+    //          cut INTO the face on the side OPPOSITE tool_axis (axis into
+    //          the body = "工具体完全在目标体外"); direction = slot length
+    //          direction lying IN the placement face. Plan shape = STADIUM
+    //          (full-round ends r=width/2, live-verified to 6 decimals:
+    //          (22*8 + pi*16)*4 = 905.061930); length INCLUDES the round
+    //          ends; depth = into the material along -tool_axis. Non-thru
+    //          form sets face_t1/face_t2 = NULL. face_li accepts a datum
+    //          plane; a fixed datum is absolute, so UF_MODL_active_part
+    //          must select the target body first.
+    //   groove: face must be UF_cylinder_type / UF_cone_type (extruded-
+    //          circle walls are Swept/20 and get rejected - use a revolved
+    //          shaft); location's AXIAL component does NOT position the
+    //          groove (live: z=30 and z=50 land identically, and the
+    //          default anchor drifted 3.0/2.0 across identical calls) -
+    //          NX positions grooves via RPO constraints created after the
+    //          fact, and UF_MODL_create_rpo_constraints is UGOPENINT
+    //          (internal/interactive only). So this tool guarantees exact
+    //          dia/width geometry but an NX-chosen axial position; for an
+    //          exact axial position use sketch+extrude+nx_subtract.
+    // Features are subtractive by nature; volume readback before/after,
+    // "no effect" is an explicit error; every failure path rolls the undo
+    // mark back (same hygiene as trim/split).
+
+    // Resolves the slot placement: PLANE_<n> -> a datum plane tag (reuses
+    // the registered DatumPlane object when alive, else recreates the fixed
+    // plane from the stored frame, same as ResolveTrimToolSpec) and the
+    // target body (body= option, or the only solid in the part).
+    // BODY_<n>:f<i> -> that face tag and its owner body.
+    private static string ResolveSlotFace(string spec, string bodyOpt,
+        out Tag faceTag, out Body targetBody, out string desc)
+    {
+        faceTag = Tag.Null;
+        targetBody = null;
+        desc = "";
+        string name = spec.Trim().ToUpperInvariant();
+        if (name.StartsWith("PLANE_"))
+        {
+            PlaneFrame fr;
+            if (!_planeFrames.TryGetValue(name, out fr))
+            {
+                string known = _planeFrames.Count > 0
+                    ? " (registered planes: " + string.Join(", ", new List<string>(_planeFrames.Keys).ToArray()) + ")"
+                    : " (no datum planes registered in this session)";
+                return "unknown plane id: " + spec + " - use a PLANE_<n> from nx_create_datum_plane" + known;
+            }
+            targetBody = ResolveSlotTargetBody(bodyOpt);
+            DatumPlane dp;
+            if (_planes.TryGetValue(name, out dp) && dp != null)
+            {
+                try { if (dp.Tag != Tag.Null) { faceTag = dp.Tag; desc = name; return null; } }
+                catch { }
+            }
+            Point3d org = new Point3d(fr.O[0], fr.O[1], fr.O[2]);
+            var m = new Matrix3x3();
+            m.Xx = fr.X[0]; m.Xy = fr.X[1]; m.Xz = fr.X[2];
+            m.Yx = fr.Y[0]; m.Yy = fr.Y[1]; m.Yz = fr.Y[2];
+            m.Zx = fr.Z[0]; m.Zy = fr.Z[1]; m.Zz = fr.Z[2];
+            try { faceTag = _part.Datums.CreateFixedDatumPlane(org, m).Tag; }
+            catch (Exception e) { return "datum plane re-creation failed: " + e.Message; }
+            desc = name;
+            return null;
+        }
+        // BODY_n:f<i>
+        string bodyPart = spec, kind = "";
+        int ci = name.IndexOf(':');
+        if (ci >= 0) { bodyPart = name.Substring(0, ci); kind = name.Substring(ci + 1).Trim(); }
+        if (!kind.StartsWith("F") || kind.Length < 2)
+            return "placement face must be PLANE_<n> or BODY_<n>:f<i>, got: " + spec;
+        int idx;
+        if (!int.TryParse(kind.Substring(1), out idx) || idx < 0)
+            return "bad face index in '" + spec + "'";
+        Body body;
+        try { body = ResolveBodyStrict(bodyPart, "placement"); }
+        catch (Exception e) { return e.Message; }
+        Face[] faces = body.GetFaces();
+        if (idx >= faces.Length)
+            return "face index out of range: " + idx + " (" + bodyPart + " has " + faces.Length + ")";
+        faceTag = faces[idx].Tag;
+        targetBody = body;
+        desc = bodyPart + ":f" + idx;
+        return null;
+    }
+
+    private static Body ResolveSlotTargetBody(string bodyOpt)
+    {
+        if (!string.IsNullOrEmpty(bodyOpt)) return ResolveBodyStrict(bodyOpt, "target");
+        Body[] solids = Array.FindAll(_part.Bodies.ToArray(), b => b.IsSolidBody);
+        if (solids.Length == 1) return solids[0];
+        if (solids.Length == 0) throw new Exception("no solid body in the part to cut");
+        throw new Exception("multiple solids in the part - pass body=BODY_n to name the slot target");
+    }
+
+    // nx_create_slot <PLANE_n|BODY_n:f<i>> <lx> <ly> <lz> <tax> <tay> <taz>
+    //                <dx> <dy> <dz> <width> <depth> <length> [type=ball] [body=BODY_n]
+    // 键槽: rectangular or ball-end slot cut INTO the placement face.
+    // location = slot centre on the face; tool_axis = OUT of the material
+    // (the slot is cut on the opposite side - live-pinned); direction =
+    // slot length direction (e.g. along the shaft axis for a keyway on a
+    // tangent datum plane). Plan shape is a stadium (full-round ends).
+    // type=ball: width is the ball diameter (uf_modl_slots.h
+    // AskBallSlotParms: ball_dia/depth/distance).
+    private static string CreateSlotCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 14)
+            return ErrJson("usage: nx_create_slot <PLANE_n|BODY_n:f<i>> <lx> <ly> <lz> <tax> <tay> <taz> "
+                + "<dx> <dy> <dz> <width> <depth> <length> [type=ball|rect] [body=BODY_n]");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            string bodyOpt = "";
+            bool ball = false;
+            for (int i = 14; i < parts.Length; i++)
+            {
+                if (parts[i] == "type=ball") ball = true;
+                else if (parts[i] == "type=rect") ball = false;
+                else if (parts[i].StartsWith("body=")) bodyOpt = parts[i].Substring(5).Trim();
+                else return ErrJson("unknown option: " + parts[i] + " (type=ball|rect, body=BODY_n)");
+            }
+            Tag faceTag; Body targetBody; string faceDesc;
+            string ferr = ResolveSlotFace(parts[1], bodyOpt, out faceTag, out targetBody, out faceDesc);
+            if (ferr != null) return ErrJson(ferr);
+
+            double[] loc = { D(parts[2]), D(parts[3]), D(parts[4]) };
+            // a location off the placement plane dies inside UF with the
+            // cryptic "不是平的面" - pre-check against the registered frame
+            // (datum plane route only; face route relies on the same UF error)
+            PlaneFrame pfr;
+            if (faceDesc.IndexOf("PLANE_", StringComparison.Ordinal) == 0 && _planeFrames.TryGetValue(faceDesc, out pfr))
+            {
+                double dist = (loc[0] - pfr.O[0]) * pfr.Z[0]
+                            + (loc[1] - pfr.O[1]) * pfr.Z[1]
+                            + (loc[2] - pfr.O[2]) * pfr.Z[2];
+                if (Math.Abs(dist) > 0.001)
+                    return ErrJson("location is " + V3(Math.Abs(dist))
+                        + " mm off the PLANE_" + faceDesc.Substring(6)
+                        + " plane - the slot centre must lie ON the placement face");
+            }
+            double[] tool = { D(parts[5]), D(parts[6]), D(parts[7]) };
+            double[] dir = { D(parts[8]), D(parts[9]), D(parts[10]) };
+            double width = D(parts[11]), depth = D(parts[12]), length = D(parts[13]);
+            if (width <= 0 || depth <= 0 || length <= 0)
+                return ErrJson("width/depth/length must be > 0");
+            double tLen = Math.Sqrt(tool[0] * tool[0] + tool[1] * tool[1] + tool[2] * tool[2]);
+            double dLen = Math.Sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            if (tLen < 1e-9 || dLen < 1e-9)
+                return ErrJson("tool_axis and direction must have non-zero length");
+            for (int i = 0; i < 3; i++) { tool[i] /= tLen; dir[i] /= dLen; }
+            double dot = tool[0] * dir[0] + tool[1] * dir[1] + tool[2] * dir[2];
+            if (Math.Abs(dot) > 0.9999)
+                return ErrJson("slot direction is parallel to the tool axis - the length"
+                    + " direction must lie in the placement face (perpendicular to tool_axis)");
+
+            double volBefore = SolidsVolume(new Body[] { targetBody });
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp create_slot");
+            // fixed datum planes are absolute: the UF form feature needs the
+            // active (target) solid selected programmatically
+            try { uf.Modl.ActivePart(targetBody.Tag, 0); }
+            catch (Exception ea) { Log("active_part warn: " + ea.Message); }
+            Tag featTag = Tag.Null;
+            try
+            {
+                if (ball)
+                    uf.Modl.CreateBallSlot(loc, tool, dir,
+                        width.ToString("0.###", CultureInfo.InvariantCulture),
+                        depth.ToString("0.###", CultureInfo.InvariantCulture),
+                        length.ToString("0.###", CultureInfo.InvariantCulture),
+                        faceTag, Tag.Null, Tag.Null, out featTag);
+                else
+                    uf.Modl.CreateRectSlot(loc, tool, dir,
+                        width.ToString("0.###", CultureInfo.InvariantCulture),
+                        depth.ToString("0.###", CultureInfo.InvariantCulture),
+                        length.ToString("0.###", CultureInfo.InvariantCulture),
+                        faceTag, Tag.Null, Tag.Null, out featTag);
+            }
+            catch (Exception e)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp create_slot"); } catch { }
+                return ErrJson("slot[UF] failed: " + e.Message);
+            }
+            if (featTag == Tag.Null)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp create_slot"); } catch { }
+                return ErrJson("slot[UF] returned a null feature tag");
+            }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("slot update warn: " + eu.Message); }
+            if (updErrs != 0) Log("slot update warn: " + updErrs + " failed object(s)");
+
+            Body result = targetBody;
+            try { if (result.GetFaces().Length == 0) result = null; } catch { result = null; }
+            if (result == null)
+                return ErrJson("slot target body unreadable after creation");
+            double volAfter = SolidsVolume(new Body[] { result });
+            if (Math.Abs(volAfter - volBefore) <= Math.Max(1e-6, volBefore * 1e-9))
+            {
+                try { _session.UndoToMark(mark, "nx_mcp create_slot"); } catch { }
+                return ErrJson("slot had no effect (volume unchanged) - the slot lies"
+                    + " outside the material: check location is ON the placement face"
+                    + " and tool_axis points AWAY from the body (live-pinned: the slot"
+                    + " is cut on the side opposite tool_axis) (face=" + faceDesc + ")");
+            }
+            return OkJson("body_id", BodyIdOf(result),
+                "slot created on " + faceDesc + (ball ? " (ball)" : " (rect)")
+                + ", volume " + V3(volBefore) + "->" + V3(volAfter) + " mm3"
+                + ", feature_tag " + featTag);
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_slot failed: " + e.Message);
+        }
+    }
+
+    // nx_create_groove <BODY_n:f<i>> <lx> <ly> <lz> <dx> <dy> <dz> <diame> <width>
+    // 退刀槽 (relief/undercut groove) on a face of revolution: face must be
+    // a cylinder/cone (uf_modl_grooves.h; extruded-circle walls are
+    // Swept/20 - use a revolved shaft); location = point on the rotation
+    // axis; direction = axis direction; diame = groove bottom diameter;
+    // width = axial width. GEOMETRY (dia/width) is exact; the AXIAL
+    // POSITION is NX's default anchor - the location's axial component is
+    // ignored by NX12 UF (live-pinned, see block comment above). For an
+    // exact position: sketch the groove profile + extrude + nx_subtract.
+    private static string CreateGrooveCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 10)
+            return ErrJson("usage: nx_create_groove <BODY_n:f<i>> <lx> <ly> <lz> <dx> <dy> <dz> <diame> <width>");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            string bodyPart = parts[1].Trim();
+            int ci = bodyPart.IndexOf(':');
+            if (ci < 0)
+                return ErrJson("placement face must be BODY_<n>:f<i>, got: " + parts[1]);
+            Body targetBody;
+            try { targetBody = ResolveBodyStrict(bodyPart.Substring(0, ci), "placement"); }
+            catch (Exception e) { return ErrJson(e.Message); }
+            int fidx;
+            string ftoken = bodyPart.Substring(ci + 1).Trim();
+            if (ftoken.Length > 0 && (ftoken[0] == 'f' || ftoken[0] == 'F'))
+                ftoken = ftoken.Substring(1);
+            if (!int.TryParse(ftoken, out fidx) || fidx < 0)
+                return ErrJson("bad face index in '" + parts[1] + "'");
+            Face[] faces = targetBody.GetFaces();
+            if (fidx >= faces.Length)
+                return ErrJson("face index out of range: " + fidx + " (" + bodyPart.Substring(0, ci)
+                    + " has " + faces.Length + ")");
+            Tag faceTag = faces[fidx].Tag;
+            // the placement face must be a face of revolution
+            try
+            {
+                int ftype; double[] fP = new double[3], fD = new double[3], fB = new double[6];
+                double fR, fRD;
+                uf.Modl.AskFaceData(faceTag, out ftype, fP, fD, fB, out fR, out fRD, out fNorm_dummy);
+                if (ftype != 16 && ftype != 17)
+                    return ErrJson("groove placement face must be a cylinder(16)/cone(17),"
+                        + " face " + bodyPart + " is type " + ftype);
+            }
+            catch (Exception ev) { return ErrJson("groove face check failed: " + ev.Message); }
+
+            double[] loc = { D(parts[2]), D(parts[3]), D(parts[4]) };
+            double[] dir = { D(parts[5]), D(parts[6]), D(parts[7]) };
+            double diame = D(parts[8]), width = D(parts[9]);
+            if (diame <= 0 || width <= 0)
+                return ErrJson("diame/width must be > 0");
+            double dLen = Math.Sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            if (dLen < 1e-9) return ErrJson("direction must have non-zero length");
+            for (int i = 0; i < 3; i++) dir[i] /= dLen;
+
+            double volBefore = SolidsVolume(new Body[] { targetBody });
+            var mark = _session.SetUndoMark(
+                Session.MarkVisibility.Invisible, "nx_mcp create_groove");
+            try { uf.Modl.ActivePart(targetBody.Tag, 0); }
+            catch (Exception ea) { Log("active_part warn: " + ea.Message); }
+            Tag featTag = Tag.Null;
+            try
+            {
+                uf.Modl.CreateRectGroove(loc, dir,
+                    diame.ToString("0.###", CultureInfo.InvariantCulture),
+                    width.ToString("0.###", CultureInfo.InvariantCulture),
+                    faceTag, out featTag);
+            }
+            catch (Exception e)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp create_groove"); } catch { }
+                return ErrJson("groove[UF] failed: " + e.Message);
+            }
+            if (featTag == Tag.Null)
+            {
+                try { _session.UndoToMark(mark, "nx_mcp create_groove"); } catch { }
+                return ErrJson("groove[UF] returned a null feature tag");
+            }
+            int updErrs = 0;
+            try { updErrs = _session.UpdateManager.DoUpdate(mark); }
+            catch (Exception eu) { Log("groove update warn: " + eu.Message); }
+            if (updErrs != 0) Log("groove update warn: " + updErrs + " failed object(s)");
+
+            double volAfter = SolidsVolume(new Body[] { targetBody });
+            if (Math.Abs(volAfter - volBefore) <= Math.Max(1e-6, volBefore * 1e-9))
+            {
+                try { _session.UndoToMark(mark, "nx_mcp create_groove"); } catch { }
+                return ErrJson("groove had no effect (volume unchanged) - check that"
+                    + " location sits on the face's rotation axis and diame is smaller"
+                    + " than the face diameter (face=:f" + fidx + ")");
+            }
+            return OkJson("body_id", BodyIdOf(targetBody),
+                "groove created on " + bodyPart
+                + ", volume " + V3(volBefore) + "->" + V3(volAfter) + " mm3"
+                + ", feature_tag " + featTag);
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_groove failed: " + e.Message);
+        }
+    }
+
+    private static int fNorm_dummy;
+
     private static string ResolveTrimToolSpec(string spec,
         out Tag toolTag, out string toolDesc)
     {

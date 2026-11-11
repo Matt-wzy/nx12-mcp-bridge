@@ -71,6 +71,14 @@ class Point3D(BaseModel):
     z: float = Field(allow_inf_nan=False)
 
 
+class Vector3D(BaseModel):
+    """A 3D direction vector (normalized by the loader when required)."""
+
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
+    z: float = Field(allow_inf_nan=False)
+
+
 class BridgeCaller(Protocol):
     async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -610,6 +618,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_subtract",
     "nx_trim_body",
     "nx_split_body",
+    "nx_create_slot",
+    "nx_create_sweep",
+    "nx_create_loft",
     "nx_revolve",
     "nx_mirror",
     "nx_linear_pattern",
@@ -1219,6 +1230,116 @@ def create_certified_server(
             **await call(
                 "nx_split_body",
                 {"body_id": body_id, "tool": key},
+            )
+        )
+
+    @mcp.tool()
+    async def nx_create_slot(
+        face: str,
+        location: Point3D,
+        tool_axis: Vector3D,
+        direction: Vector3D,
+        width: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        depth: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        length: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        slot_type: str = "rect",
+        body: str = "",
+    ) -> ObjectResult:
+        """Cut a keyway/slot (键槽) into a placement face.
+
+        ``face`` is a registered datum plane ("PLANE_<n>") or a body face
+        ("BODY_<n>:f<i>"). For the classic shaft keyway: create a datum
+        plane tangent to the cylinder first (nx_create_datum_plane pn),
+        then cut with tool_axis pointing AWAY from the shaft (radially
+        outward).
+
+        ``location`` = slot centre point ON the placement face (the slot
+        middle; must lie in the face's plane); ``tool_axis`` points AWAY
+        from the material (live-pinned 2026-11-12: the slot is cut on the
+        side OPPOSITE tool_axis - pointing it into the body errors with
+        "tool body outside target"); ``direction`` = slot length direction
+        lying IN the placement face (e.g. along the shaft axis). Plan
+        shape is a STADIUM (full-round ends, radius = width/2) and
+        ``length`` includes the round ends. ``width``/``depth``/``length``
+        in mm; slot_type "rect" (矩形键槽) or "ball" (圆头键槽 - width is
+        the ball diameter and depth must exceed the ball radius).
+        ``body`` names the target when the part has multiple solids. The
+        response carries a volume readback; a slot that removes nothing
+        is an explicit error.
+        """
+        return ObjectResult(
+            **await call(
+                "nx_create_slot",
+                {
+                    "face": face,
+                    "location": location.model_dump(),
+                    "tool_axis": tool_axis.model_dump(),
+                    "direction": direction.model_dump(),
+                    "width": width,
+                    "depth": depth,
+                    "length": length,
+                    "type": slot_type,
+                    "body": body,
+                },
+            )
+        )
+
+    # nx_create_groove: 暂不暴露（2026-11-12 live 钉死两条 NX12 UF 墙：
+    # ① location 的轴向分量不参与定位（z=30/z=50 同位、锚点跨调用漂移）；
+    # ② 后续特征更新会把槽整体重锚（建键槽后槽壁从 z≈3 漂到键槽处）——
+    # 位置不稳定，对工艺模型危险。RPO 定位 API（UF_MODL_create_rpo_constraints）
+    # 是 UGOPENINT 内部专用，编程态不可达。精确位置走 sketch+extrude+subtract。
+    # Loader 命令保留（几何精确），见 受阻项调研记录。
+
+    @mcp.tool()
+    async def nx_create_sweep(
+        section_sketch_id: str,
+        guide_sketch_id: str,
+        sign: str = "create",
+        target: str = "",
+    ) -> ObjectResult:
+        """Sweep (扫掠) a closed section sketch along a guide sketch.
+
+        Both operands are sketch ids from nx_create_sketch (e.g. a circle
+        on the YZ plane swept along a line sketch on the XY plane gives a
+        tube). sign "create" makes a new body; "unite"/"subtract" merge
+        into / cut from ``target`` (required for non-create signs). The
+        new body registers as BODY_<n> in the response object.
+        """
+        return ObjectResult(
+            **await call(
+                "nx_create_sweep",
+                {
+                    "section_sketch_id": section_sketch_id,
+                    "guide_sketch_id": guide_sketch_id,
+                    "sign": sign,
+                    "target": target,
+                },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_create_loft(
+        sketch_ids: list[str],
+        sheet: bool = False,
+        closed_v: bool = False,
+    ) -> ObjectResult:
+        """Loft (放样, Through Curves) two or more section sketches.
+
+        ``sketch_ids`` are blended in the order given - the order defines
+        the loft direction (e.g. a 40x40 rectangle at z=0 and a 20x20
+        rectangle on a z=40 datum plane gives a frustum). sheet=True makes
+        a sheet body instead of a solid; closed_v=True closes the section
+        loop direction. The new body registers as BODY_<n>.
+        """
+        return ObjectResult(
+            **await call(
+                "nx_create_loft",
+                {
+                    "sketch_ids": [str(s) for s in sketch_ids],
+                    "sheet": sheet,
+                    "closed_v": closed_v,
+                },
             )
         )
 
