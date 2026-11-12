@@ -2100,6 +2100,48 @@ def test_adapt_draw_thread_taper():
     DrawThreadResult(**adapted)
 
 
+def test_adapt_draw_thread_match_route():
+    # 2026-11-13 第二十四班: match_route 回显（锥度感知匹配路线指纹）
+    from nx_mcp.contracts import DrawThreadResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 13.0, "minor": 11.5, "len": 16.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 40.0, "taper": 0.0625},
+        {
+            "ok": True,
+            "scale": 1.0,
+            "mapping": "Anchor|M",
+            "internal": False,
+            "match_dia": 13.0,
+            "match_route": "cone-sil",
+            "tags": [44397, 44398, 44399],
+            "kind": "side",
+            "start": [124.74, -6.5],
+            "end": [124.74, 9.5],
+            "taper": 0.0625,
+            "od_end": 10.5,
+            "md_end": 12.0,
+            "result": "thread representation (side view) drawn on ORTHO@2",
+        },
+    )
+    assert adapted["match_route"] == "cone-sil"
+    DrawThreadResult(**adapted)
+
+    # 管道响应缺 match_route（旧 DLL）→ 空串兜底
+    adapted2 = _adapt(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0},
+        {"ok": True, "scale": 1.0, "mapping": "Anchor|M", "internal": False,
+         "match_dia": 10.0, "tags": [1], "kind": "side", "start": [0.0, 0.0],
+         "end": [0.0, 24.0], "result": "x"},
+    )
+    assert adapted2["match_route"] == ""
+    DrawThreadResult(**adapted2)
+
+
 def test_adapt_create_hole_table():
     from nx_mcp.contracts import HoleTableResult
     from nx_mcp.loader_bridge import _adapt

@@ -142,7 +142,7 @@ MCP 配置示例（`~/.workbuddy/mcp.json`）：
 |---|---|
 | ~~局部放大~~ | **✅ 已攻克**（2026-11-12：NXOpen `DetailViewBuilder` 路线，`nx_create_detail_view` 已恢复暴露，投影视图同批落地） |
 | 图框边框线 | `NXOpen.Diagramming` 属图表应用，不适用于制图图纸页 |
-| 真实螺纹（模型侧特征） | 上游亦不支持；**图纸侧 GB/T 4459.1 伪表示已落地**（`nx_draw_thread`，含锥管螺纹 R/Rc `taper=1:16`） |
+| 真实螺纹（模型侧特征） | 上游亦不支持；**图纸侧 GB/T 4459.1 伪表示已落地**（`nx_draw_thread`，含锥管螺纹 R/Rc `taper=1:16`，圆柱毛坯与真锥面模型锥度感知匹配均可） |
 
 ~~中心线 / DWG-DXF 导出 / 剖视图 / 局部放大 / 投影视图~~ 已分别于 2026-11 攻克
 （`nx_create_centerline`、`nx_export_dwg`、`nx_create_section_view`、

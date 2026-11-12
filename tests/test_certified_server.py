@@ -1090,6 +1090,32 @@ async def test_draw_thread_rejects_taper_consuming_diameter():
 
 
 @pytest.mark.asyncio
+async def test_draw_thread_match_route_maps_fields():
+    # 2026-11-13 第二十四班: 锥度感知匹配路线指纹回显
+    resp = _draw_thread_bridge_response()
+    resp.update({
+        "taper": 0.0625, "od_end": 10.5, "md_end": 12.0,
+        "match_route": "cone-sil",
+    })
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 13.0, "minor": 11.5, "len": 16.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0, "taper": 0.0625},
+        )
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["match_route"] == "cone-sil"
+    assert sc["taper"] == 0.0625
+    assert sc["od_end"] == 10.5
+    assert sc["md_end"] == 12.0
+
+
+@pytest.mark.asyncio
 async def test_draw_thread_rejects_pos_without_label():
     bridge = RecordingBridge(_draw_thread_bridge_response())
     server = create_server(bridge)

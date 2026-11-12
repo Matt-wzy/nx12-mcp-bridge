@@ -1682,6 +1682,7 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "scale": float(resp.get("scale", 1.0)),
             "mapping": str(resp.get("mapping", "")),
             "match_dia": float(resp.get("match_dia", 0.0)),
+            "match_route": str(resp.get("match_route", "")),
             "tags": tags,
             "start": _pt("start"),
             "end": _pt("end"),

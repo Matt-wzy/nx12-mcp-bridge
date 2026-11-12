@@ -1493,7 +1493,14 @@ def create_certified_server(
         - the thin-line/crest diameters at the thread end. The end view is
         unchanged (GB: the 3/4 arc goes at the large end = od at from).
         The model may keep a cylindrical blank where the R thread goes (the
-        common simplification) - cylinder matching is unaffected.
+        common simplification) - cylinder matching is unaffected. A TRUE
+        conical blank (cone frustum, the faithful R/Rc modeling) matches
+        too (2026-11-13 第二十四班): the silhouette anchors are validated
+        against the cone radius profile r(t) = md/2 - taper*t/2 with the
+        anchor station inverted from the radius and cross-checked against
+        the axis projection. The side response echoes ``match_route`` -
+        cyl-pair / cyl-sil (cylindrical blank) or cone-sil (true cone) -
+        so callers can pin which route fired.
         ``blind`` + ``taper`` is rejected (no settled drill-bottom
         convention for tapered tap holes).
 

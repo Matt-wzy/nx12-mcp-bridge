@@ -8802,6 +8802,16 @@ public static class NX_MCP_Loader
     // the od at from=). blind= + taper= rejected (no settled drill-bottom
     // convention for tapered tap holes). Matching is untouched: a cylindrical
     // blank model (the common simplification) matches exactly as before.
+    // 2026-11-13 shift 24: taper-aware matching for a TRUE conical blank.
+    // On a cone the silhouette anchors sit at r(t) = md/2 - taper*t/2, so
+    // the cylinder anchor equality fails; the single route grows a cone
+    // branch that inverts the anchor station from the radius,
+    //   tS = (md - 2*perp) / taper,
+    // and cross-checks it against the projected station |proj| (an anchor
+    // not lying on this cone cannot satisfy both - the radius profile and
+    // the axis projection are independent measurements). The response
+    // echoes "match_route" (cyl-pair / cyl-sil / cone-sil) so callers can
+    // pin which route fired.
     private static string DrawThreadCmd(string[] parts)
     {
         if (_part == null) return ErrJson("no active part");
@@ -9048,6 +9058,7 @@ public static class NX_MCP_Loader
             string err = null;
             var created = new List<Tag>();
             string kind = null;
+            string matchRoute = "";
             var sb = new StringBuilder();
             sb.Append("{\"ok\":true,\"scale\":").Append(V3(vm.S))
               .Append(",\"mapping\":\"").Append(Esc(vm.Name)).Append('"')
@@ -9097,13 +9108,27 @@ public static class NX_MCP_Loader
                         if (candDesc.Count > 1) continue;
                         tStart = t0; tEnd = tE; tMin = 0.0; tMax = span;
                         axisU = u;
+                        matchRoute = "cyl-pair";
                     }
                 }
             }
             if (candDesc.Count == 0 && matches.Count >= 1
                 && silAnchors.Count >= 1)
             {
-                // single route: one matching end circle + silhouette anchors
+                // single route: one matching end circle + silhouette anchors.
+                // 2026-11-13 第二十四班 taper-aware branch: on a TRUE conical
+                // blank (R/Rc modeled as a cone frustum) the silhouette
+                // anchors sit at r(t) = md/2 - taper*t/2, so the cylinder
+                // equality check fails and the old route rejected the model.
+                // The cone branch inverts the anchor station from the radius,
+                //   tS = (md - 2*perp) / taper,
+                // and cross-checks it against the projected station |proj|:
+                // the radius profile and the axis projection are independent
+                // measurements, so an anchor not lying on THIS cone (radius
+                // AND station) cannot satisfy both. The inverted tS then
+                // plays the exact role of the cylinder tS (direction from
+                // the sign of proj, extent 2*|tS| by the mid-span anchor
+                // convention).
                 for (int a = 0; a < matches.Count; a++)
                 {
                     double[] cc = circles[matches[a]];
@@ -9111,13 +9136,32 @@ public static class NX_MCP_Loader
                     double[] u = new double[] { cc[4], cc[5], cc[6] };
                     double tS = double.NaN;
                     int anchorsHit = 0;
+                    bool coneAnchor = false;
                     foreach (double[] sa in silAnchors)
                     {
                         double[] rel = Sub3(sa, cp);
                         double perp = Len3(Cross3(rel, u));
-                        if (Math.Abs(perp - md / 2.0) > tolDia) continue;
-                        anchorsHit++;
-                        tS = Dot3(rel, u);
+                        double proj = Dot3(rel, u);
+                        if (Math.Abs(perp - md / 2.0) <= tolDia)
+                        {
+                            // cylindrical blank: the anchor radius carries no
+                            // station information - fall back to the projection
+                            anchorsHit++;
+                            tS = proj;
+                            continue;
+                        }
+                        if (tapered && perp < md / 2.0)
+                        {
+                            double tInv = (md - 2.0 * perp) / taper;
+                            double tolAnchor = Math.Max(0.5, 0.1 * Math.Abs(proj));
+                            if (Math.Abs(tInv - Math.Abs(proj)) > tolAnchor)
+                                continue;   // anchor not on this cone surface
+                            anchorsHit++;
+                            tS = proj >= 0.0 ? tInv : -tInv;
+                            coneAnchor = true;
+                            continue;
+                        }
+                        continue;   // off-blank anchor (neighbouring feature)
                     }
                     if (anchorsHit == 0 || double.IsNaN(tS)) continue;
                     if (Math.Abs(tS) < 1e-6) continue;   // anchor at circle plane
@@ -9129,13 +9173,78 @@ public static class NX_MCP_Loader
                     int sign = tS > 0 ? 1 : -1;          // thread toward the body
                     double tE = t0 + sign * tlen;
                     if (sign * tE < -1e-9) continue;     // thread away from body
-                    candDesc.Add("circ(" + matches[a] + ")+sil tS=" + V3(tS)
+                    candDesc.Add((coneAnchor ? "cone-sil" : "cyl-sil")
+                        + " circ(" + matches[a] + ") tS=" + V3(tS)
                         + " t0=" + V3(t0));
                     if (candDesc.Count > 1) continue;
                     tStart = t0; tEnd = tE;
                     tMin = Math.Min(0.0, 2.0 * tS);
                     tMax = Math.Max(0.0, 2.0 * tS);
                     axisU = u;
+                    matchRoute = coneAnchor ? "cone-sil" : "cyl-sil";
+                }
+            }
+
+            if (candDesc.Count == 0 && tapered)
+            {
+                // cone pair route (2026-11-13 第二十四班, live-probed): a TRUE
+                // conical blank (revolved R/Rc frustum) shows its two end
+                // circles with DIFFERENT radii and NO silhouette anchors, so
+                // both cylinder routes fail. Two edge-on circles whose radius
+                // difference over the centre span reproduces the requested
+                // taper identify the thread cone; from= must land on the axis
+                // AT one of the two circle stations (the thread starts at a
+                // real face) where the cone radius equals the match diameter,
+                // and the thread runs toward the SMALLER radius (taper
+                // shrinks along the thread) staying inside the blank span.
+                List<int> edgeOn = new List<int>();
+                for (int ic = 0; ic < circles.Count; ic++)
+                {
+                    double[] nn = new double[] { circles[ic][4], circles[ic][5],
+                        circles[ic][6] };
+                    if (Math.Abs(Dot3(nn, vdir)) > 0.3) continue;
+                    edgeOn.Add(ic);
+                }
+                double tolTaper = Math.Max(0.001, 0.05 * taper);
+                for (int a = 0; a < edgeOn.Count; a++)
+                {
+                    for (int b = a + 1; b < edgeOn.Count; b++)
+                    {
+                        double[] c1 = circles[edgeOn[a]];
+                        double[] c2 = circles[edgeOn[b]];
+                        double[] c1p = new double[] { c1[0], c1[1], c1[2] };
+                        double[] c2p = new double[] { c2[0], c2[1], c2[2] };
+                        double[] v = Sub3(c2p, c1p);
+                        double span = Len3(v);
+                        if (span < 1e-6) continue;   // concentric duplicates
+                        double[] uu = Scale3(v, 1.0 / span);
+                        double[] n1 = new double[] { c1[4], c1[5], c1[6] };
+                        double[] n2 = new double[] { c2[4], c2[5], c2[6] };
+                        if (Len3(Cross3(n1, uu)) > 0.05
+                            || Len3(Cross3(n2, uu)) > 0.05)
+                            continue;   // circle planes not parallel to the axis
+                        double taperPair = 2.0 * Math.Abs(c1[3] - c2[3]) / span;
+                        if (Math.Abs(taperPair - taper) > tolTaper) continue;
+                        double tolAxis = Math.Max(0.1, 0.01 * span);
+                        double perpF = Len3(Cross3(Sub3(from, c1p), uu));
+                        if (perpF > tolAxis) continue;   // from not on the axis
+                        double t0 = Dot3(Sub3(from, c1p), uu);
+                        double tolOver = Math.Max(0.5, 0.1 * span);
+                        bool atC1 = t0 > -tolOver && t0 < tolOver;
+                        bool atC2 = t0 < span + tolOver && t0 > span - tolOver;
+                        if (!atC1 && !atC2) continue;   // from= mid-blank: no face
+                        double rT0 = c1[3] + (c2[3] - c1[3]) * (t0 / span);
+                        if (Math.Abs(rT0 - md / 2.0) > tolDia) continue;
+                        int sgn = c2[3] < c1[3] ? 1 : -1;   // toward smaller radius
+                        double tE = t0 + sgn * tlen;
+                        if (tE < -1e-9 || tE > span + 1e-9) continue;
+                        candDesc.Add("cone-pair circ(" + edgeOn[a] + ","
+                            + edgeOn[b] + ") span=" + V3(span) + " t0=" + V3(t0));
+                        if (candDesc.Count > 1) continue;
+                        tStart = t0; tEnd = tE; tMin = 0.0; tMax = span;
+                        axisU = uu;
+                        matchRoute = "cone-pair";
+                    }
                 }
             }
 
@@ -9211,7 +9320,9 @@ public static class NX_MCP_Loader
                     {
                         foreach (Tag tt in created) sb.Append(tt).Append(',');
                         sb.Length--;   // drop trailing comma
-                        sb.Append("],\"kind\":\"side\",\"start\":[")
+                        sb.Append("],\"kind\":\"side\",\"match_route\":\"")
+                          .Append(matchRoute == null ? "" : matchRoute)
+                          .Append("\",\"start\":[")
                           .Append(V3(sx1)).Append(',').Append(V3(sy1)).Append("],\"end\":[")
                           .Append(V3(sx2)).Append(',').Append(V3(sy2)).Append("],\"thread_offset\":")
                           .Append(V3(wThread)).Append(",\"end_line_half_span\":").Append(V3(wSpan))

@@ -746,7 +746,15 @@ class DrawThreadResult(BaseModel):
     (None for a parallel thread); side rep also echoes ``od_end``/``md_end``
     - the thin-line and crest diameters at the thread END station
     (= od - taper*len / md - taper*len; major/minor= are the diameters at
-    the from= end, the large end for standard R/Rc)."""
+    the from= end, the large end for standard R/Rc).
+
+    ``match_route`` (2026-11-13 第二十四班, side rep) names the cylinder/
+    cone matching route that located the thread axis: ``cyl-pair`` (two
+    end-circle edges, cylindrical blank), ``cyl-sil`` (one end circle +
+    silhouette anchors at major/2, cylindrical blank) or ``cone-sil``
+    (anchors on a TRUE conical blank R/Rc, station inverted from the
+    radius via tS = (md - 2*perp)/taper and cross-checked against the
+    axis projection). Empty for the end representation."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -756,6 +764,7 @@ class DrawThreadResult(BaseModel):
     scale: float = 1.0
     mapping: str = ""
     match_dia: float = 0.0
+    match_route: str = ""
     tags: list[int] = Field(default_factory=list)
     start: list[float] | None = None
     end: list[float] | None = None
