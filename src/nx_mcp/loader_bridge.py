@@ -849,6 +849,12 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         return cmd
     # nx_create_groove: loader 命令保留但 MCP 不暴露（位置不受控+重锚漂移，
     # 见 certified.py 注释与受阻项调研记录）
+    if method == "nx_create_hole_table":
+        # §8 收口（2026-11-12 第二十班）：view 成员曲线路线——视图内孔圆
+        # 由 DraftingBodies->DraftingCurves 枚举 + jid 三点拟合自动分类
+        return "nx_create_hole_table %s %s %s" % (
+            str(params["view"]).strip(),
+            _fmt(params["x"]), _fmt(params["y"]))
     if method == "nx_list_feature_exps":
         return "nx_list_feature_exps %s" % str(params["feature"]).strip()
     if method == "nx_set_feature_exp":
@@ -1594,6 +1600,22 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {
             "status": "success",
             "object": _ref("body", body_id, part_id),
+            "message": msg,
+        }
+    if method == "nx_create_hole_table":
+        holes = []
+        for h in resp.get("holes") or []:
+            try:
+                holes.append({"r": float(h.get("r", 0.0)),
+                              "cx": float(h.get("cx", 0.0)),
+                              "cy": float(h.get("cy", 0.0))})
+            except (TypeError, ValueError):
+                continue
+        return {
+            "status": "success",
+            "hole_table_jid": str(resp.get("hole_table_jid", "")),
+            "hole_count": int(resp.get("hole_count", len(holes))),
+            "holes": holes,
             "message": msg,
         }
     if method == "nx_list_feature_exps":

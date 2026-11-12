@@ -703,6 +703,26 @@ class OperationResult(BaseModel):
     message: str
 
 
+class HoleTableHole(BaseModel):
+    """One hole row of a created hole table (nx_create_hole_table)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    r: float
+    cx: float
+    cy: float
+
+
+class HoleTableResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    hole_table_jid: str = ""
+    hole_count: int = 0
+    holes: list[HoleTableHole] = Field(default_factory=list)
+    message: str = ""
+
+
 class FeatureExpItem(BaseModel):
     """One expression of a UF form feature (nx_list_feature_exps).
 

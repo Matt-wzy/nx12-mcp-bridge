@@ -685,8 +685,6 @@ public static class NX_MCP_Loader
                 return CreateDatumSymbol(parts);
             case "nx_create_gdt_frame":
                 return CreateGdtFrame(parts);
-            case "nx_create_hole_table":
-                return CreateHoleTable(parts);
             case "nx_create_wave_link":
                 return CreateWaveLink(parts);
             case "nx_create_section_view":
@@ -711,6 +709,11 @@ public static class NX_MCP_Loader
                 return ProbeSymbThread(parts);
             case "nx_probe_sxline":
                 return ProbeSxline(parts);
+            case "nx_probe_viewcurves":
+                return ProbeViewCurves(parts);
+            case "nx_probe_holetable2":
+            case "nx_create_hole_table":
+                return CreateHoleTable2(parts);
             case "nx_probe_feat_exps":
             case "nx_list_feature_exps":
                 return ProbeFeatExps(parts);
@@ -8272,6 +8275,247 @@ public static class NX_MCP_Loader
 
     private static int fNorm_dummy;
 
+    // nx_probe_viewcurves <view_id>  (2026-11-12 shift 20, diagnostic,
+    // not exposed to MCP) — enumerate the VIEW MEMBER CURVES (the §8
+    // hole-table retest path opened by the J2 journal discovery:
+    // DraftingBodies -> DraftingCurves). Reports per-curve: index, UF
+    // type, SolidEdgeType-ish kind, circumference/length, endpoints,
+    // arc center/radius when derivable - everything the hole-table
+    // SelectedObjects attempt needs. Pairs with UF_DRAW_ask_view_geometry
+    // fallback if the .NET chain comes up empty.
+    private static string ProbeViewCurves(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_probe_viewcurves <view_id>");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewStrict(parts[1].Trim(),
+                out sheet);
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"view\":\"").Append(Esc(view.Name))
+              .Append("\",\"bodies\":[");
+            int nb = 0;
+            int ncurves = 0;
+            try
+            {
+                foreach (NXOpen.Drawings.DraftingBody db in view.DraftingBodies)
+                {
+                    if (nb > 0) sb.Append(',');
+                    sb.Append("{\"body\":").Append(nb)
+                      .Append(",\"curves\":[");
+                    int nc = 0;
+                    try
+                    {
+                        foreach (NXOpen.Drawings.DraftingCurve dc
+                            in db.DraftingCurves)
+                        {
+                            if (nc > 0) sb.Append(',');
+                            sb.Append("{\"i\":").Append(nc);
+                            try { sb.Append(",\"type\":\"")
+                                    .Append(Esc(dc.GetType().Name)).Append('"'); }
+                            catch { }
+                            try { sb.Append(",\"jid\":\"")
+                                    .Append(Esc(dc.JournalIdentifier)).Append('"'); }
+                            catch { }
+                            try { sb.Append(",\"name\":\"")
+                                    .Append(Esc(dc.Name)).Append('"'); }
+                            catch { }
+                            try { sb.Append(",\"blanked\":")
+                                    .Append(dc.IsBlanked ? "true" : "false"); }
+                            catch { }
+                            sb.Append('}');
+                            nc++;
+                        }
+                    }
+                    catch (Exception ec) { Log("drafting curve warn: " + ec.Message); }
+                    sb.Append("],\"n\":").Append(nc).Append('}');
+                    ncurves += nc;
+                    nb++;
+                }
+            }
+            catch (Exception eb) { Log("drafting body warn: " + eb.Message); }
+            sb.Append("],\"n_bodies\":").Append(nb)
+              .Append(",\"n_curves\":").Append(ncurves).Append('}');
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_viewcurves failed: " + e.Message);
+        }
+    }
+
+    // nx_create_hole_table <view> <x> <y>  (2026-11-12 shift 20 - §8 收口)
+    // former diagnostic name nx_probe_holetable2. Hole table with VIEW
+    // MEMBER CURVES:
+    // the 2026-11-05 matrix fed MODEL edges and NX rejected them
+    // ("所选对象无效"); the J2-discovered DraftingBodies -> DraftingCurves
+    // chain makes the in-view hole objects reachable. Circles are
+    // classified by a 3-point fit of the sample coordinates embedded in
+    // each DraftingCurve JournalIdentifier; the ordinate origin reuses a
+    // straight member curve (view-associated, as the old matrix row 3
+    // wanted). Records the exact Commit error or the created-table count.
+    private static string CreateHoleTable2(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 4)
+            return ErrJson("usage: nx_probe_holetable2 <view> <x> <y>");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            try { _session.ApplicationSwitchImmediate("UG_APP_DRAFTING"); }
+            catch (Exception ea) { Log("app switch warn: " + ea.Message); }
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewStrict(parts[1].Trim(), out sheet);
+            double posx = D(parts[2]);
+            double posy = D(parts[3]);
+
+            List<DisplayableObject> circles = new List<DisplayableObject>();
+            DisplayableObject straightRef = null;
+            List<string> info = new List<string>();
+            List<string> holeInfo = new List<string>();
+            foreach (NXOpen.Drawings.DraftingBody db in view.DraftingBodies)
+            {
+                foreach (NXOpen.Drawings.DraftingCurve dc in db.DraftingCurves)
+                {
+                    string jid = "";
+                    try { jid = dc.JournalIdentifier ?? ""; } catch { }
+                    if (jid.Length == 0) continue;
+                    var rx = new System.Text.RegularExpressions.Regex(
+                        "\\(([-0-9.eE+]+),([-0-9.eE+]+),([-0-9.eE+]+)\\)");
+                    var ms = rx.Matches(jid);
+                    if (ms.Count < 3) continue;
+                    double[] xs = new double[3], ys = new double[3];
+                    for (int k = 0; k < 3; k++)
+                    {
+                        xs[k] = D(ms[k].Groups[1].Value.Replace(",", "."));
+                        ys[k] = D(ms[k].Groups[2].Value.Replace(",", "."));
+                    }
+                    double d2 = 2.0 * (xs[0] * (ys[1] - ys[2])
+                        + xs[1] * (ys[2] - ys[0]) + xs[2] * (ys[0] - ys[1]));
+                    if (Math.Abs(d2) < 1e-9)
+                    {
+                        if (straightRef == null) straightRef = dc;
+                        continue;
+                    }
+                    double a = xs[0] * xs[0] + ys[0] * ys[0];
+                    double b = xs[1] * xs[1] + ys[1] * ys[1];
+                    double c = xs[2] * xs[2] + ys[2] * ys[2];
+                    double ux = (a * (ys[1] - ys[2]) + b * (ys[2] - ys[0])
+                        + c * (ys[0] - ys[1])) / d2;
+                    double uy = (a * (xs[2] - xs[1]) + b * (xs[0] - xs[2])
+                        + c * (xs[1] - xs[0])) / d2;
+                    double rad = Math.Sqrt((xs[0] - ux) * (xs[0] - ux)
+                        + (ys[0] - uy) * (ys[0] - uy));
+                    if (rad < 0.01) continue;
+                    circles.Add(dc);
+                    info.Add("circle r=" + V3(rad) + " at (" + V3(ux) + ","
+                        + V3(uy) + ")");
+                    holeInfo.Add("{\"r\":" + V3(rad) + ",\"cx\":" + V3(ux)
+                        + ",\"cy\":" + V3(uy) + "}");
+                }
+            }
+            if (circles.Count == 0)
+                return ErrJson("no circular member curves found in " + parts[1]
+                    + " - run nx_probe_viewcurves first");
+            if (straightRef == null)
+                return ErrJson("no straight member curve for the ordinate origin");
+
+            int before = 0;
+            try { before = _part.Annotations.HoleTables.ToArray().Length; }
+            catch { }
+            NXOpen.Annotations.HoleTableBuilder hb =
+                _part.Annotations.HoleTables.CreateHoleTableBuilder(null);
+            string err = null;
+            string jid2out = "";
+            int added = 0;
+            try
+            {
+                foreach (NXObject o in circles)
+                {
+                    try
+                    {
+                        string cj = "";
+                        try { cj = ((NXOpen.Drawings.DraftingCurve)o).JournalIdentifier ?? ""; }
+                        catch { }
+                        var rx2 = new System.Text.RegularExpressions.Regex(
+                            "\\(([-0-9.eE+]+),([-0-9.eE+]+),([-0-9.eE+]+)\\)");
+                        var m2 = rx2.Matches(cj);
+                        Point3d pick = new Point3d(0, 0, 0);
+                        if (m2.Count >= 1)
+                            pick = new Point3d(
+                                D(m2[0].Groups[1].Value.Replace(",", ".")),
+                                D(m2[0].Groups[2].Value.Replace(",", ".")),
+                                D(m2[0].Groups[3].Value.Replace(",", ".")));
+                        hb.SelectedObjects.Add(o, view, pick);
+                        added++;
+                    }
+                    catch (Exception eo) { Log("ht2 select warn: " + eo.Message); }
+                }
+                try { hb.Origin.AnnotationView.SetValue(view, view,
+                    new Point3d(posx, posy, 0.0)); }
+                catch (Exception ev) { Log("ht2 view warn: " + ev.Message); }
+                try
+                {
+                    string sj = "";
+                    try { sj = ((NXOpen.Drawings.DraftingCurve)straightRef)
+                        .JournalIdentifier ?? ""; }
+                    catch { }
+                    var rx3 = new System.Text.RegularExpressions.Regex(
+                        "\\(([-0-9.eE+]+),([-0-9.eE+]+),([-0-9.eE+]+)\\)");
+                    var m3 = rx3.Matches(sj);
+                    Point3d corner = new Point3d(0, 0, 0);
+                    if (m3.Count >= 1)
+                        corner = new Point3d(
+                            D(m3[0].Groups[1].Value.Replace(",", ".")),
+                            D(m3[0].Groups[2].Value.Replace(",", ".")),
+                            D(m3[0].Groups[3].Value.Replace(",", ".")));
+                    // old-matrix row 5: the ordinate origin must be a POINT
+                    // object (a bare curve assoc fails "坐标原点无效")
+                    NXOpen.Point opt = null;
+                    try { opt = _part.Points.CreatePoint(corner); }
+                    catch (Exception epc) { Log("ht2 point warn: " + epc.Message); }
+                    if (opt != null)
+                        hb.OrdinateOrigin.SetValue(opt, view, corner);
+                    else
+                        hb.OrdinateOrigin.SetValue(straightRef, view, corner);
+                }
+                catch (Exception ev2) { Log("ht2 ordinate warn: " + ev2.Message); }
+                hb.Origin.OriginPoint = new Point3d(posx, posy, 0.0);
+                try
+                {
+                    NXObject obj = hb.Commit();
+                    if (obj != null)
+                    {
+                        try { obj.SetName("MCP_HOLE_TABLE2"); } catch { }
+                        try { jid2out = obj.JournalIdentifier; } catch { }
+                    }
+                }
+                catch (Exception hc) { err = hc.Message; }
+            }
+            finally { try { hb.Destroy(); } catch { } }
+            if (err != null)
+                return ErrJson("hole table [member curves] failed: " + err
+                    + " (added " + added + " circle(s): "
+                    + string.Join("; ", info.ToArray()) + ")");
+            int after = 0;
+            try { after = _part.Annotations.HoleTables.ToArray().Length; }
+            catch { }
+            return "{\"ok\":true,\"hole_table_jid\":\"" + Esc(jid2out)
+                + "\",\"hole_count\":" + added
+                + ",\"holes\":[" + string.Join(",", holeInfo.ToArray())
+                + "],\"result\":\"" + Esc("hole table created from "
+                + added + " member curve(s), tables " + before + "->" + after)
+                + "\"}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_holetable2 failed: " + e.Message);
+        }
+    }
+
     // ResolveFeatureSpec - feature by JournalIdentifier / localized name
     // (exact first, then unique case-insensitive substring; ambiguous
     // rejected). Shared rules with nx_set_feature_suppressed. Returns
@@ -11454,7 +11698,12 @@ public static class NX_MCP_Loader
     // Without edges= all circular edges are picked, deduped by rim position +
     // circumference (a through hole has coincident top/bottom edges); the
     // builder's own hole filter is the second line of defence.
-    private static string CreateHoleTable(string[] parts)
+    // [RETIRED 2026-11-12 shift 20] The model-edge route below is dead:
+    // the 2026-11-05 matrix (受 EZUItem §8) proved NX rejects MODEL edges
+    // as hole-table objects ("所选对象无效") and the hole identity NX
+    // wants lives in the VIEW. Superseded by CreateHoleTable2 (member
+    // curves). Kept for the probe history; not reachable from dispatch.
+    private static string CreateHoleTable_Retired(string[] parts)
     {
         if (parts.Length < 4)
             return ErrJson("usage: nx_create_hole_table <body_id> <x> <y> [edges=i,j,...] [view=<view_id>]");

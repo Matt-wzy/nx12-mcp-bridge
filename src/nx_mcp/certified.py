@@ -49,6 +49,8 @@ from nx_mcp.contracts import (
     ObjectListResult,
     ObjectResult,
     OperationResult,
+    HoleTableResult,
+    HoleTableHole,
     FeatureExpItem,
     FeatureExpListResult,
     FeatureExpSetResult,
@@ -648,6 +650,7 @@ CERTIFIED_TOOL_NAMES = {
     "nx_trim_body",
     "nx_split_body",
     "nx_create_slot",
+    "nx_create_hole_table",
     "nx_list_feature_exps",
     "nx_set_feature_exp",
     "nx_create_sweep",
@@ -1373,6 +1376,37 @@ def create_certified_server(
     # 2026-11-12 第十九班补刀：AskExpsOfFeature/EditExp 全链路 live 验证，
     # 但退刀槽特征只有直径/宽度两个表达式、轴向锚点不在表达式体系里——
     # RPO 表达式定位判死（见受阻项 §14）；表达式读写转正为参数化编辑工具。
+
+    @mcp.tool()
+    async def nx_create_hole_table(
+        view: str,
+        x: Annotated[float, Field(allow_inf_nan=False)],
+        y: Annotated[float, Field(allow_inf_nan=False)],
+    ) -> HoleTableResult:
+        """Create a hole table (孔表) from a drafting view's holes.
+
+        ``view`` is a drafting view id (nx_list_drafting_views); every
+        circular hole visible in the view is picked up automatically and
+        tabled with tag labels on the view. ``x``/``y`` place the table
+        in sheet coordinates - keep it inside the sheet (an A4 is
+        210x297; a wide table placed too far right gets clipped in the
+        PDF). The response lists the detected holes (r/cx/cy, model
+        coordinates) so the caller can sanity-check the classification.
+
+        2026-11-12 live-pinned (§8 收口): the route reads the view's
+        member curves (DraftingBodies -> DraftingCurves) and classifies
+        circles by a 3-point fit of the sample coordinates embedded in
+        each curve's jid; the ordinate origin is a Point at the plate
+        corner sample. Coordinates in the table are measured from that
+        corner. Hole labels render on the view; expect CJK boxes in the
+        table headers (known §12 limitation, the X column renders fine).
+        """
+        return HoleTableResult(
+            **await call(
+                "nx_create_hole_table",
+                {"view": view.strip(), "x": x, "y": y},
+            )
+        )
 
     @mcp.tool()
     async def nx_list_feature_exps(

@@ -1968,6 +1968,34 @@ def test_feature_exps_wire_format():
     ) == "nx_set_feature_exp p2 46"
 
 
+def test_create_hole_table_wire_format():
+    assert _command("nx_create_hole_table", {"view": "Top@1", "x": 90.0, "y": 30.0}) == (
+        "nx_create_hole_table Top@1 90 30"
+    )
+
+
+def test_adapt_create_hole_table():
+    from nx_mcp.contracts import HoleTableResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_create_hole_table",
+        {"view": "Top@1", "x": 90.0, "y": 30.0},
+        {
+            "ok": True,
+            "hole_table_jid": "ENTITY 165 14 1",
+            "hole_count": 2,
+            "holes": [{"r": 5.0, "cx": 30.0, "cy": 20.0},
+                      {"r": 4.0, "cx": -10.0, "cy": 0.0}],
+            "result": "hole table created from 2 member curve(s), tables 0->1",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["hole_table_jid"] == "ENTITY 165 14 1"
+    assert adapted["holes"][0]["r"] == 5.0
+    HoleTableResult(**adapted)
+
+
 def test_adapt_feature_exps():
     from nx_mcp.contracts import FeatureExpListResult
     from nx_mcp.loader_bridge import _adapt

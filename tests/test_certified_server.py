@@ -770,6 +770,43 @@ async def test_create_slot_rejects_bad_type_params_before_bridge(params):
     assert bridge.calls == []
 
 
+# ---- hole table (2026-11-12 第二十班 §8 收口) --------------------------------
+
+
+def _holetable_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "hole_table_jid": "ENTITY 165 14 1",
+        "hole_count": 3,
+        "holes": [
+            {"r": 5.0, "cx": 30.0, "cy": 20.0},
+            {"r": 4.0, "cx": -10.0, "cy": 0.0},
+            {"r": 3.0, "cx": -40.0, "cy": -20.0},
+        ],
+        "message": "hole table created from 3 member curve(s), tables 0->1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_hole_table_passes_view_and_position():
+    bridge = RecordingBridge(_holetable_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_hole_table",
+            {"view": "Top@1", "x": 90.0, "y": 30.0},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [
+        ("nx_create_hole_table", {"view": "Top@1", "x": 90.0, "y": 30.0})
+    ]
+    sc = result.structured_content
+    assert sc["hole_count"] == 3
+    assert sc["holes"][2]["cx"] == -40.0
+
+
 # ---- feature expression tools (2026-11-12 第十九班) --------------------------
 
 
