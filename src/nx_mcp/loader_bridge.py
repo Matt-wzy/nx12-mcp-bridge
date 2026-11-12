@@ -850,7 +850,7 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     # nx_create_groove: loader 命令保留但 MCP 不暴露（位置不受控+重锚漂移，
     # 见 certified.py 注释与受阻项调研记录）
     if method == "nx_list_feature_exps":
-        return "nx_list_feature_exps %d" % int(params["feature_tag"])
+        return "nx_list_feature_exps %s" % str(params["feature"]).strip()
     if method == "nx_set_feature_exp":
         return "nx_set_feature_exp %s %s" % (
             str(params["exp_name"]).strip(), _fmt(params["value"]))

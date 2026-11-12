@@ -795,11 +795,11 @@ async def test_list_feature_exps_maps_items():
 
     async with Client(server) as client:
         result = await client.call_tool(
-            "nx_list_feature_exps", {"feature_tag": 43798}
+            "nx_list_feature_exps", {"feature": "43798"}
         )
 
     assert result.is_error is False
-    assert bridge.calls == [("nx_list_feature_exps", {"feature_tag": 43798})]
+    assert bridge.calls == [("nx_list_feature_exps", {"feature": "43798"})]
     sc = result.structured_content
     assert sc["count"] == 2
     assert sc["exps"][0]["desc"] == "Groove Diameter"
@@ -828,8 +828,8 @@ async def test_set_feature_exp_passes_normalized_name():
 @pytest.mark.parametrize(
     ("tool", "params"),
     [
-        ("nx_list_feature_exps", {"feature_tag": 0}),
-        ("nx_list_feature_exps", {"feature_tag": -5}),
+        ("nx_list_feature_exps", {"feature": ""}),
+        ("nx_list_feature_exps", {"feature": "SLOT(1) extra"}),
         ("nx_set_feature_exp", {"exp_name": "width", "value": 10.0}),
         ("nx_set_feature_exp", {"exp_name": "p", "value": 10.0}),
         ("nx_set_feature_exp", {"exp_name": "P2", "value": 10.0}),

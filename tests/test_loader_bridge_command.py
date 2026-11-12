@@ -1957,8 +1957,11 @@ def test_create_slot_wire_format_rect_is_default():
 
 
 def test_feature_exps_wire_format():
-    assert _command("nx_list_feature_exps", {"feature_tag": 43798}) == (
+    assert _command("nx_list_feature_exps", {"feature": "43798"}) == (
         "nx_list_feature_exps 43798"
+    )
+    assert _command("nx_list_feature_exps", {"feature": "SLOT(1)"}) == (
+        "nx_list_feature_exps SLOT(1)"
     )
     assert _command(
         "nx_set_feature_exp", {"exp_name": " p2 ", "value": 46.0}
@@ -1971,7 +1974,7 @@ def test_adapt_feature_exps():
 
     adapted = _adapt(
         "nx_list_feature_exps",
-        {"feature_tag": 43798},
+        {"feature": "43798"},
         {
             "ok": True,
             "feature_tag": 43798,

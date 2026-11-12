@@ -1376,25 +1376,39 @@ def create_certified_server(
 
     @mcp.tool()
     async def nx_list_feature_exps(
-        feature_tag: Annotated[int, Field(gt=0)],
+        feature: Annotated[str, Field(min_length=1)],
     ) -> FeatureExpListResult:
         """List the expressions of a UF form feature (特征表达式清单).
 
-        ``feature_tag`` is the ``feature_tag`` field returned by the
-        feature-creating tool's response (nx_create_slot / nx_create_sweep
-        / nx_create_loft / nx_create_groove ...). Each item carries the
-        p<n> token (pass it to nx_set_feature_exp), NX's English
-        description ("Groove Diameter"/"Width"/"Length"...), the numeric
-        value, and the raw right-hand-side text.
+        ``feature`` addresses the feature (single token): the raw session
+        ``feature_tag`` number from a feature-creating response
+        (nx_create_slot / nx_create_sweep / nx_create_loft ...), a 1-based
+        ``nx_list_features`` index, or the feature's JournalIdentifier /
+        localized name (exact, then unique substring). Raw tags are
+        SESSION-SCOPED (live-pinned: a save/reopen invalidates them) -
+        after a reopen use the ``feature_jid`` echoed by the creation
+        response or the list index.
 
-        2026-11-12 live-pinned: a rect slot reports width/depth/length
-        (p2/p3/p4 in creation order), a groove reports "Groove Diameter"
-        and "Width". NOTE: form features carry NO position expressions -
-        the groove axial anchor is not expression-driven (受阻项 §14), so
-        this tool edits dimensions only, never positions.
+        Each item carries the p<n> token (pass it to nx_set_feature_exp),
+        NX's English description ("Width"/"Depth"/"Length"/"Groove
+        Diameter"...), the numeric value, and the raw right-hand-side
+        text. 2026-11-12 live-pinned: a rect slot reports the width/
+        depth/length trio, a groove reports "Groove Diameter" + "Width".
+        NOTE: form features carry NO position expressions - the groove
+        axial anchor is not expression-driven (受阻项 §14), so this tool
+        edits dimensions only, never positions.
         """
+        spec = feature.strip()
+        if not spec or " " in spec:
+            err = NXToolError(
+                "NX_BAD_FEATURE_PARAMS",
+                "feature must be a single token: a numeric feature_tag, a"
+                f" 1-based nx_list_features index, or a jid/name, got"
+                f" {feature!r}",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
         return FeatureExpListResult(
-            **await call("nx_list_feature_exps", {"feature_tag": feature_tag})
+            **await call("nx_list_feature_exps", {"feature": spec})
         )
 
     @mcp.tool()

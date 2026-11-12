@@ -8145,11 +8145,20 @@ public static class NX_MCP_Loader
                     + " and tool_axis points AWAY from the body (live-pinned: the slot"
                     + " is cut on the side opposite tool_axis) (face=" + faceDesc + ")");
             }
+            string fjid = "";
+            try
+            {
+                var fo = NXOpen.Utilities.NXObjectManager.Get(featTag)
+                    as NXOpen.Features.Feature;
+                if (fo != null) fjid = fo.JournalIdentifier ?? "";
+            }
+            catch (Exception ef) { Log("feature jid warn: " + ef.Message); }
             return OkJson("body_id", BodyIdOf(result),
                 "slot created on " + faceDesc + " (" + kind + ")"
                 + ", volume " + V3(volBefore) + "->" + V3(volAfter) + " mm3"
                 + (parms.Length > 0 ? ", parms " + parms : "")
-                + ", feature_tag " + featTag);
+                + ", feature_tag " + featTag
+                + (fjid.Length > 0 ? ", feature_jid " + fjid : ""));
         }
         catch (Exception e)
         {
@@ -8263,7 +8272,32 @@ public static class NX_MCP_Loader
 
     private static int fNorm_dummy;
 
-    // nx_list_feature_exps <feature_tag>  (2026-11-12 shift 19; internal
+    // ResolveFeatureSpec - feature by JournalIdentifier / localized name
+    // (exact first, then unique case-insensitive substring; ambiguous
+    // rejected). Shared rules with nx_set_feature_suppressed. Returns
+    // null when not found / ambiguous.
+    private static Feature ResolveFeatureSpec(string want)
+    {
+        Feature[] all = _part.Features.ToArray();
+        Feature target = null;
+        int hits = 0;
+        for (int i = 0; i < all.Length; i++)
+        {
+            string jid = "", nm = "";
+            try { jid = all[i].JournalIdentifier; } catch { }
+            try { nm = all[i].GetFeatureName(); } catch { }
+            bool exact = (jid == want) || (nm == want);
+            bool sub = !exact &&
+                ((jid.Length > 0 && jid.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                 (nm.Length > 0 && nm.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0));
+            if (exact) { return all[i]; }
+            if (sub) { hits++; if (target == null) target = all[i]; }
+        }
+        if (hits > 1) return null;   // ambiguous - caller reports
+        return target;
+    }
+
+    // nx_list_feature_exps <feature_spec>  (2026-11-12 shift 19/20; internal
     // probe alias nx_probe_feat_exps) — feature expression readback for
     // UF form features (slot dia/width/length, groove diameter/width...).
     // The .NET UFModl wrapper of AskExpsOfFeature returns out Tag[]
@@ -8271,8 +8305,14 @@ public static class NX_MCP_Loader
     // death sentence feared in §14 does not apply. Exp tags are converted
     // to NXOpen.Expression via NXObjectManager.Get (name + RightHandSide
     // + numeric value); descriptions via AskExpDescOfFeat (out arrays).
-    // Live-pinned: a rect slot reports p<w>/p<d>/p<len>, a groove
-    // p2="Groove Diameter" p3="Width" with English descriptions.
+    // Live-pinned: a rect slot reports p<w>/p<d>/p<len> ("Width"/"Depth"/
+    // "Length"), a groove p2="Groove Diameter" p3="Width".
+    // <feature_spec>: raw session tag (nx_create_* responses) | 1-based
+    // nx_list_features index | feature JournalIdentifier / localized name
+    // (exact, then unique substring - same rules as
+    // nx_set_feature_suppressed). Raw tags are SESSION-SCOPED (live:
+    // save/reopen invalidates them, "特征标记无效") - after a reopen
+    // address by jid or index.
     // IMPORTANT (§14 verdict): a UF groove has NO position expression -
     // its axial anchor is not expression-driven, so RPO-via-expressions
     // is dead for groove POSITIONING (dia/width still editable).
@@ -8286,26 +8326,58 @@ public static class NX_MCP_Loader
         {
             if (_session == null) _session = Session.GetSession();
             NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            int ftag;
-            if (!int.TryParse(parts[1].Trim(), out ftag) || ftag <= 0)
-                return ErrJson("bad feature tag: " + parts[1]
-                    + " (feature_tag is in nx_create_* responses)");
+            string spec = parts[1].Trim();
             int n = 0;
             Tag[] exps;
-            uf.Modl.AskExpsOfFeature((Tag)ftag, out n, out exps);
+            Tag featTag = Tag.Null;
+            int asInt;
+            if (int.TryParse(spec, out asInt) && asInt > 0)
+            {
+                featTag = (Tag)asInt;   // raw session tag first
+            }
+            else
+            {
+                Feature rf = ResolveFeatureSpec(spec);
+                if (rf == null)
+                    return ErrJson("feature not found: " + spec
+                        + " (use a feature_tag from nx_create_* responses,"
+                        + " a 1-based nx_list_features index, or the feature"
+                        + " name / JournalIdentifier)");
+                featTag = rf.Tag;
+            }
+            try
+            {
+                uf.Modl.AskExpsOfFeature(featTag, out n, out exps);
+            }
+            catch (Exception et)
+            {
+                // raw tag may be stale (save/reopen) - fall back to the
+                // 1-based nx_list_features index reading of the same int
+                if (int.TryParse(spec, out asInt) && asInt > 0
+                    && asInt <= _part.Features.ToArray().Length)
+                {
+                    featTag = _part.Features.ToArray()[asInt - 1].Tag;
+                    uf.Modl.AskExpsOfFeature(featTag, out n, out exps);
+                }
+                else
+                    return ErrJson("invalid feature spec '" + spec
+                        + "' - " + et.Message
+                        + " (after a save/reopen address the feature by its"
+                        + " feature_jid or a 1-based nx_list_features index)");
+            }
             string[] descs = null;
             try
             {
                 int nd = 0;
                 string[] d2;
                 Tag[] t2;
-                uf.Modl.AskExpDescOfFeat((Tag)ftag, out nd, out d2, out t2);
+                uf.Modl.AskExpDescOfFeat(featTag, out nd, out d2, out t2);
                 if (nd == n) descs = d2;
                 else Log("exp desc count mismatch " + nd + " vs " + n);
             }
             catch (Exception ed) { Log("exp desc warn: " + ed.Message); }
             var sb = new StringBuilder();
-            sb.Append("{\"ok\":true,\"feature_tag\":").Append(ftag)
+            sb.Append("{\"ok\":true,\"feature_tag\":").Append(featTag)
               .Append(",\"count\":").Append(n).Append(",\"exps\":[");
             for (int i = 0; i < n; i++)
             {
@@ -8363,7 +8435,15 @@ public static class NX_MCP_Loader
                 return ErrJson("bad value: " + parts[2]);
             double before = double.NaN;
             try { uf.Modl.EvalExp(name, out before); }
-            catch (Exception eb) { Log("eval before warn: " + eb.Message); }
+            catch (Exception eb)
+            {
+                // guard: UF_MODL_edit_exp on an unknown name may silently
+                // CREATE a new expression instead of failing - "an error
+                // means nothing happened" must hold for this mutating tool
+                return ErrJson("unknown expression: " + name
+                    + " - pick a p<n> name from nx_list_feature_exps ("
+                    + eb.Message + ")");
+            }
             var mark = _session.SetUndoMark(
                 Session.MarkVisibility.Invisible, "nx_mcp exp_edit");
             uf.Modl.EditExp(name + "=" + val.ToString("0.#############",
