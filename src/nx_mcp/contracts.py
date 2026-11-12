@@ -739,7 +739,14 @@ class DrawThreadResult(BaseModel):
     blind internal-thread drill representation (drill = total drill depth in
     model units, None when not blind). Label extras: ``note_tag``/
     ``note_jid``/``label``/``label_pos`` echo the thread designation note
-    when ``label`` was requested (sheet coordinates)."""
+    when ``label`` was requested (sheet coordinates).
+
+    Taper extras (2026-11-13 第二十三班, tapered pipe threads R/Rc per
+    GB/T 4459.1): ``taper`` echoes the diameter shrink per unit length
+    (None for a parallel thread); side rep also echoes ``od_end``/``md_end``
+    - the thin-line and crest diameters at the thread END station
+    (= od - taper*len / md - taper*len; major/minor= are the diameters at
+    the from= end, the large end for standard R/Rc)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -756,6 +763,9 @@ class DrawThreadResult(BaseModel):
     radius: float | None = None
     blind: bool = False
     drill: float | None = None
+    taper: float | None = None
+    od_end: float | None = None
+    md_end: float | None = None
     note_tag: int | None = None
     note_jid: str = ""
     label: str = ""

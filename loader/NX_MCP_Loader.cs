@@ -132,6 +132,7 @@
 //                                                   基准点（缺省=第一条直成员曲线
 //                                                   采样点），x/y 为表格图纸坐标)
 //   nx_draw_thread <view> major=<d> minor=<d> len=<L> from=x,y,z [internal] [gap=q]
+//                  [taper=<r|1:16>]
 //                                                   (符号螺纹图纸侧伪表示 GB/T 4459.1：
 //                                                    侧视=牙底细实线对+终止线粗实线，
 //                                                    端视=3/4 细实线圆弧；视图成员曲线
@@ -8792,13 +8793,23 @@ public static class NX_MCP_Loader
     // match diameter (external: major, internal: the drilled minor), or a
     // circle of that radius. Everything drawn is a plain sheet curve, so no
     // thread feature is needed on the model.)
+    // 2026-11-13 shift 23: taper=<r|1:16> for tapered pipe threads (R/Rc,
+    // GB/T 4459.1 锥画法). major=/minor= are the diameters AT the from= end
+    // (the large end for standard R/Rc); the thin root lines converge along
+    // the thread (parallel to the cone generator) and the thread-end line
+    // spans the crest cross-section AT the end station. The end view is
+    // unchanged (GB: the 3/4 arc goes at the large end, which is exactly
+    // the od at from=). blind= + taper= rejected (no settled drill-bottom
+    // convention for tapered tap holes). Matching is untouched: a cylindrical
+    // blank model (the common simplification) matches exactly as before.
     private static string DrawThreadCmd(string[] parts)
     {
         if (_part == null) return ErrJson("no active part");
         if (parts.Length < 2)
             return ErrJson("usage: nx_draw_thread <view> major=<d> minor=<d>"
                 + " len=<L> from=x,y,z [internal] [gap=ne|nw|se|sw] [chamfer=<c>]"
-                + " [blind=1 drill=<L>] [label=<text> lx=<x> ly=<y> [lfont=<font>]]");
+                + " [taper=<r|1:16>] [blind=1 drill=<L>]"
+                + " [label=<text> lx=<x> ly=<y> [lfont=<font>]]");
         try
         {
             if (_session == null) _session = Session.GetSession();
@@ -8820,6 +8831,8 @@ public static class NX_MCP_Loader
 
             double major = -1.0, minor = -1.0, tlen = -1.0, chamfer = 0.0;
             double drill = -1.0, lx = double.NaN, ly = double.NaN;
+            double taper = 0.0;
+            bool taperGiven = false;
             double[] from = null;
             bool internal_ = false;
             bool blind = false;
@@ -8836,6 +8849,25 @@ public static class NX_MCP_Loader
                     tlen = D(t.Substring(4));
                 else if (t.StartsWith("chamfer=", StringComparison.OrdinalIgnoreCase))
                     chamfer = D(t.Substring(8));
+                else if (t.StartsWith("taper=", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 锥度 = (D大 - D小)/L：裸数 = 直径收缩率；a:b 形式 = a/b
+                    // （R/Rc 管螺纹锥度 1:16，GB/T 7306）
+                    taperGiven = true;
+                    string tv = t.Substring(6).Trim();
+                    int ci = tv.IndexOf(':');
+                    if (ci > 0)
+                    {
+                        double ta = D(tv.Substring(0, ci));
+                        double tb = D(tv.Substring(ci + 1));
+                        if (ta <= 0.0 || tb <= 0.0)
+                            return ErrJson("taper= ratio form expects a:b with"
+                                + " a,b > 0 (got " + tv + ")");
+                        taper = ta / tb;
+                    }
+                    else
+                        taper = D(tv);
+                }
                 else if (t.StartsWith("blind=", StringComparison.OrdinalIgnoreCase))
                     blind = (t.Substring(6) != "0");
                 else if (t.StartsWith("drill=", StringComparison.OrdinalIgnoreCase))
@@ -8877,6 +8909,29 @@ public static class NX_MCP_Loader
                     + " cylinder axis, model coordinates)");
             if (gap != "ne" && gap != "nw" && gap != "sw" && gap != "se")
                 return ErrJson("gap= must be ne|nw|sw|se (got " + gap + ")");
+            bool tapered = taperGiven && taper > 0.0;
+            if (taperGiven && taper <= 0.0)
+                return ErrJson("taper= must be > 0 (diameter shrink per unit"
+                    + " length, e.g. taper=0.0625 or taper=1:16 for R/Rc pipe"
+                    + " threads) - omit taper= for a parallel thread");
+            if (tapered)
+            {
+                // 锥管螺纹 R/Rc（GB/T 4459.1 锥画法）：major=/minor= 是 from=
+                // 端（大端）直径，直径沿螺纹向内按 taper 线性收缩
+                double odV = internal_ ? major : minor;   // thin-line dia (od)
+                if (taper * tlen >= odV)
+                    return ErrJson("taper= consumes the thread diameter within"
+                        + " len= (od at the thread end = " + V3(odV) + " - "
+                        + V3(taper) + "*" + V3(tlen) + " = "
+                        + V3(odV - taper * tlen) + " <= 0) - lower taper= or"
+                        + " shorten len=");
+            }
+            if (tapered && blind)
+                return ErrJson("blind= with taper= (blind tapered pipe thread,"
+                    + " e.g. Rc blind) is not supported yet - the drill"
+                    + " extension for a tapered tap hole has no settled"
+                    + " convention here; draw the tapered thread without"
+                    + " blind= and add the drill bottom with nx_draw_line");
             if (blind && !internal_)
                 return ErrJson("blind= is for internal threads only (the drill"
                     + " bottom sits behind the thread) - drop blind= for external"
@@ -9111,20 +9166,26 @@ public static class NX_MCP_Loader
                 if (err == null)
                 {
                     double px = -ay / alen, py = ax / alen;   // sheet perpendicular
-                    double wThread = od / 2.0 * vm.S;         // thin lines offset
+                    // 锥管螺纹（taper=，2026-11-13 第二十三班）：直径沿螺纹向
+                    // 内按 taper 收缩，牙底细实线对与终止线都按各自站点直径
+                    // 画（GB/T 4459.1 锥画法：牙底线平行于锥体母线/牙顶轮廓）
+                    double shrink = tapered ? taper * tlen : 0.0;
+                    double wThread = od / 2.0 * vm.S;         // thin lines offset at from=
+                    double wThread2 = (od - shrink) / 2.0 * vm.S;   // ...at the thread end
                     // thread-end line spans between the 牙顶 silhouette lines
                     // (external: major, internal: the drilled minor)
-                    double wSpan = md / 2.0 * vm.S;
+                    double wSpan = md / 2.0 * vm.S;           // ...at from=
+                    double wSpan2 = (md - shrink) / 2.0 * vm.S;     // ...at the thread end
                     double cStart = chamfer * vm.S;           // sheet chamfer inset
                     // chamfer only shrinks the thin lines' start
                     double t1x = sx1 + ax / alen * cStart;
                     double t1y = sy1 + ay / alen * cStart;
                     AddSheetLine(uf, created, t1x + px * wThread, t1y + py * wThread,
-                        sx2 + px * wThread, sy2 + py * wThread, 1, ref err);
+                        sx2 + px * wThread2, sy2 + py * wThread2, 1, ref err);
                     AddSheetLine(uf, created, t1x - px * wThread, t1y - py * wThread,
-                        sx2 - px * wThread, sy2 - py * wThread, 1, ref err);
-                    AddSheetLine(uf, created, sx2 - px * wSpan, sy2 - py * wSpan,
-                        sx2 + px * wSpan, sy2 + py * wSpan, 3, ref err);
+                        sx2 - px * wThread2, sy2 - py * wThread2, 1, ref err);
+                    AddSheetLine(uf, created, sx2 - px * wSpan2, sy2 - py * wSpan2,
+                        sx2 + px * wSpan2, sy2 + py * wSpan2, 3, ref err);
                     if (err == null && blind)
                     {
                         // 盲孔内螺纹：终止线下方画未攻丝孔壁延长（小径对）
@@ -9159,6 +9220,9 @@ public static class NX_MCP_Loader
                           .Append(V3(tMin)).Append(',').Append(V3(tMax)).Append("],")
                           .Append("\"blind\":").Append(blind ? "true" : "false")
                           .Append(blind ? ",\"drill\":" + V3(drill) : "")
+                          .Append(tapered ? ",\"taper\":" + V3(taper)
+                              + ",\"od_end\":" + V3(od - taper * tlen)
+                              + ",\"md_end\":" + V3(md - taper * tlen) : "")
                           .Append(',');
                     }
                 }
@@ -9244,7 +9308,8 @@ public static class NX_MCP_Loader
                               .Append(V3(cxm)).Append(',').Append(V3(cym)).Append("],\"radius\":")
                               .Append(V3(w)).Append(",\"gap\":\"").Append(gap)
                               .Append("\",\"arc_deg\":[").Append(V3(q0 + 90.0)).Append(',')
-                              .Append(V3(q0 + 360.0)).Append("],");
+                              .Append(V3(q0 + 360.0)).Append("],")
+                              .Append(tapered ? "\"taper\":" + V3(taper) + "," : "");
                         }
                     }
                 }

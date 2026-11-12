@@ -863,8 +863,8 @@ async def test_draw_thread_maps_fields():
         "nx_draw_thread",
         {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
          "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "internal": False,
-         "gap": "ne", "chamfer": 0.0, "blind": False, "drill": None,
-         "label": None, "lx": None, "ly": None, "lfont": None},
+         "gap": "ne", "chamfer": 0.0, "taper": None, "blind": False,
+         "drill": None, "label": None, "lx": None, "ly": None, "lfont": None},
     )]
     sc = result.structured_content
     assert sc["kind"] == "side"
@@ -1024,6 +1024,68 @@ async def test_draw_thread_rejects_label_without_pos():
 
     assert result.is_error
     assert "lx=" in result.content[0].text
+    assert bridge.calls == []
+
+
+# ---- thread taper option (2026-11-13 第二十三班, R/Rc 锥管螺纹) --------------
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_taper_maps_fields():
+    resp = _draw_thread_bridge_response()
+    resp.update({"taper": 0.0625, "od_end": 8.5, "md_end": 9.0})
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "taper": 0.0625},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["taper"] == 0.0625
+    sc = result.structured_content
+    assert sc["taper"] == 0.0625
+    assert sc["od_end"] == 8.5
+    assert sc["md_end"] == 9.0
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_taper_with_blind():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "SEC_A@3", "major": 10.0, "minor": 8.5, "len": 14.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 30.0, "internal": True,
+             "taper": 0.0625, "blind": True},
+        )
+
+    assert result.is_error
+    assert "taper" in result.content[0].text
+    assert "blind" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_taper_consuming_diameter():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 200.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "taper": 0.0625},
+        )
+
+    assert result.is_error
+    assert "consumes the thread diameter" in result.content[0].text
     assert bridge.calls == []
 
 

@@ -1436,6 +1436,7 @@ def create_certified_server(
         internal: bool = False,
         gap: Literal["ne", "nw", "sw", "se"] = "ne",
         chamfer: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
+        taper: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
         blind: bool = False,
         drill: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
         label: Annotated[str | None, Field(min_length=1, max_length=120)] = None,
@@ -1480,6 +1481,21 @@ def create_certified_server(
         representation (section view) - the end view shows no drill
         bottom. Best when the modeled hole matches drill=; deeper drill
         lines crossing hatched material are the caller's choice.
+
+        Tapered pipe threads (锥管螺纹 R/Rc, 2026-11-13 第二十三班):
+        ``taper`` = diameter shrink per unit length along the axis - for
+        R/Rc sealing pipe threads pass 1/16 (0.0625; GB/T 7306 taper 1:16).
+        ``major``/``minor`` are the diameters AT ``from`` (the LARGE end for
+        standard R/Rc usage); the thin root lines converge along the thread
+        (parallel to the cone generator, GB/T 4459.1 锥画法) and the
+        thread-end line spans the crest cross-section at the end station.
+        The response echoes ``taper`` plus ``od_end``/``md_end`` (side rep)
+        - the thin-line/crest diameters at the thread end. The end view is
+        unchanged (GB: the 3/4 arc goes at the large end = od at from).
+        The model may keep a cylindrical blank where the R thread goes (the
+        common simplification) - cylinder matching is unaffected.
+        ``blind`` + ``taper`` is rejected (no settled drill-bottom
+        convention for tapered tap holes).
 
         Thread designation label (螺纹规格标注): ``label`` + ``lx``/``ly``
         (sheet coords) creates a plain note at that point once the
@@ -1527,6 +1543,24 @@ def create_certified_server(
                     f"drill= must be > len (got {drill} <= {len}) - the"
                     " tapped depth cannot reach the hole bottom",
                 ).as_dict(), ensure_ascii=False))
+        if taper is not None and blind:
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "blind= with taper= (blind tapered pipe thread, e.g. Rc"
+                    " blind) is not supported yet - the drill extension for a"
+                    " tapered tap hole has no settled convention here; draw"
+                    " the tapered thread without blind= and add the drill"
+                    " bottom with nx_draw_line",
+                ).as_dict(), ensure_ascii=False))
+        if taper is not None and taper * len >= (major if internal else minor):
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    f"taper= consumes the thread diameter within len= (od at"
+                    f" the thread end = {major if internal else minor} -"
+                    f" {taper}*{len} <= 0) - lower taper= or shorten len=",
+                ).as_dict(), ensure_ascii=False))
         if label is not None and (lx is None or ly is None):
             raise MCPToolError(json.dumps(
                 NXToolError(
@@ -1547,6 +1581,7 @@ def create_certified_server(
                  "len": len, "from_x": from_x, "from_y": from_y,
                  "from_z": from_z, "internal": internal, "gap": gap,
                  "chamfer": chamfer if chamfer is not None else 0.0,
+                 "taper": taper,
                  "blind": blind, "drill": drill, "label": label,
                  "lx": lx, "ly": ly, "lfont": lfont},
             )

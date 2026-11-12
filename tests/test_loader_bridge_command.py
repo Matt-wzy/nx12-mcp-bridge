@@ -2027,6 +2027,19 @@ def test_draw_thread_wire_format_blind_label():
           " internal blind=1 label=M10x1.5-6H lx=60 ly=40 lfont=chinesef")
 
 
+def test_draw_thread_wire_format_taper():
+    # 2026-11-13 第二十三班: taper= 锥管螺纹 R/Rc（GB/T 4459.1 锥画法）
+    assert _command(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+         "internal": False, "gap": "ne", "chamfer": 0.0, "taper": 0.0625,
+         "blind": False, "drill": None,
+         "label": None, "lx": None, "ly": None, "lfont": None},
+    ) == ("nx_draw_thread ORTHO@2 major=10 minor=8.5 len=24 from=0,0,80"
+          " taper=0.0625")
+
+
 def test_adapt_draw_thread():
     from nx_mcp.contracts import DrawThreadResult
     from nx_mcp.loader_bridge import _adapt
@@ -2052,6 +2065,38 @@ def test_adapt_draw_thread():
     assert adapted["kind"] == "side"
     assert adapted["mapping"] == "Anchor|M"
     assert adapted["tags"] == [44397, 44398, 44399]
+    assert adapted["taper"] is None
+    DrawThreadResult(**adapted)
+
+
+def test_adapt_draw_thread_taper():
+    # 2026-11-13 第二十三班: taper 回显（side 站点直径）
+    from nx_mcp.contracts import DrawThreadResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "taper": 0.0625},
+        {
+            "ok": True,
+            "scale": 1.0,
+            "mapping": "Anchor|M",
+            "internal": False,
+            "match_dia": 10.0,
+            "tags": [44397, 44398, 44399],
+            "kind": "side",
+            "start": [124.74, -8.5],
+            "end": [124.74, 15.5],
+            "taper": 0.0625,
+            "od_end": 7.0,
+            "md_end": 8.5,
+            "result": "thread representation (side view) drawn on ORTHO@2",
+        },
+    )
+    assert adapted["taper"] == 0.0625
+    assert adapted["od_end"] == 7.0
+    assert adapted["md_end"] == 8.5
     DrawThreadResult(**adapted)
 
 

@@ -874,6 +874,9 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             cmd += " gap=" + str(params["gap"]).strip()
         if params.get("chamfer"):
             cmd += " chamfer=" + _fmt(params["chamfer"])
+        # 锥管螺纹 R/Rc（2026-11-13 第二十三班，GB/T 4459.1 锥画法）
+        if params.get("taper") is not None:
+            cmd += " taper=" + _fmt(params["taper"])
         # 盲孔内螺纹 + 规格标注（2026-11-13 第二十二班）
         if params.get("blind"):
             cmd += " blind=1"
@@ -1688,6 +1691,12 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "blind": bool(resp.get("blind", False)),
             "drill": (float(resp["drill"])
                       if isinstance(resp.get("drill"), (int, float)) else None),
+            "taper": (float(resp["taper"])
+                      if isinstance(resp.get("taper"), (int, float)) else None),
+            "od_end": (float(resp["od_end"])
+                       if isinstance(resp.get("od_end"), (int, float)) else None),
+            "md_end": (float(resp["md_end"])
+                       if isinstance(resp.get("md_end"), (int, float)) else None),
             "note_tag": (int(resp["note_tag"])
                          if isinstance(resp.get("note_tag"), (int, float))
                          else None),
