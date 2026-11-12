@@ -42,3 +42,12 @@ not import them; `experimental.py` may load them only behind explicit flags.
   supported build.
 - `fake_nx` tests verify only the simulated NXOpen seam; the `real_nx` marker
   is the release acceptance gate on the dedicated NX runner.
+- Target runtime is pinned to the Siemens NX 12 **major version** (maintainer
+  decision 2026-11-12): no NX 13+ / newer-generation upgrade. NX12 minor
+  releases and maintenance packs (MP) ARE acceptable, and may be used to
+  verify whether a .NET-wrapper defect is fixed - but only with a concrete
+  target build plus a full regression run. Never cite "upgrade NX" as a fix
+  without naming that build: no blocked item in the project archive has a
+  recorded target version or GTAC PR. Work around NX12 limits via GUI journal
+  capture, equivalent drawing-side representations, or geometric detours.
+- Local baseline: NX 12.0.0.27 (installed 2026-10-25, no MP detected).

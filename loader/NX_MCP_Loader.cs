@@ -10049,7 +10049,7 @@ public static class NX_MCP_Loader
                     // flattens HingeLine.SpecifyVector to its sheet projection,
                     // so the tool delivers an UNFOLDED VIEW perpendicular to the
                     // face normal's sheet projection (elevation family) - the
-                    // tilted-face TRUE SHAPE needs a GUI journal (人工操作待办 J5;
+                    // tilted-face TRUE SHAPE needs a GUI journal (人工操作待办 J8;
                     // Ovt/ProjectedViewOrientation/model-view-reorient all
                     // ignored by NX12 builders, six variants in 受阻项 §5).
                     // The hinge handed to NX = the face's in-plane horizontal

@@ -2465,7 +2465,7 @@ def create_certified_server(
         yaw). For a TILTED face this is NOT the true shape (斜面实形) - the
         NX12 projected-view builders ignore every 3D orientation route
         (six variants probed, 受阻项 §5); a GUI journal capture (人工操作待办
-        J5) is the recorded way to crack that. For true cross-section
+        J8) is the recorded way to crack that. For true cross-section
         dimensions of an inclined face, prefer nx_create_revolved_section or
         sketch+extrude section geometry. Route: GUI-verified
         ProjectedViewBuilder + HingeLine.Defined (work/journal_capture/
