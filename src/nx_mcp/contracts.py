@@ -720,6 +720,34 @@ class HoleTableResult(BaseModel):
     hole_table_jid: str = ""
     hole_count: int = 0
     holes: list[HoleTableHole] = Field(default_factory=list)
+    # the ordinate datum actually used, model coordinates (empty list =
+    # legacy default: the first straight member curve's sample point)
+    origin: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
+class DrawThreadResult(BaseModel):
+    """Result of nx_draw_thread (GB/T 4459.1 drawing-side thread
+    representation). ``kind`` says which representation was drawn (the tool
+    auto-detects from the view content); ``mapping`` echoes the verified
+    model->sheet mapping convention; ``tags`` are the created sheet-curve
+    tags (deletable via nx_delete_drawing_object). Geometry echo, sheet
+    coordinates: side rep carries ``start``/``end`` (thread axis segment);
+    end rep carries ``center``/``radius`` of the 3/4 arc."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    kind: Literal["side", "end"] = "side"
+    internal: bool = False
+    scale: float = 1.0
+    mapping: str = ""
+    match_dia: float = 0.0
+    tags: list[int] = Field(default_factory=list)
+    start: list[float] | None = None
+    end: list[float] | None = None
+    center: list[float] | None = None
+    radius: float | None = None
     message: str = ""
 
 

@@ -1974,6 +1974,64 @@ def test_create_hole_table_wire_format():
     )
 
 
+def test_create_hole_table_wire_format_origin():
+    # 2026-11-13 第二十一班: origin= ordinate datum (model coordinates)
+    assert _command(
+        "nx_create_hole_table",
+        {"view": "Top@1", "x": 60.0, "y": 30.0,
+         "origin_x": 30.0, "origin_y": 20.0, "origin_z": 0.0},
+    ) == "nx_create_hole_table Top@1 60 30 origin=30,20,0"
+    assert _command(
+        "nx_create_hole_table",
+        {"view": "Top@1", "x": 60.0, "y": 30.0,
+         "origin_x": None, "origin_y": None, "origin_z": None},
+    ) == "nx_create_hole_table Top@1 60 30"
+
+
+def test_draw_thread_wire_format():
+    assert _command(
+        "nx_draw_thread",
+        {"view": "Top@1", "major": 10.0, "minor": 8.376, "len": 30.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+         "internal": False, "gap": "ne", "chamfer": 0.0},
+    ) == "nx_draw_thread Top@1 major=10 minor=8.376 len=30 from=0,0,80"
+    assert _command(
+        "nx_draw_thread",
+        {"view": "Front@2", "major": 10.0, "minor": 8.5, "len": 25.0,
+         "from_x": 1.0, "from_y": 2.0, "from_z": 3.0,
+         "internal": True, "gap": "nw", "chamfer": 1.5},
+    ) == ("nx_draw_thread Front@2 major=10 minor=8.5 len=25 from=1,2,3"
+          " internal gap=nw chamfer=1.5")
+
+
+def test_adapt_draw_thread():
+    from nx_mcp.contracts import DrawThreadResult
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0},
+        {
+            "ok": True,
+            "scale": 1.0,
+            "mapping": "Anchor|M",
+            "internal": False,
+            "match_dia": 10.0,
+            "tags": [44397, 44398, 44399],
+            "kind": "side",
+            "start": [124.74, -10.0],
+            "end": [124.74, 20.0],
+            "result": "thread representation (side view) drawn on ORTHO@2",
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["kind"] == "side"
+    assert adapted["mapping"] == "Anchor|M"
+    assert adapted["tags"] == [44397, 44398, 44399]
+    DrawThreadResult(**adapted)
+
+
 def test_adapt_create_hole_table():
     from nx_mcp.contracts import HoleTableResult
     from nx_mcp.loader_bridge import _adapt

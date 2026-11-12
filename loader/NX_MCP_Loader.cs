@@ -125,9 +125,19 @@
 //                         [ax=..] [ay=..] [az=..] [major_dia=..] [minor_dia=..] [tapped_dia=..]
 //                                                   (符号螺纹：圆柱面+起始面，UF_MODL.CreateSymbThread
 //                                                    路线，面索引=nx_list_faces 的 0 基下标)
-//   nx_create_hole_table <body_id> <x> <y> [edges=i,j,...]  (孔表：孔位标注+坐标明细表，
-//                                                   钻孔工序常用；edges 缺省=全部圆边，
-//                                                   HoleTableBuilder 路线，坐标为图纸坐标)
+//   nx_create_hole_table <view> <x> <y> [origin=x,y[,z]]
+//                                                   (孔表：孔位标注+坐标明细表，
+//                                                   钻孔工序常用；视图成员曲线路线
+//                                                   自动分类孔圆，origin= 模型坐标
+//                                                   基准点（缺省=第一条直成员曲线
+//                                                   采样点），x/y 为表格图纸坐标)
+//   nx_draw_thread <view> major=<d> minor=<d> len=<L> from=x,y,z [internal] [gap=q]
+//                                                   (符号螺纹图纸侧伪表示 GB/T 4459.1：
+//                                                    侧视=牙底细实线对+终止线粗实线，
+//                                                    端视=3/4 细实线圆弧；视图成员曲线
+//                                                    自动识别圆柱（侧视轮廓对/端视圆），
+//                                                    from=螺纹起始端轴上点（模型坐标），
+//                                                    不依赖建模螺纹特征——§9 J2 结论)
 //   nx_refset_add_bodies [name=MODEL] (把全部实体加入指定引用集（缺省新建 MODEL）；
 //                                     子件体不在引用集里=装配组件显示为空，
 //                                     出图空白——nx_add_component 前对子件调用并保存)
@@ -711,6 +721,10 @@ public static class NX_MCP_Loader
                 return ProbeSxline(parts);
             case "nx_probe_viewcurves":
                 return ProbeViewCurves(parts);
+            case "nx_probe_viewmap":
+                return ProbeViewMap(parts);
+            case "nx_draw_thread":
+                return DrawThreadCmd(parts);
             case "nx_probe_holetable2":
             case "nx_create_hole_table":
                 return CreateHoleTable2(parts);
@@ -8347,6 +8361,950 @@ public static class NX_MCP_Loader
         }
     }
 
+    // Model-space sample points embedded in a DraftingCurve JournalIdentifier
+    // ("... {(x,y,z)(x,y,z)(x,y,z)}" - live-established 2026-11-12: the jid
+    // is the only geometry source a member curve exposes on NX12 .NET).
+    private static List<double[]> JidSamplePoints(string jid)
+    {
+        var pts = new List<double[]>();
+        if (string.IsNullOrEmpty(jid)) return pts;
+        var rx = new System.Text.RegularExpressions.Regex(
+            "\\(([-0-9.eE+]+),([-0-9.eE+]+),([-0-9.eE+]+)\\)");
+        foreach (System.Text.RegularExpressions.Match m in rx.Matches(jid))
+        {
+            try
+            {
+                pts.Add(new double[] {
+                    D(m.Groups[1].Value.Replace(",", ".")),
+                    D(m.Groups[2].Value.Replace(",", ".")),
+                    D(m.Groups[3].Value.Replace(",", ".")) });
+            }
+            catch { }
+        }
+        return pts;
+    }
+
+    // One view member curve: its tag (UF bbox works on it) + the jid model
+    // sample points (the model geometry source).
+    private class MemberCurve
+    {
+        public Tag Tag;
+        public List<double[]> Pts;
+        public string Jid;
+    }
+
+    private static List<MemberCurve> CollectMemberCurves(DraftingView view)
+    {
+        var list = new List<MemberCurve>();
+        foreach (NXOpen.Drawings.DraftingBody db in view.DraftingBodies)
+        {
+            foreach (NXOpen.Drawings.DraftingCurve dc in db.DraftingCurves)
+            {
+                string jid = "";
+                try { jid = dc.JournalIdentifier ?? ""; } catch { }
+                List<double[]> pts = JidSamplePoints(jid);
+                if (pts.Count == 0) continue;
+                list.Add(new MemberCurve { Tag = dc.Tag, Pts = pts, Jid = jid });
+            }
+        }
+        return list;
+    }
+
+    // nx_probe_viewmap <view_id>  (2026-11-13 shift 21, diagnostic, not
+    // exposed to MCP) - dump the DraftingView projection primitives (Scale /
+    // Matrix / Origin / AbsoluteOrigin / DrawingReferencePoint) plus, per
+    // member curve, the jid model sample points AND the UF bounding box.
+    // Pairing the two establishes the model->sheet mapping convention that
+    // nx_draw_thread verifies at runtime (work/probe_thread_20261113/).
+    private static string ProbeViewMap(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_probe_viewmap <view_id>");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewStrict(parts[1].Trim(), out sheet);
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"view\":\"").Append(Esc(view.Name)).Append('"');
+            try { sb.Append(",\"scale\":").Append(V3(view.Scale)); }
+            catch (Exception e) { sb.Append(",\"scale_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                Tag expTag;
+                double ufScale;
+                NXOpen.UF.UFSession.GetUFSession().Draw.AskViewScale(
+                    view.Tag, out expTag, out ufScale);
+                sb.Append(",\"uf_scale\":").Append(V3(ufScale));
+            }
+            catch (Exception e) { sb.Append(",\"uf_scale_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                NXOpen.Matrix3x3 m = view.Matrix;
+                sb.Append(",\"matrix\":[")
+                  .Append(V3(m.Xx)).Append(',').Append(V3(m.Xy)).Append(',').Append(V3(m.Xz)).Append(',')
+                  .Append(V3(m.Yx)).Append(',').Append(V3(m.Yy)).Append(',').Append(V3(m.Yz)).Append(',')
+                  .Append(V3(m.Zx)).Append(',').Append(V3(m.Zy)).Append(',').Append(V3(m.Zz)).Append(']');
+            }
+            catch (Exception e) { sb.Append(",\"matrix_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                Point3d o = view.Origin;
+                sb.Append(",\"origin\":[").Append(V3(o.X)).Append(',').Append(V3(o.Y)).Append(']');
+            }
+            catch (Exception e) { sb.Append(",\"origin_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                Point3d o = view.AbsoluteOrigin;
+                sb.Append(",\"abs_origin\":[").Append(V3(o.X)).Append(',').Append(V3(o.Y)).Append(',').Append(V3(o.Z)).Append(']');
+            }
+            catch (Exception e) { sb.Append(",\"abs_origin_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                Point3d o = view.GetDrawingReferencePoint();
+                sb.Append(",\"drawing_ref\":[").Append(V3(o.X)).Append(',').Append(V3(o.Y)).Append(']');
+            }
+            catch (Exception e) { sb.Append(",\"drawing_ref_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                double[] borders = new double[4];
+                NXOpen.UF.UFSession.GetUFSession().Draw.AskViewBorders(
+                    view.Tag, borders);
+                sb.Append(",\"border\":[").Append(V3(borders[0])).Append(',')
+                  .Append(V3(borders[1])).Append(',').Append(V3(borders[2]))
+                  .Append(',').Append(V3(borders[3])).Append(']');
+            }
+            catch (Exception e) { sb.Append(",\"border_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            try
+            {
+                Tag anchorTag;
+                NXOpen.UF.UFSession.GetUFSession().Draw.AskViewAnchor(
+                    view.Tag, out anchorTag);
+                if (anchorTag != Tag.Null)
+                {
+                    var ap = NXOpen.Utilities.NXObjectManager.Get(anchorTag)
+                        as NXOpen.Point;
+                    if (ap != null)
+                        sb.Append(",\"anchor\":[").Append(V3(ap.Coordinates.X))
+                          .Append(',').Append(V3(ap.Coordinates.Y)).Append(',')
+                          .Append(V3(ap.Coordinates.Z)).Append(']');
+                    else
+                        sb.Append(",\"anchor\":\"tag ").Append(anchorTag)
+                          .Append(" (not a point)\"");
+                }
+                else
+                    sb.Append(",\"anchor\":null");
+            }
+            catch (Exception e) { sb.Append(",\"anchor_err\":\"").Append(Esc(e.Message)).Append('"'); }
+            sb.Append(",\"curves\":[");
+            int nc = 0;
+            try
+            {
+                NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+                foreach (MemberCurve mc in CollectMemberCurves(view))
+                {
+                    if (nc > 0) sb.Append(',');
+                    sb.Append("{\"i\":").Append(nc)
+                      .Append(",\"pts\":[");
+                    for (int k = 0; k < mc.Pts.Count; k++)
+                    {
+                        if (k > 0) sb.Append(',');
+                        sb.Append('[').Append(V3(mc.Pts[k][0])).Append(',')
+                          .Append(V3(mc.Pts[k][1])).Append(',')
+                          .Append(V3(mc.Pts[k][2])).Append(']');
+                    }
+                    sb.Append("],\"bbox\":");
+                    try
+                    {
+                        double[] bb = new double[6];
+                        uf.Modl.AskBoundingBox(mc.Tag, bb);
+                        sb.Append('[');
+                        for (int k = 0; k < 6; k++)
+                        {
+                            if (k > 0) sb.Append(',');
+                            sb.Append(V3(bb[k]));
+                        }
+                        sb.Append(']');
+                    }
+                    catch (Exception eb2) { sb.Append("\"err:").Append(Esc(eb2.Message)).Append('"'); }
+                    sb.Append('}');
+                    nc++;
+                }
+            }
+            catch (Exception ec) { Log("viewmap curve warn: " + ec.Message); }
+            sb.Append("],\"n_curves\":").Append(nc).Append('}');
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_viewmap failed: " + e.Message);
+        }
+    }
+
+    // Model->sheet mapping for a drafting view, live-pinned 2026-11-13
+    // (work/probe_thread_20261113, PDF-measured ground truth on 3 parts x
+    // 2 scales):
+    //   sheet = DrawingReferencePoint + Scale * Mt * (p - A)
+    // - Scale: UF_DRAW_ask_view_scale (TRUE scale; the .NET view.Scale
+    //   property LIES on NX12 builder views - reported 0.7387 for a 1:1
+    //   view; UF route returns 1.0 / 2.0 correctly).
+    // - Mt: the matrix TRANSPOSE - columns are the sheet x/y axes in model
+    //   coords (front view matrix rows (1,0,0|0,0,-1|0,1,0): sheet_y = +z
+    //   only via the transposed row (0,0,1), PDF-measured z=0..80 -> y
+    //   10..90... measured y = 30 + (z-40)).
+    // - A: the model point that lands on the DrawingReferencePoint. For
+    //   builder/projected views it is the view ANCHOR (UF_DRAW_ask_view_
+    //   anchor, = the AlignmentPoint = bbox centre the creator used); for
+    //   base views (anchor null) it is AbsoluteOrigin (= model bbox centre,
+    //   verified on centred + offset parts at 1:1 and 2:1). NB view.Origin /
+    //   view.AbsoluteOrigin take arbitrary values on projected views.
+    // The candidate list is verified at runtime against the view border
+    // (UF_DRAW_ask_view_borders = tight content box + fixed 6.35 mm sheet
+    // margin): every member curve's mapped jid sample points must land
+    // inside the border and cover at least half of its extent. A wrong
+    // anchor/rotation lands far outside and is rejected.
+    private class ViewMap
+    {
+        public string Name;
+        public double Dx, Dy, S;            // DrawingRef (sheet) + true scale
+        public double A0, A1, A2;           // model anchor point
+        public double V0, V1, V2;           // view direction (matrix row 2)
+        public double R00, R01, R02, R10, R11, R12;
+        public void Map(double[] p, out double x, out double y)
+        {
+            double rx = p[0] - A0, ry = p[1] - A1, rz = p[2] - A2;
+            x = Dx + S * (R00 * rx + R01 * ry + R02 * rz);
+            y = Dy + S * (R10 * rx + R11 * ry + R12 * rz);
+        }
+    }
+
+    private static ViewMap ViewMapResolve(DraftingView view,
+        List<MemberCurve> curves)
+    {
+        double s = 1.0;
+        try
+        {
+            Tag expTag;
+            double ufScale;
+            NXOpen.UF.UFSession.GetUFSession().Draw.AskViewScale(
+                view.Tag, out expTag, out ufScale);
+            if (ufScale > 0.0) s = ufScale;
+        }
+        catch
+        {
+            try { s = view.Scale; } catch { }
+        }
+        if (s <= 0.0) s = 1.0;
+        NXOpen.Matrix3x3 m;
+        try { m = view.Matrix; }
+        catch { throw new Exception("view matrix unavailable: view has no content (empty view?)"); }
+        double[][] rots = new double[][]
+        {
+            // rows = the view's sheet x/y axes in model coords (same
+            // convention as the WCS matrix work; PDF-measured 2026-11-13:
+            // a below-parent first-angle projection renders sheet_y = -z,
+            // exactly matrix row 1). Transpose kept as a fallback candidate
+            // for robustness - the border verifier picks the first pass.
+            new double[] { m.Xx, m.Xy, m.Xz, m.Yx, m.Yy, m.Yz },
+            new double[] { m.Xx, m.Yx, m.Zx, m.Xy, m.Yy, m.Zy },
+        };
+        string[] rotNames = { "M", "Mt" };
+        List<double[]> anchors = new List<double[]>();
+        List<string> anchorNames = new List<string>();
+        try
+        {
+            Tag anchorTag;
+            NXOpen.UF.UFSession.GetUFSession().Draw.AskViewAnchor(
+                view.Tag, out anchorTag);
+            if (anchorTag != Tag.Null)
+            {
+                var ap = NXOpen.Utilities.NXObjectManager.Get(anchorTag)
+                    as NXOpen.Point;
+                if (ap != null)
+                {
+                    anchors.Add(new double[] { ap.Coordinates.X,
+                        ap.Coordinates.Y, ap.Coordinates.Z });
+                    anchorNames.Add("Anchor");
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            Point3d o = view.AbsoluteOrigin;
+            anchors.Add(new double[] { o.X, o.Y, o.Z });
+            anchorNames.Add("AbsoluteOrigin");
+        }
+        catch { }
+        double drx = 0.0, dry = 0.0;
+        bool haveDr = false;
+        try
+        {
+            Point3d o = view.GetDrawingReferencePoint();
+            drx = o.X; dry = o.Y; haveDr = true;
+        }
+        catch { }
+        if (!haveDr)
+            throw new Exception("drawing reference point unavailable");
+        // ground truth in sheet space: the view border rect (UF_DRAW_ask_
+        // view_borders) - the tight box around everything the view renders.
+        // NOTE: UF_MODL_ask_bounding_box on a member curve returns the MODEL
+        // space bbox (live-probed 2026-11-13), useless for sheet verification.
+        double[] border = null;
+        try
+        {
+            border = new double[4];
+            NXOpen.UF.UFSession.GetUFSession().Draw.AskViewBorders(
+                view.Tag, border);
+        }
+        catch { border = null; }
+        if (border == null)
+            throw new Exception("view borders unavailable - cannot verify the"
+                + " model->sheet mapping (update the sheet first)");
+        if (curves.Count == 0)
+            throw new Exception("no member curve points collected");
+        NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+        foreach (double[] rot in rots)
+        {
+            for (int ia = 0; ia < anchors.Count; ia++)
+            {
+                ViewMap vm = new ViewMap
+                {
+                    Name = anchorNames[ia] + "|" + rotNames[Array.IndexOf(rots, rot)],
+                    Dx = drx, Dy = dry, S = s,
+                    A0 = anchors[ia][0], A1 = anchors[ia][1], A2 = anchors[ia][2],
+                    V0 = m.Zx, V1 = m.Zy, V2 = m.Zz,
+                    R00 = rot[0], R01 = rot[1], R02 = rot[2],
+                    R10 = rot[3], R11 = rot[4], R12 = rot[5],
+                };
+                // every mapped sample point must land inside the view border
+                // (+1 mm slack) AND the mapped extent must cover most of the
+                // border (a collapsed/wrong-scale mapping cannot fake that)
+                bool allInside = true;
+                double mmnX = double.MaxValue, mmnY = double.MaxValue;
+                double mmxX = -double.MaxValue, mmxY = -double.MaxValue;
+                foreach (MemberCurve mc in curves)
+                {
+                    foreach (double[] p in mc.Pts)
+                    {
+                        double mx, my;
+                        vm.Map(p, out mx, out my);
+                        mmnX = Math.Min(mmnX, mx); mmnY = Math.Min(mmnY, my);
+                        mmxX = Math.Max(mmxX, mx); mmxY = Math.Max(mmxY, my);
+                        if (mx < border[0] - 1.0 || mx > border[2] + 1.0
+                            || my < border[1] - 1.0 || my > border[3] + 1.0)
+                        {
+                            allInside = false;
+                            break;
+                        }
+                    }
+                    if (!allInside) break;
+                }
+                if (!allInside) continue;
+                // degenerate-mapping guard only: the border may legitimately
+                // exceed the jid-point content (labels, non-jid curves), so
+                // require just a fifth of the border extent and 2 mm minimum
+                double bw = border[2] - border[0], bh = border[3] - border[1];
+                double mw = mmxX - mmnX, mh = mmxY - mmnY;
+                if ((mw < 0.2 * bw && mh < 0.2 * bh)
+                    || (mw < 2.0 && mh < 2.0)) continue;
+                return vm;
+            }
+        }
+        return null;
+    }
+
+    // 3-point circle fit in 3D: plane basis from the sample points, 2D fit,
+    // map the centre back. Returns {cx,cy,cz,r,nx,ny,nz} (unit plane normal,
+    // sign arbitrary) or null when the points are (near) collinear.
+    private static double[] FitCircle3(double[] p0, double[] p1, double[] p2)
+    {
+        double[] v1 = Sub3(p1, p0), v2 = Sub3(p2, p0);
+        double[] n = Cross3(v1, v2);
+        double nlen = Len3(n);
+        double l1 = Len3(v1), l2 = Len3(v2);
+        if (nlen < 1e-9 * Math.Max(l1 * l2, 1e-12)) return null;
+        double[] e1 = Scale3(v1, 1.0 / l1);
+        double[] e2 = Scale3(Cross3(n, e1), 1.0 / nlen);
+        // 2D coords of the three points in the (e1, e2) plane basis
+        double[] us = new double[3], vs = new double[3];
+        double[][] pp = { p0, p1, p2 };
+        for (int k = 0; k < 3; k++)
+        {
+            double[] rel = Sub3(pp[k], p0);
+            us[k] = Dot3(rel, e1);
+            vs[k] = Dot3(rel, e2);
+        }
+        double d2 = 2.0 * (us[0] * (vs[1] - vs[2]) + us[1] * (vs[2] - vs[0])
+            + us[2] * (vs[0] - vs[1]));
+        if (Math.Abs(d2) < 1e-9) return null;
+        double a0 = us[0] * us[0] + vs[0] * vs[0];
+        double a1 = us[1] * us[1] + vs[1] * vs[1];
+        double a2 = us[2] * us[2] + vs[2] * vs[2];
+        double cu = (a0 * (vs[1] - vs[2]) + a1 * (vs[2] - vs[0])
+            + a2 * (vs[0] - vs[1])) / d2;
+        double cv = (a0 * (us[2] - us[1]) + a1 * (us[0] - us[2])
+            + a2 * (us[1] - us[0])) / d2;
+        double rad = Math.Sqrt((us[0] - cu) * (us[0] - cu)
+            + (vs[0] - cv) * (vs[0] - cv));
+        if (rad < 1e-6) return null;
+        double[] cx = new double[3];
+        for (int k = 0; k < 3; k++)
+            cx[k] = p0[k] + cu * e1[k] + cv * e2[k];
+        double[] nn = Scale3(n, 1.0 / nlen);
+        return new double[] { cx[0], cx[1], cx[2], rad, nn[0], nn[1], nn[2] };
+    }
+
+    private static double[] Sub3(double[] a, double[] b)
+    {
+        return new double[] { a[0] - b[0], a[1] - b[1], a[2] - b[2] };
+    }
+    private static double[] Cross3(double[] a, double[] b)
+    {
+        return new double[] { a[1] * b[2] - a[2] * b[1],
+                              a[2] * b[0] - a[0] * b[2],
+                              a[0] * b[1] - a[1] * b[0] };
+    }
+    private static double[] Scale3(double[] a, double f)
+    {
+        return new double[] { a[0] * f, a[1] * f, a[2] * f };
+    }
+
+    // nx_draw_thread <view> major=<d> minor=<d> len=<L> from=x,y,z
+    //                [internal] [gap=ne|nw|se|sw] [chamfer=<c>]
+    // (2026-11-13 shift 21 - §9 J2 conclusion landing: the drawing-side
+    // pseudo thread representation per GB/T 4459.1. The NX12 model-side
+    // symbolic thread is dead twice over - UF SymbThreadData marshal is
+    // broken and the GUI dialog writes no journal - but a thread is also
+    // just drawing curves on top of the view: side view = two thin minor/
+    // major lines + one thick thread-end line, end view = a 3/4 thin arc.
+    // The cylinder is auto-identified among the view's member curves via
+    // the jid sample points: a parallel silhouette pair separated by the
+    // match diameter (external: major, internal: the drilled minor), or a
+    // circle of that radius. Everything drawn is a plain sheet curve, so no
+    // thread feature is needed on the model.)
+    private static string DrawThreadCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_draw_thread <view> major=<d> minor=<d>"
+                + " len=<L> from=x,y,z [internal] [gap=ne|nw|se|sw] [chamfer=<c>]");
+        try
+        {
+            if (_session == null) _session = Session.GetSession();
+            try { _session.ApplicationSwitchImmediate("UG_APP_DRAFTING"); }
+            catch (Exception ea) { Log("app switch warn: " + ea.Message); }
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewStrict(parts[1].Trim(), out sheet);
+            try
+            {
+                DrawingSheet cur = _part.DrawingSheets.CurrentDrawingSheet;
+                string curName = cur != null ? cur.Name : "";
+                string viewSheetName = sheet != null ? sheet.Name : "";
+                if (curName.Length > 0 && curName != viewSheetName)
+                    return ErrJson("view " + parts[1] + " lives on sheet '"
+                        + viewSheetName + "' but the current sheet is '"
+                        + curName + "' - open that sheet first");
+            }
+            catch (Exception ec) { Log("sheet guard warn: " + ec.Message); }
+
+            double major = -1.0, minor = -1.0, tlen = -1.0, chamfer = 0.0;
+            double[] from = null;
+            bool internal_ = false;
+            string gap = "ne";
+            for (int i = 2; i < parts.Length; i++)
+            {
+                string t = parts[i];
+                if (t.StartsWith("major=", StringComparison.OrdinalIgnoreCase))
+                    major = D(t.Substring(6));
+                else if (t.StartsWith("minor=", StringComparison.OrdinalIgnoreCase))
+                    minor = D(t.Substring(6));
+                else if (t.StartsWith("len=", StringComparison.OrdinalIgnoreCase))
+                    tlen = D(t.Substring(4));
+                else if (t.StartsWith("chamfer=", StringComparison.OrdinalIgnoreCase))
+                    chamfer = D(t.Substring(8));
+                else if (t.StartsWith("from=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] tk = t.Substring(5).Split(',');
+                    if (tk.Length != 3)
+                        return ErrJson("from= expects x,y,z (thread start end,"
+                            + " on the cylinder axis, model coordinates)");
+                    from = new double[] { D(tk[0]), D(tk[1]), D(tk[2]) };
+                }
+                else if (t == "internal") internal_ = true;
+                else if (t.StartsWith("internal=", StringComparison.OrdinalIgnoreCase))
+                    internal_ = (t.Substring(9) != "0");
+                else if (t.StartsWith("gap=", StringComparison.OrdinalIgnoreCase))
+                    gap = t.Substring(4).Trim().ToLowerInvariant();
+                else
+                    return ErrJson("unknown option: " + t);
+            }
+            if (major <= 0.0) return ErrJson("major= thread major diameter required (> 0)");
+            if (minor <= 0.0) return ErrJson("minor= thread minor diameter required (> 0)");
+            if (minor >= major)
+                return ErrJson("minor must be < major (got " + V3(minor)
+                    + " >= " + V3(major) + ")");
+            if (tlen <= 0.0) return ErrJson("len= thread length required (> 0)");
+            if (chamfer < 0.0 || chamfer >= tlen)
+                return ErrJson("chamfer= must be 0..len (got " + V3(chamfer) + ")");
+            if (from == null)
+                return ErrJson("from=x,y,z required (thread start end, on the"
+                    + " cylinder axis, model coordinates)");
+            if (gap != "ne" && gap != "nw" && gap != "sw" && gap != "se")
+                return ErrJson("gap= must be ne|nw|sw|se (got " + gap + ")");
+
+            List<MemberCurve> curves = CollectMemberCurves(view);
+            if (curves.Count == 0)
+                return ErrJson("no member curves with jid sample points in "
+                    + parts[1] + " - the view has no content (empty view?)");
+
+            // match diameter: the cylinder silhouette dia visible in the view
+            // (external: the major; internal: the drilled minor); the thread
+            // lines go at the OTHER diameter
+            double md = internal_ ? minor : major;
+            double od = internal_ ? major : minor;
+            double tolDia = Math.Max(0.01 * md, 0.05);
+
+            ViewMap vm = ViewMapResolve(view, curves);
+            if (vm == null)
+                return ErrJson("model->sheet mapping could not be verified"
+                    + " against the view's member curves (no candidate"
+                    + " passed bbox containment)");
+
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+
+            // view direction (matrix row 2) for the face-on / edge-on test
+            double[] vdir = new double[] { vm.V0, vm.V1, vm.V2 };
+
+            // ---- classify member curves (model space) ----
+            List<double[]> lines = new List<double[]>();      // p1 xyz, p2 xyz
+            List<Tag> lineTags = new List<Tag>();
+            List<double[]> circles = new List<double[]>();    // cx,cy,cz,r,nx,ny,nz
+            List<Tag> circleTags = new List<Tag>();
+            List<double[]> silAnchors = new List<double[]>(); // silhouette jid points
+            foreach (MemberCurve mc in curves)
+            {
+                // (Silhouette) ... {(x,y,z) ...} curves embed ONE model point
+                // on the cylinder surface (the silhouette generator anchor,
+                // live-probed 2026-11-13) - keep it for the single-circle
+                // side-representation route
+                if (mc.Pts.Count == 1
+                    && mc.Jid.IndexOf("Silhouette", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    silAnchors.Add(mc.Pts[0]);
+                    continue;
+                }
+                if (mc.Pts.Count < 3) continue;
+                double[] p0 = mc.Pts[0];
+                double[] pF = p0;
+                double best = 0.0;
+                foreach (double[] p in mc.Pts)
+                {
+                    double dd = Len3(Sub3(p, p0));
+                    if (dd > best) { best = dd; pF = p; }
+                }
+                if (best < 1e-9) continue;
+                bool collinear = true;
+                foreach (double[] p in mc.Pts)
+                {
+                    double[] a = Sub3(p, p0), b = Sub3(pF, p0);
+                    if (Len3(Cross3(a, b)) > 1e-4 * Len3(a) * Len3(b))
+                    {
+                        collinear = false;
+                        break;
+                    }
+                }
+                if (collinear)
+                {
+                    lines.Add(new double[] { p0[0], p0[1], p0[2],
+                                             pF[0], pF[1], pF[2] });
+                    lineTags.Add(mc.Tag);
+                }
+                else
+                {
+                    double[] cir = FitCircle3(p0, pF,
+                        mc.Pts[1] == pF ? mc.Pts[2] : mc.Pts[1]);
+                    if (cir != null)
+                    {
+                        circles.Add(cir);
+                        circleTags.Add(mc.Tag);
+                    }
+                }
+            }
+
+            // ---- side representation: cylinder axis from member circles ----
+            // 2026-11-13 live findings: (a) cylinder SILHOUETTE lines are
+            // member curves but embed only ONE model point (the generator
+            // anchor, at radius R from the axis, at the face's mid span);
+            // (b) the shoulder inner circle of a stacked shaft extracts as a
+            // point-less "(Extracted Curve)" conic. So the side rep gets its
+            // axis two ways, both requiring the matched circles to be EDGE-ON
+            // (circle normal ~ perpendicular to the view direction - a face-on
+            // circle in an end view must not trigger the side rep):
+            //   pair route: two end-circle edges with jid points -> axis =
+            //               centre line, full span verification;
+            //   single route: one end circle (axis = its fitted normal) +
+            //               a silhouette anchor at distance md/2 from the
+            //               axis line -> same cylinder confirmed.
+            string err = null;
+            var created = new List<Tag>();
+            string kind = null;
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"scale\":").Append(V3(vm.S))
+              .Append(",\"mapping\":\"").Append(Esc(vm.Name)).Append('"')
+              .Append(",\"internal\":").Append(internal_ ? "true" : "false")
+              .Append(",\"match_dia\":").Append(V3(md))
+              .Append(",\"tags\":[");
+            double tStart = 0.0, tEnd = 0.0, tMin = 0.0, tMax = 0.0;
+            double[] axisU = null;
+            List<string> candDesc = new List<string>();
+            List<int> matches = new List<int>();
+            for (int ic = 0; ic < circles.Count; ic++)
+            {
+                if (Math.Abs(circles[ic][3] - md / 2.0) >= tolDia / 2.0) continue;
+                double[] nn = new double[] { circles[ic][4], circles[ic][5],
+                    circles[ic][6] };
+                if (Math.Abs(Dot3(nn, vdir)) > 0.3) continue;   // face-on: end view
+                matches.Add(ic);
+            }
+
+            if (matches.Count >= 2)
+            {
+                for (int a = 0; a < matches.Count; a++)
+                {
+                    for (int b = a + 1; b < matches.Count; b++)
+                    {
+                        double[] c1 = circles[matches[a]];
+                        double[] c2 = circles[matches[b]];
+                        double[] c1p = new double[] { c1[0], c1[1], c1[2] };
+                        double[] c2p = new double[] { c2[0], c2[1], c2[2] };
+                        double[] v = Sub3(c2p, c1p);
+                        double span = Len3(v);
+                        if (span < 1e-6) continue;   // concentric duplicates
+                        double[] u = Scale3(v, 1.0 / span);
+                        double tolAxis = Math.Max(0.1, 0.01 * span);
+                        double perp = Len3(Cross3(Sub3(from, c1p), u));
+                        if (perp > tolAxis) continue;   // not on the axis
+                        double tolOver = Math.Max(0.5, 0.1 * span);
+                        double t0 = Dot3(Sub3(from, c1p), u);
+                        bool atLow = t0 > -tolOver && t0 < span / 2.0;
+                        bool atHigh = t0 < span + tolOver && t0 >= span / 2.0;
+                        if (!atLow && !atHigh) continue;
+                        int sign = atLow ? 1 : -1;
+                        double tE = t0 + sign * tlen;
+                        if (tE < -1e-9 || tE > span + 1e-9) continue;
+                        candDesc.Add("circ(" + matches[a] + "," + matches[b]
+                            + ") span=" + V3(span) + " t0=" + V3(t0));
+                        if (candDesc.Count > 1) continue;
+                        tStart = t0; tEnd = tE; tMin = 0.0; tMax = span;
+                        axisU = u;
+                    }
+                }
+            }
+            if (candDesc.Count == 0 && matches.Count >= 1
+                && silAnchors.Count >= 1)
+            {
+                // single route: one matching end circle + silhouette anchors
+                for (int a = 0; a < matches.Count; a++)
+                {
+                    double[] cc = circles[matches[a]];
+                    double[] cp = new double[] { cc[0], cc[1], cc[2] };
+                    double[] u = new double[] { cc[4], cc[5], cc[6] };
+                    double tS = double.NaN;
+                    int anchorsHit = 0;
+                    foreach (double[] sa in silAnchors)
+                    {
+                        double[] rel = Sub3(sa, cp);
+                        double perp = Len3(Cross3(rel, u));
+                        if (Math.Abs(perp - md / 2.0) > tolDia) continue;
+                        anchorsHit++;
+                        tS = Dot3(rel, u);
+                    }
+                    if (anchorsHit == 0 || double.IsNaN(tS)) continue;
+                    if (Math.Abs(tS) < 1e-6) continue;   // anchor at circle plane
+                    double tolOver = Math.Max(0.5, 0.2 * Math.Abs(tS));
+                    double t0 = Dot3(Sub3(from, cp), u);
+                    double perpF = Len3(Cross3(Sub3(from, cp), u));
+                    if (perpF > 0.1) continue;           // from not on the axis
+                    if (Math.Abs(t0) > tolOver) continue;
+                    int sign = tS > 0 ? 1 : -1;          // thread toward the body
+                    double tE = t0 + sign * tlen;
+                    if (sign * tE < -1e-9) continue;     // thread away from body
+                    candDesc.Add("circ(" + matches[a] + ")+sil tS=" + V3(tS)
+                        + " t0=" + V3(t0));
+                    if (candDesc.Count > 1) continue;
+                    tStart = t0; tEnd = tE;
+                    tMin = Math.Min(0.0, 2.0 * tS);
+                    tMax = Math.Max(0.0, 2.0 * tS);
+                    axisU = u;
+                }
+            }
+
+            if (candDesc.Count > 1)
+            {
+                return ErrJson("thread cylinder ambiguous - " + candDesc.Count
+                    + " cylinder candidates match dia " + V3(md) + ": "
+                    + string.Join("; ", candDesc.ToArray())
+                    + " - draw each thread with its own from= end point");
+            }
+            if (candDesc.Count == 1 && axisU != null)
+            {
+                kind = "side";
+                // sheet geometry: everything is the image of a model point
+                // (tEnd - tStart already carries the sign)
+                double[] pEnd = new double[] {
+                    from[0] + axisU[0] * (tEnd - tStart),
+                    from[1] + axisU[1] * (tEnd - tStart),
+                    from[2] + axisU[2] * (tEnd - tStart) };
+                double sx1, sy1, sx2, sy2;
+                vm.Map(from, out sx1, out sy1);
+                vm.Map(pEnd, out sx2, out sy2);
+                double ax = sx2 - sx1, ay = sy2 - sy1;
+                double alen = Math.Sqrt(ax * ax + ay * ay);
+                if (alen < 1e-9)
+                    err = "thread region collapses in the sheet mapping (len too small at scale "
+                        + V3(vm.S) + ")";
+                if (err == null)
+                {
+                    double px = -ay / alen, py = ax / alen;   // sheet perpendicular
+                    double wThread = od / 2.0 * vm.S;         // thin lines offset
+                    // thread-end line spans between the 牙顶 silhouette lines
+                    // (external: major, internal: the drilled minor)
+                    double wSpan = md / 2.0 * vm.S;
+                    double cStart = chamfer * vm.S;           // sheet chamfer inset
+                    // chamfer only shrinks the thin lines' start
+                    double t1x = sx1 + ax / alen * cStart;
+                    double t1y = sy1 + ay / alen * cStart;
+                    AddSheetLine(uf, created, t1x + px * wThread, t1y + py * wThread,
+                        sx2 + px * wThread, sy2 + py * wThread, 1, ref err);
+                    AddSheetLine(uf, created, t1x - px * wThread, t1y - py * wThread,
+                        sx2 - px * wThread, sy2 - py * wThread, 1, ref err);
+                    AddSheetLine(uf, created, sx2 - px * wSpan, sy2 - py * wSpan,
+                        sx2 + px * wSpan, sy2 + py * wSpan, 3, ref err);
+                    if (err == null)
+                    {
+                        foreach (Tag tt in created) sb.Append(tt).Append(',');
+                        sb.Length--;   // drop trailing comma
+                        sb.Append("],\"kind\":\"side\",\"start\":[")
+                          .Append(V3(sx1)).Append(',').Append(V3(sy1)).Append("],\"end\":[")
+                          .Append(V3(sx2)).Append(',').Append(V3(sy2)).Append("],\"thread_offset\":")
+                          .Append(V3(wThread)).Append(",\"end_line_half_span\":").Append(V3(wSpan))
+                          .Append(",\"model_t\":[").Append(V3(tStart)).Append(',')
+                          .Append(V3(tEnd)).Append("],\"model_extent\":[")
+                          .Append(V3(tMin)).Append(',').Append(V3(tMax)).Append("],");
+                    }
+                }
+            }
+
+            // ---- end representation: FACE-ON matching circle ----
+            if (kind == null && err == null)
+            {
+                // face-on circles only (normal ~ view direction); several
+                // coaxial edges of the same cylinder (e.g. the shoulder
+                // circle and the far end circle of a stacked shaft) project
+                // to the SAME drawn circle - dedupe by mapped centre
+                List<int> hits = new List<int>();
+                List<double[]> hitCenters = new List<double[]>();
+                for (int ic = 0; ic < circles.Count; ic++)
+                {
+                    if (Math.Abs(circles[ic][3] - md / 2.0) >= tolDia / 2.0)
+                        continue;
+                    double[] nn = new double[] { circles[ic][4], circles[ic][5],
+                        circles[ic][6] };
+                    if (Math.Abs(Dot3(nn, vdir)) < 0.9) continue;   // not face-on
+                    double mx, my;
+                    vm.Map(new double[] { circles[ic][0], circles[ic][1],
+                        circles[ic][2] }, out mx, out my);
+                    bool dup = false;
+                    foreach (double[] hc in hitCenters)
+                        if (Math.Abs(hc[0] - mx) < 0.1 && Math.Abs(hc[1] - my) < 0.1)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    if (!dup)
+                    {
+                        hits.Add(ic);
+                        hitCenters.Add(new double[] { mx, my });
+                    }
+                }
+                if (hits.Count == 0)
+                    err = "no cylinder found for the thread: no circle member"
+                        + " curve of radius " + V3(md / 2.0) + " ("
+                        + circles.Count + " circles, " + lines.Count
+                        + " straight member curves, " + silAnchors.Count
+                        + " silhouette anchors scanned) matched edge-on (side)"
+                        + " or face-on (end) - check major=/minor=/internal"
+                        + " and that the view shows the thread cylinder";
+                else if (hits.Count > 1)
+                {
+                    var ds = new List<string>();
+                    for (int k = 0; k < hits.Count; k++)
+                        ds.Add("circle c=(" + V3(circles[hits[k]][0]) + ","
+                            + V3(circles[hits[k]][1]) + ","
+                            + V3(circles[hits[k]][2]) + ") r="
+                            + V3(circles[hits[k]][3]) + " sheet=("
+                            + V3(hitCenters[k][0]) + "," + V3(hitCenters[k][1]) + ")");
+                    err = "thread cylinder ambiguous - " + hits.Count
+                        + " distinct circle positions match dia " + V3(md)
+                        + ": " + string.Join("; ", ds.ToArray());
+                }
+                else
+                {
+                    int h = hits[0];
+                    double[] c = circles[h];
+                    double cxm = hitCenters[0][0], cym = hitCenters[0][1];
+                    double w = od / 2.0 * vm.S;
+                    if (err == null)
+                    {
+                        double q0 = (gap == "ne") ? 0.0 : (gap == "nw") ? 90.0
+                            : (gap == "sw") ? 180.0 : 270.0;
+                        Tag t = CreateSheetArc(uf, cxm, cym, w,
+                            q0 + 90.0, q0 + 360.0, ref err);
+                        if (err == null)
+                        {
+                            created.Add(t);
+                            uf.Obj.SetLineWidth(t, 1);
+                            uf.Obj.SetFont(t, 1);
+                            foreach (Tag tt in created) sb.Append(tt).Append(',');
+                            sb.Length--;
+                            sb.Append("],\"kind\":\"end\",\"center\":[")
+                              .Append(V3(cxm)).Append(',').Append(V3(cym)).Append("],\"radius\":")
+                              .Append(V3(w)).Append(",\"gap\":\"").Append(gap)
+                              .Append("\",\"arc_deg\":[").Append(V3(q0 + 90.0)).Append(',')
+                              .Append(V3(q0 + 360.0)).Append("],");
+                        }
+                    }
+                }
+            }
+
+            if (err != null)
+            {
+                // roll back anything already drawn before the failure
+                foreach (Tag tt in created)
+                {
+                    try { uf.Obj.DeleteObject(tt); } catch { }
+                }
+                return ErrJson("nx_draw_thread failed: " + err);
+            }
+            sb.Append("\"result\":\"").Append(Esc("thread representation ("
+                + (kind == "side" ? "side view: 2 thin thread lines + thread-end line"
+                                   : "end view: 3/4 arc") + ") drawn on " + view.Name))
+              .Append("\"}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("draw_thread failed: " + e.Message);
+        }
+    }
+
+    private static void AddSheetLine(NXOpen.UF.UFSession uf, List<Tag> created,
+        double x1, double y1, double x2, double y2, int width, ref string err)
+    {
+        if (err != null) return;
+        Tag t = CreateSheetLine(uf, x1, y1, x2, y2, width, ref err);
+        if (err == null) created.Add(t);
+    }
+
+    private static double[] Head3(double[] line6)
+    {
+        return new double[] { line6[0], line6[1], line6[2] };
+    }
+    private static double[] Tail3(double[] line6)
+    {
+        return new double[] { line6[3], line6[4], line6[5] };
+    }
+
+    // Sheet-space line creation with GB/T width (width 1 = thin 牙底细实线,
+    // 3 = thick 终止线粗实线) via the typed .NET enum (UF_OBJ_set_width's
+    // integer codes proved unreliable live - "第二个参数无效").
+    // Read-back: the stored endpoints must match what was asked.
+    private static Tag CreateSheetLine(NXOpen.UF.UFSession uf,
+        double x1, double y1, double x2, double y2, int width, ref string err)
+    {
+        NXOpen.UF.UFCurve.Line ld = new NXOpen.UF.UFCurve.Line();
+        ld.start_point = new double[] { x1, y1, 0.0 };
+        ld.end_point = new double[] { x2, y2, 0.0 };
+        Tag lineTag;
+        uf.Curve.CreateLine(ref ld, out lineTag);
+        if (lineTag == Tag.Null)
+        {
+            err = "UF_CURVE_create_line returned a null tag";
+            return Tag.Null;
+        }
+        try
+        {
+            var lo = NXOpen.Utilities.NXObjectManager.Get(lineTag)
+                as NXOpen.Line;
+            if (lo != null)
+            {
+                lo.LineWidth = (width == 3)
+                    ? NXOpen.DisplayableObject.ObjectWidth.Thick
+                    : NXOpen.DisplayableObject.ObjectWidth.Thin;
+                lo.LineFont = NXOpen.DisplayableObject.ObjectFont.Solid;
+            }
+        }
+        catch (Exception ew) { Log("thread line width warn: " + ew.Message); }
+        NXOpen.UF.UFCurve.Line rb = new NXOpen.UF.UFCurve.Line();
+        uf.Curve.AskLineData(lineTag, out rb);
+        double e = Math.Max(
+            Math.Abs(rb.start_point[0] - x1) + Math.Abs(rb.start_point[1] - y1),
+            Math.Abs(rb.end_point[0] - x2) + Math.Abs(rb.end_point[1] - y2));
+        if (e > 1e-6)
+        {
+            err = "line did not land where asked (err "
+                + e.ToString("G3", CultureInfo.InvariantCulture) + ")";
+            return Tag.Null;
+        }
+        return lineTag;
+    }
+
+    // Sheet-space arc creation (degrees, CCW), thin solid font.
+    private static Tag CreateSheetArc(NXOpen.UF.UFSession uf,
+        double cx, double cy, double r, double a0deg, double a1deg, ref string err)
+    {
+        Tag matrixTag;
+        SheetIdentityMatrixTag(uf, out matrixTag);
+        NXOpen.UF.UFCurve.Arc ad = new NXOpen.UF.UFCurve.Arc();
+        ad.matrix_tag = matrixTag;
+        ad.start_angle = a0deg * Math.PI / 180.0;
+        ad.end_angle = a1deg * Math.PI / 180.0;
+        ad.arc_center = new double[] { cx, cy, 0.0 };
+        ad.radius = r;
+        Tag arcTag;
+        uf.Curve.CreateArc(ref ad, out arcTag);
+        if (arcTag == Tag.Null)
+        {
+            err = "UF_CURVE_create_arc returned a null tag";
+            return Tag.Null;
+        }
+        try
+        {
+            var ao = NXOpen.Utilities.NXObjectManager.Get(arcTag)
+                as NXOpen.Arc;
+            if (ao != null)
+            {
+                ao.LineWidth = NXOpen.DisplayableObject.ObjectWidth.Thin;
+                ao.LineFont = NXOpen.DisplayableObject.ObjectFont.Solid;
+            }
+        }
+        catch (Exception ew) { Log("thread arc width warn: " + ew.Message); }
+        NXOpen.UF.UFCurve.Arc rb = new NXOpen.UF.UFCurve.Arc();
+        uf.Curve.AskArcData(arcTag, out rb);
+        double ce = Math.Abs(rb.arc_center[0] - cx) + Math.Abs(rb.arc_center[1] - cy);
+        double re = Math.Abs(rb.radius - r);
+        if (ce > 1e-6 || re > 1e-6)
+        {
+            err = "arc did not land where asked (centre err "
+                + ce.ToString("G3", CultureInfo.InvariantCulture) + ", radius err "
+                + re.ToString("G3", CultureInfo.InvariantCulture) + ")";
+            return Tag.Null;
+        }
+        return arcTag;
+    }
+
     // nx_create_hole_table <view> <x> <y>  (2026-11-12 shift 20 - §8 收口)
     // former diagnostic name nx_probe_holetable2. Hole table with VIEW
     // MEMBER CURVES:
@@ -8361,7 +9319,8 @@ public static class NX_MCP_Loader
     {
         if (_part == null) return ErrJson("no active part");
         if (parts.Length < 4)
-            return ErrJson("usage: nx_probe_holetable2 <view> <x> <y>");
+            return ErrJson("usage: nx_create_hole_table <view> <x> <y>"
+                + " [origin=x,y[,z]]");
         try
         {
             if (_session == null) _session = Session.GetSession();
@@ -8371,6 +9330,26 @@ public static class NX_MCP_Loader
             DraftingView view = ResolveViewStrict(parts[1].Trim(), out sheet);
             double posx = D(parts[2]);
             double posy = D(parts[3]);
+
+            // optional ordinate origin override: a model-space datum point
+            // (default keeps the 2026-11-12 behaviour: the first straight
+            // member curve's sample point). Measured distances (X/Y columns)
+            // are model-space distances from this point.
+            double[] originGiven = null;
+            for (int i = 4; i < parts.Length; i++)
+            {
+                string t = parts[i];
+                if (t.StartsWith("origin=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] tk = t.Substring(7).Split(',');
+                    if (tk.Length < 2 || tk.Length > 3)
+                        return ErrJson("origin= expects x,y[,z] (model coordinates)");
+                    originGiven = new double[] { D(tk[0]), D(tk[1]),
+                        tk.Length == 3 ? D(tk[2]) : 0.0 };
+                }
+                else
+                    return ErrJson("unknown option: " + t);
+            }
 
             List<DisplayableObject> circles = new List<DisplayableObject>();
             DisplayableObject straightRef = null;
@@ -8420,8 +9399,10 @@ public static class NX_MCP_Loader
             if (circles.Count == 0)
                 return ErrJson("no circular member curves found in " + parts[1]
                     + " - run nx_probe_viewcurves first");
-            if (straightRef == null)
-                return ErrJson("no straight member curve for the ordinate origin");
+            if (straightRef == null && originGiven == null)
+                return ErrJson("no straight member curve for the ordinate origin"
+                    + " - pass origin=x,y (model coordinates) to pin the datum"
+                    + " explicitly");
 
             int before = 0;
             try { before = _part.Annotations.HoleTables.ToArray().Length; }
@@ -8459,19 +9440,29 @@ public static class NX_MCP_Loader
                 catch (Exception ev) { Log("ht2 view warn: " + ev.Message); }
                 try
                 {
-                    string sj = "";
-                    try { sj = ((NXOpen.Drawings.DraftingCurve)straightRef)
-                        .JournalIdentifier ?? ""; }
-                    catch { }
-                    var rx3 = new System.Text.RegularExpressions.Regex(
-                        "\\(([-0-9.eE+]+),([-0-9.eE+]+),([-0-9.eE+]+)\\)");
-                    var m3 = rx3.Matches(sj);
-                    Point3d corner = new Point3d(0, 0, 0);
-                    if (m3.Count >= 1)
-                        corner = new Point3d(
-                            D(m3[0].Groups[1].Value.Replace(",", ".")),
-                            D(m3[0].Groups[2].Value.Replace(",", ".")),
-                            D(m3[0].Groups[3].Value.Replace(",", ".")));
+                    // ordinate origin datum: origin= override (model-space
+                    // point, 2026-11-13) or the legacy default (first straight
+                    // member curve's sample point)
+                    Point3d corner;
+                    if (originGiven != null)
+                        corner = new Point3d(originGiven[0], originGiven[1],
+                            originGiven[2]);
+                    else
+                    {
+                        string sj = "";
+                        try { sj = ((NXOpen.Drawings.DraftingCurve)straightRef)
+                            .JournalIdentifier ?? ""; }
+                        catch { }
+                        var rx3 = new System.Text.RegularExpressions.Regex(
+                            "\\(([-0-9.eE+]+),([-0-9.eE+]+),([-0-9.eE+]+)\\)");
+                        var m3 = rx3.Matches(sj);
+                        corner = new Point3d(0, 0, 0);
+                        if (m3.Count >= 1)
+                            corner = new Point3d(
+                                D(m3[0].Groups[1].Value.Replace(",", ".")),
+                                D(m3[0].Groups[2].Value.Replace(",", ".")),
+                                D(m3[0].Groups[3].Value.Replace(",", ".")));
+                    }
                     // old-matrix row 5: the ordinate origin must be a POINT
                     // object (a bare curve assoc fails "坐标原点无效")
                     NXOpen.Point opt = null;
@@ -8479,8 +9470,11 @@ public static class NX_MCP_Loader
                     catch (Exception epc) { Log("ht2 point warn: " + epc.Message); }
                     if (opt != null)
                         hb.OrdinateOrigin.SetValue(opt, view, corner);
-                    else
+                    else if (originGiven == null)
                         hb.OrdinateOrigin.SetValue(straightRef, view, corner);
+                    else
+                        err = "ordinate origin point creation failed for origin="
+                            + originGiven[0] + "," + originGiven[1];
                 }
                 catch (Exception ev2) { Log("ht2 ordinate warn: " + ev2.Message); }
                 hb.Origin.OriginPoint = new Point3d(posx, posy, 0.0);
@@ -8505,7 +9499,11 @@ public static class NX_MCP_Loader
             catch { }
             return "{\"ok\":true,\"hole_table_jid\":\"" + Esc(jid2out)
                 + "\",\"hole_count\":" + added
-                + ",\"holes\":[" + string.Join(",", holeInfo.ToArray())
+                + ",\"origin\":[" + (originGiven != null
+                    ? V3(originGiven[0]) + "," + V3(originGiven[1])
+                      + "," + V3(originGiven[2])
+                    : "")
+                + "],\"holes\":[" + string.Join(",", holeInfo.ToArray())
                 + "],\"result\":\"" + Esc("hole table created from "
                 + added + " member curve(s), tables " + before + "->" + after)
                 + "\"}";

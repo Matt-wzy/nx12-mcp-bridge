@@ -51,6 +51,7 @@ from nx_mcp.contracts import (
     OperationResult,
     HoleTableResult,
     HoleTableHole,
+    DrawThreadResult,
     FeatureExpItem,
     FeatureExpListResult,
     FeatureExpSetResult,
@@ -651,6 +652,7 @@ CERTIFIED_TOOL_NAMES = {
     "nx_split_body",
     "nx_create_slot",
     "nx_create_hole_table",
+    "nx_draw_thread",
     "nx_list_feature_exps",
     "nx_set_feature_exp",
     "nx_create_sweep",
@@ -1382,6 +1384,9 @@ def create_certified_server(
         view: str,
         x: Annotated[float, Field(allow_inf_nan=False)],
         y: Annotated[float, Field(allow_inf_nan=False)],
+        origin_x: Annotated[float | None, Field(allow_inf_nan=False)] = None,
+        origin_y: Annotated[float | None, Field(allow_inf_nan=False)] = None,
+        origin_z: Annotated[float | None, Field(allow_inf_nan=False)] = None,
     ) -> HoleTableResult:
         """Create a hole table (孔表) from a drafting view's holes.
 
@@ -1393,18 +1398,93 @@ def create_certified_server(
         PDF). The response lists the detected holes (r/cx/cy, model
         coordinates) so the caller can sanity-check the classification.
 
+        ``origin_x/origin_y/origin_z`` (2026-11-13): the ordinate datum in
+        MODEL coordinates - the X/Y table columns are measured from this
+        point (typically a hole centre or the design datum). Omit them for
+        the legacy default: the first straight member curve's sample point
+        (usually a plate corner). The response echoes the datum used in
+        ``origin``. A view with no straight edge REQUIRES origin= (the
+        legacy default has nothing to fall back on).
+
         2026-11-12 live-pinned (§8 收口): the route reads the view's
         member curves (DraftingBodies -> DraftingCurves) and classifies
         circles by a 3-point fit of the sample coordinates embedded in
-        each curve's jid; the ordinate origin is a Point at the plate
-        corner sample. Coordinates in the table are measured from that
-        corner. Hole labels render on the view; expect CJK boxes in the
-        table headers (known §12 limitation, the X column renders fine).
+        each curve's jid. Hole labels render on the view; expect CJK boxes
+        in the table headers (known §12 limitation, the X/Y columns render
+        fine). CALL nx_update_views AFTER creating the table - the value
+        cells only render in the exported PDF once the sheet is updated
+        (live-pinned 2026-11-13; without it the table shows empty cells).
         """
         return HoleTableResult(
             **await call(
                 "nx_create_hole_table",
-                {"view": view.strip(), "x": x, "y": y},
+                {"view": view.strip(), "x": x, "y": y,
+                 "origin_x": origin_x, "origin_y": origin_y,
+                 "origin_z": origin_z},
+            )
+        )
+
+    @mcp.tool()
+    async def nx_draw_thread(
+        view: str,
+        major: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        minor: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        len: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+        from_x: Annotated[float, Field(allow_inf_nan=False)],
+        from_y: Annotated[float, Field(allow_inf_nan=False)],
+        from_z: Annotated[float, Field(allow_inf_nan=False)],
+        internal: bool = False,
+        gap: Literal["ne", "nw", "sw", "se"] = "ne",
+        chamfer: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
+    ) -> DrawThreadResult:
+        """Draw a GB/T 4459.1 thread representation (符号螺纹图纸侧伪表示).
+
+        Draws the conventional thread representation onto a drafting view
+        WITHOUT any thread feature on the model - the NX12 model-side
+        symbolic thread is dead twice over (UF SymbThreadData marshal
+        broken, GUI dialog writes no journal; 受阻项 §9), so the drawing
+        side is the only route.
+
+        External threads (default): the view must show the thread cylinder
+        EDGE-ON (a side/section view). The tool draws two thin lines at the
+        minor diameter (牙底细实线) plus one thick thread-end line at the
+        far end (螺纹终止线粗实线). Internal threads (``internal``): the
+        match diameter flips (silhouettes at the drilled minor), use a
+        section view.
+
+        End views (cylinder seen face-on) get a 3/4 thin arc at the OTHER
+        diameter instead (小径圆 3/4 细实线圆弧 for external); ``gap``
+        picks the missing quadrant (ne default).
+
+        ``major``/``minor`` are the thread diameters in model units
+        (external: silhouettes at major, lines at minor; internal: the
+        reverse). ``len`` is the thread length (model units). ``from_x/y/z``
+        is the thread START point - a point ON the cylinder axis at the
+        free end face (model coordinates); the thread extends INTO the
+        cylinder from there. ``chamfer`` insets the thin lines by that
+        model length (倒角区不画小径线 per GB/T).
+
+        2026-11-13 live-pinned (§9 J2 结论落地): the cylinder is
+        auto-identified among the view's member curves - the two end
+        circle edges (fitted from jid sample points) define the axis
+        (pair route); a single end circle plus a silhouette anchor point
+        (distance = major/2 from the axis) covers stacked shafts whose
+        shoulder circle extracts point-less (single route). Face-on
+        circles never trigger the side representation and vice versa.
+        The model->sheet mapping is verified at runtime against the view
+        border; the response echoes ``mapping`` and ``scale`` (the TRUE
+        view scale from UF_DRAW_ask_view_scale - the .NET view.Scale
+        property lies on NX12 builder views). The drawn curves are plain
+        sheet curves: ``tags`` lists them for nx_delete_drawing_object,
+        and they survive save/reopen. The thread does NOT move with the
+        view (same limitation as nx_draw_line)."""
+        return DrawThreadResult(
+            **await call(
+                "nx_draw_thread",
+                {"view": view.strip(), "major": major, "minor": minor,
+                 "len": len, "from_x": from_x, "from_y": from_y,
+                 "from_z": from_z, "internal": internal, "gap": gap,
+                 "chamfer": chamfer if chamfer is not None else 0.0},
             )
         )
 

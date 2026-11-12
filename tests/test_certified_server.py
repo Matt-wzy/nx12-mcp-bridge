@@ -800,11 +800,116 @@ async def test_create_hole_table_passes_view_and_position():
 
     assert result.is_error is False
     assert bridge.calls == [
-        ("nx_create_hole_table", {"view": "Top@1", "x": 90.0, "y": 30.0})
+        ("nx_create_hole_table", {"view": "Top@1", "x": 90.0, "y": 30.0,
+                                  "origin_x": None, "origin_y": None,
+                                  "origin_z": None})
     ]
     sc = result.structured_content
     assert sc["hole_count"] == 3
     assert sc["holes"][2]["cx"] == -40.0
+
+
+@pytest.mark.asyncio
+async def test_create_hole_table_passes_origin_datum():
+    # 2026-11-13 第二十一班: origin= ordinate datum (model coordinates)
+    resp = _holetable_bridge_response()
+    resp["origin"] = [30.0, 20.0, 0.0]
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_hole_table",
+            {"view": "Top@1", "x": 60.0, "y": 30.0,
+             "origin_x": 30.0, "origin_y": 20.0, "origin_z": 0.0},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls[0][1]["origin_x"] == 30.0
+    sc = result.structured_content
+    assert sc["origin"] == [30.0, 20.0, 0.0]
+
+
+# ---- thread representation (2026-11-13 第二十一班 §9 J2 落地) ----------------
+
+
+def _draw_thread_bridge_response() -> dict:
+    return {
+        "status": "success",
+        "kind": "side",
+        "internal": False,
+        "scale": 1.0,
+        "mapping": "Anchor|M",
+        "match_dia": 10.0,
+        "tags": [44397, 44398, 44399],
+        "message": "thread representation (side view) drawn on ORTHO@2",
+    }
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_maps_fields():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls == [(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "internal": False,
+         "gap": "ne", "chamfer": 0.0},
+    )]
+    sc = result.structured_content
+    assert sc["kind"] == "side"
+    assert sc["mapping"] == "Anchor|M"
+    assert sc["tags"] == [44397, 44398, 44399]
+    assert sc["match_dia"] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_end_kind_and_defaults():
+    resp = _draw_thread_bridge_response()
+    resp["kind"] = "end"
+    resp["tags"] = [44400]
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "Top@1", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "internal": True, "gap": "nw", "chamfer": 1.5},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["internal"] is True
+    assert params["gap"] == "nw"
+    assert params["chamfer"] == 1.5
+    assert result.structured_content["kind"] == "end"
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_minor_ge_major():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 0.0, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0},
+        )
+
+    assert result.is_error
+    assert bridge.calls == []
 
 
 # ---- feature expression tools (2026-11-12 第十九班) --------------------------

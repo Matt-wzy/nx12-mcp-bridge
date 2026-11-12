@@ -851,10 +851,30 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     # 见 certified.py 注释与受阻项调研记录）
     if method == "nx_create_hole_table":
         # §8 收口（2026-11-12 第二十班）：view 成员曲线路线——视图内孔圆
-        # 由 DraftingBodies->DraftingCurves 枚举 + jid 三点拟合自动分类
-        return "nx_create_hole_table %s %s %s" % (
+        # 由 DraftingBodies->DraftingCurves 枚举 + jid 三点拟合自动分类；
+        # origin=（2026-11-13 第二十一班）：模型坐标基准点（X/Y 列从它量起）
+        cmd = "nx_create_hole_table %s %s %s" % (
             str(params["view"]).strip(),
             _fmt(params["x"]), _fmt(params["y"]))
+        if params.get("origin_x") is not None:
+            cmd += " origin=%s,%s,%s" % (
+                _fmt(params["origin_x"]), _fmt(params.get("origin_y", 0.0)),
+                _fmt(params.get("origin_z", 0.0)))
+        return cmd
+    if method == "nx_draw_thread":
+        # §9 J2 结论落地（2026-11-13 第二十一班）：GB/T 4459.1 图纸侧伪表示
+        cmd = "nx_draw_thread %s major=%s minor=%s len=%s from=%s,%s,%s" % (
+            str(params["view"]).strip(),
+            _fmt(params["major"]), _fmt(params["minor"]), _fmt(params["len"]),
+            _fmt(params["from_x"]), _fmt(params["from_y"]),
+            _fmt(params["from_z"]))
+        if params.get("internal"):
+            cmd += " internal"
+        if params.get("gap") and str(params["gap"]) != "ne":
+            cmd += " gap=" + str(params["gap"]).strip()
+        if params.get("chamfer"):
+            cmd += " chamfer=" + _fmt(params["chamfer"])
+        return cmd
     if method == "nx_list_feature_exps":
         return "nx_list_feature_exps %s" % str(params["feature"]).strip()
     if method == "nx_set_feature_exp":
@@ -1611,11 +1631,50 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
                               "cy": float(h.get("cy", 0.0))})
             except (TypeError, ValueError):
                 continue
+        origin = []
+        for v in resp.get("origin") or []:
+            try:
+                origin.append(float(v))
+            except (TypeError, ValueError):
+                continue
         return {
             "status": "success",
             "hole_table_jid": str(resp.get("hole_table_jid", "")),
             "hole_count": int(resp.get("hole_count", len(holes))),
             "holes": holes,
+            "origin": origin,
+            "message": msg,
+        }
+    if method == "nx_draw_thread":
+        tags = []
+        for t in resp.get("tags") or []:
+            try:
+                tags.append(int(t))
+            except (TypeError, ValueError):
+                continue
+
+        def _pt(key):
+            v = resp.get(key)
+            if not isinstance(v, list) or len(v) < 2:
+                return None
+            try:
+                return [float(v[0]), float(v[1])]
+            except (TypeError, ValueError):
+                return None
+
+        return {
+            "status": "success",
+            "kind": str(resp.get("kind", "side")),
+            "internal": bool(resp.get("internal", False)),
+            "scale": float(resp.get("scale", 1.0)),
+            "mapping": str(resp.get("mapping", "")),
+            "match_dia": float(resp.get("match_dia", 0.0)),
+            "tags": tags,
+            "start": _pt("start"),
+            "end": _pt("end"),
+            "center": _pt("center"),
+            "radius": (float(resp["radius"])
+                       if isinstance(resp.get("radius"), (int, float)) else None),
             "message": msg,
         }
     if method == "nx_list_feature_exps":
