@@ -864,7 +864,8 @@ async def test_draw_thread_maps_fields():
         {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
          "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "internal": False,
          "gap": "ne", "chamfer": 0.0, "taper": None, "blind": False,
-         "drill": None, "label": None, "lx": None, "ly": None, "lfont": None},
+         "drill": None, "label": None, "lx": None, "ly": None,
+         "lfont": None, "llead": False},
     )]
     sc = result.structured_content
     assert sc["kind"] == "side"
@@ -1113,6 +1114,54 @@ async def test_draw_thread_match_route_maps_fields():
     assert sc["taper"] == 0.0625
     assert sc["od_end"] == 10.5
     assert sc["md_end"] == 12.0
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_llead_maps_fields():
+    # 2026-11-13 第二十四班: llead= 指引线（钉终止线）+ leader_mid 回显
+    resp = _draw_thread_bridge_response()
+    resp.update({
+        "label": "Rc1/2",
+        "label_pos": [150.0, 80.0],
+        "note_tag": 49746,
+        "note_jid": "NOTE/1",
+        "leader_mid": [150.0, 70.0],
+    })
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "label": "Rc1/2", "lx": 150.0, "ly": 80.0, "llead": True},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["llead"] is True
+    assert params["label"] == "Rc1/2"
+    sc = result.structured_content
+    assert sc["leader_mid"] == [150.0, 70.0]
+    assert sc["note_tag"] == 49746
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_llead_without_label():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "llead": True},
+        )
+
+    assert result.is_error
+    assert "llead" in result.content[0].text
+    assert bridge.calls == []
 
 
 @pytest.mark.asyncio

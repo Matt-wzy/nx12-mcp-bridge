@@ -732,6 +732,8 @@ public static class NX_MCP_Loader
                 return ProbeViewCurves(parts);
             case "nx_probe_viewmap":
                 return ProbeViewMap(parts);
+            case "nx_probe_leader":
+                return ProbeLeader(parts);
             case "nx_draw_thread":
                 return DrawThreadCmd(parts);
             case "nx_probe_holetable2":
@@ -1643,12 +1645,20 @@ public static class NX_MCP_Loader
         public string Body = "";
         public string Edge = "";
         public string Side = "";
+        // lt=<tag> (2026-11-13 shift 24): pin the leader to a SHEET CURVE
+        // by tag (nx_draw_line / nx_draw_thread rep output) instead of a
+        // model edge - the thread designation label points at the drawn
+        // thread-end line, which has no model edge of its own.
+        public string Lt = "";
+        // Sheet-coordinate midpoint of the lt= curve, echoed by callers
+        // that surface leader_mid in their response.
+        public double[] LeaderMid = null;
         // Optional lettering font name for the note text (font=<name>, e.g.
         // font=chinesef). NX fonts are integer IDs; resolved by name below.
         public string Font = "";
         public bool AnySet
         {
-            get { return View.Length > 0 || Body.Length > 0 || Edge.Length > 0 || Side.Length > 0; }
+            get { return View.Length > 0 || Body.Length > 0 || Edge.Length > 0 || Side.Length > 0 || Lt.Length > 0; }
         }
         public bool Complete
         {
@@ -1656,7 +1666,7 @@ public static class NX_MCP_Loader
         }
     }
 
-    // Scans tokens from index i while they look like lv=/lb=/le=/side=/font=;
+    // Scans tokens from index i while they look like lv=/lb=/le=/lt=/side=/font=;
     // returns the index of the first token that is not an option.
     private static int ParseLeaderOpts(string[] parts, int i, LeaderOpts o)
     {
@@ -1666,11 +1676,31 @@ public static class NX_MCP_Loader
             if (t.StartsWith("lv=", StringComparison.OrdinalIgnoreCase)) { o.View = t.Substring(3).Trim(); i++; }
             else if (t.StartsWith("lb=", StringComparison.OrdinalIgnoreCase)) { o.Body = t.Substring(3).Trim(); i++; }
             else if (t.StartsWith("le=", StringComparison.OrdinalIgnoreCase)) { o.Edge = t.Substring(3).Trim(); i++; }
+            else if (t.StartsWith("lt=", StringComparison.OrdinalIgnoreCase)) { o.Lt = t.Substring(3).Trim(); i++; }
             else if (t.StartsWith("side=", StringComparison.OrdinalIgnoreCase)) { o.Side = t.Substring(5).Trim().ToLowerInvariant(); i++; }
             else if (t.StartsWith("font=", StringComparison.OrdinalIgnoreCase)) { o.Font = t.Substring(5).Trim(); i++; }
             else break;
         }
         return i;
+    }
+
+    // Sheet-coordinate midpoint of a UF line curve (nx_draw_line /
+    // nx_draw_thread rep output). Returns null when the tag is not a line.
+    private static double[] SheetCurveMidpoint(Tag t)
+    {
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            NXOpen.UF.UFCurve.Line rb = new NXOpen.UF.UFCurve.Line();
+            uf.Curve.AskLineData(t, out rb);
+            if (rb.start_point == null || rb.end_point == null
+                || rb.start_point.Length < 3 || rb.end_point.Length < 3)
+                return null;
+            return new double[] {
+                (rb.start_point[0] + rb.end_point[0]) / 2.0,
+                (rb.start_point[1] + rb.end_point[1]) / 2.0, 0.0 };
+        }
+        catch { return null; }
     }
 
     // Character-font lookup by name. NX lettering fonts are integer IDs
@@ -1704,6 +1734,44 @@ public static class NX_MCP_Loader
     private static string AttachLeader(LeaderOpts o, NXOpen.Annotations.LeaderBuilder lb)
     {
         if (!o.AnySet) return null;
+        if (o.Lt.Length > 0)
+        {
+            // lt=<tag>: pin to a SHEET curve. Live-probed 2026-11-13
+            // (nx_probe_leader, work/probe_leader_20261113.py): the variant
+            // that lands the arrow ON the curve is SetValue(curve, null,
+            // sheetPoint) - passing the parent view makes NX reinterpret
+            // the point as MODEL coordinates and the arrow flies off.
+            if (o.View.Length > 0 || o.Body.Length > 0 || o.Edge.Length > 0)
+                return "lt= (sheet curve tag) is mutually exclusive with"
+                    + " lv/lb/le (model edge leader)";
+            int ltVal;
+            if (!int.TryParse(o.Lt, NumberStyles.Integer, CultureInfo.InvariantCulture, out ltVal)
+                || ltVal <= 0)
+                return "lt= is not a tag number: '" + o.Lt + "'";
+            NXOpen.TaggedObject raw = NXOpen.Utilities.NXObjectManager.Get((Tag)ltVal);
+            NXOpen.DisplayableObject disp = raw as NXOpen.DisplayableObject;
+            if (disp == null)
+                return "lt= tag " + ltVal + " is not a displayable object ("
+                    + (raw != null ? raw.GetType().Name : "null")
+                    + " - stale session tag?)";
+            double[] mid = SheetCurveMidpoint((Tag)ltVal);
+            if (mid == null)
+                return "lt= tag " + ltVal + " is not a sheet line (only line"
+                    + " curves are supported for lt= leaders; arcs need"
+                    + " AskArcData anchoring - probe first)";
+            try
+            {
+                NXOpen.Annotations.LeaderData ld = _part.Annotations.CreateLeaderData();
+                ld.Leader.SetValue(disp, null, new Point3d(mid[0], mid[1], mid[2]));
+                ld.Arrowhead = NXOpen.Annotations.LeaderData.ArrowheadType.FilledArrow;
+                ld.TerminatorType = NXOpen.Annotations.LeaderData.LeaderType.Plain;
+                ld.StubSide = NXOpen.Annotations.LeaderSide.Inferred;
+                lb.Leaders.Append(ld);
+                o.LeaderMid = mid;
+                return null;
+            }
+            catch (Exception ex) { return "attach sheet-curve leader failed: " + ex.Message; }
+        }
         if (!o.Complete)
             return "leader needs lv=<view_id> lb=<body_id> le=<edge_index> together"
                 + " (got lv='" + o.View + "' lb='" + o.Body + "' le='" + o.Edge + "')";
@@ -8419,6 +8487,101 @@ public static class NX_MCP_Loader
         return list;
     }
 
+    // nx_probe_leader <note_x> <note_y> <view_id> <curve_tag> [view|null]
+    // (2026-11-13 shift 24, diagnostic, not exposed to MCP) - can a NOTE
+    // LEADER attach to a SHEET CURVE (the drawn thread rep lines, nx_draw_line
+    // output)? The existing leader recipe (nx_create_note lv/lb/le) attaches
+    // to MODEL edges via ld.Leader.SetValue(edge, view, modelPoint); the
+    // thread rep target is a sheet curve whose geometry lives in SHEET
+    // coordinates. Two variants probed: SetValue(curve, parentView, mid) and
+    // SetValue(curve, null, mid); the note is committed either way so the
+    // PDF shows whether the leader + arrowhead actually render.
+    private static string ProbeLeader(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 5)
+            return ErrJson("usage: nx_probe_leader <note_x> <note_y>"
+                + " <view_id> <curve_tag> [view|null]");
+        try
+        {
+            double nx = D(parts[1]), ny = D(parts[2]);
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewAnySheet(parts[3], out sheet);
+            int curveTagVal;
+            if (!int.TryParse(parts[4].Trim(), out curveTagVal) || curveTagVal <= 0)
+                return ErrJson("curve tag is not a number: '" + parts[4] + "'");
+            Tag curveTag = (Tag)curveTagVal;
+            string variant = parts.Length > 5 ? parts[5].Trim() : "view";
+            NXOpen.TaggedObject coRaw = NXOpen.Utilities.NXObjectManager.Get(curveTag);
+            NXOpen.DisplayableObject co = coRaw as NXOpen.DisplayableObject;
+            if (co == null)
+                return ErrJson("tag " + parts[4] + " is not a displayable"
+                    + " object (" + (coRaw != null ? coRaw.GetType().Name : "null")
+                    + ")");
+            if (co == null)
+                return ErrJson("no object for tag " + parts[4]
+                    + " (stale session tag?)");
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            double[] mid = new double[] { 0.0, 0.0, 0.0 };
+            try
+            {
+                NXOpen.UF.UFCurve.Line rb = new NXOpen.UF.UFCurve.Line();
+                uf.Curve.AskLineData(curveTag, out rb);
+                mid = new double[] {
+                    (rb.start_point[0] + rb.end_point[0]) / 2.0,
+                    (rb.start_point[1] + rb.end_point[1]) / 2.0, 0.0 };
+            }
+            catch (Exception el)
+            {
+                return ErrJson("curve tag is not a sheet line (ask line data"
+                    + " failed: " + el.Message + ")");
+            }
+            NXOpen.Annotations.LeaderData ld = _part.Annotations.CreateLeaderData();
+            try
+            {
+                if (variant == "null")
+                    ld.Leader.SetValue(co, null,
+                        new Point3d(mid[0], mid[1], mid[2]));
+                else
+                    ld.Leader.SetValue(co, view,
+                        new Point3d(mid[0], mid[1], mid[2]));
+            }
+            catch (Exception ev)
+            {
+                return ErrJson("LeaderData.Leader.SetValue(" + variant
+                    + " view) rejected the sheet curve " + parts[4] + ": "
+                    + ev.Message);
+            }
+            ld.Arrowhead = NXOpen.Annotations.LeaderData.ArrowheadType.FilledArrow;
+            ld.TerminatorType = NXOpen.Annotations.LeaderData.LeaderType.Plain;
+            ld.StubSide = NXOpen.Annotations.LeaderSide.Inferred;
+            NXOpen.Annotations.DraftingNoteBuilder nb =
+                _part.Annotations.CreateDraftingNoteBuilder(null);
+            try
+            {
+                nb.Text.TextBlock.SetText(new string[] { "LEADER_PROBE" });
+                nb.Origin.OriginPoint = new Point3d(nx, ny, 0.0);
+                nb.Origin.Anchor =
+                    NXOpen.Annotations.OriginBuilder.AlignmentPosition.TopLeft;
+                nb.Leader.Leaders.Append(ld);
+                NXObject annObj = nb.Commit();
+                string jid = "";
+                try { jid = annObj.JournalIdentifier ?? ""; } catch { }
+                return "{\"ok\":true,\"note_tag\":" + annObj.Tag
+                    + ",\"note_jid\":\"" + Esc(jid)
+                    + "\",\"leader_mid\":[" + V3(mid[0]) + "," + V3(mid[1])
+                    + "],\"variant\":\"" + Esc(variant)
+                    + "\",\"result\":\"probe note with sheet-curve leader"
+                    + " committed\"}";
+            }
+            finally { try { nb.Destroy(); } catch { } }
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_leader failed: " + e.Message);
+        }
+    }
+
     // nx_probe_viewmap <view_id>  (2026-11-13 shift 21, diagnostic, not
     // exposed to MCP) - dump the DraftingView projection primitives (Scale /
     // Matrix / Origin / AbsoluteOrigin / DrawingReferencePoint) plus, per
@@ -8815,11 +8978,11 @@ public static class NX_MCP_Loader
     private static string DrawThreadCmd(string[] parts)
     {
         if (_part == null) return ErrJson("no active part");
-        if (parts.Length < 2)
-            return ErrJson("usage: nx_draw_thread <view> major=<d> minor=<d>"
-                + " len=<L> from=x,y,z [internal] [gap=ne|nw|se|sw] [chamfer=<c>]"
-                + " [taper=<r|1:16>] [blind=1 drill=<L>]"
-                + " [label=<text> lx=<x> ly=<y> [lfont=<font>]]");
+            if (parts.Length < 2)
+                return ErrJson("usage: nx_draw_thread <view> major=<d> minor=<d>"
+                    + " len=<L> from=x,y,z [internal] [gap=ne|nw|se|sw] [chamfer=<c>]"
+                    + " [taper=<r|1:16>] [blind=1 drill=<D>]"
+                    + " [label=<text> lx=<x> ly=<y> [lfont=<font>] [llead=1]]");
         try
         {
             if (_session == null) _session = Session.GetSession();
@@ -8843,6 +9006,7 @@ public static class NX_MCP_Loader
             double drill = -1.0, lx = double.NaN, ly = double.NaN;
             double taper = 0.0;
             bool taperGiven = false;
+            bool llead = false;
             double[] from = null;
             bool internal_ = false;
             bool blind = false;
@@ -8886,6 +9050,8 @@ public static class NX_MCP_Loader
                     label = t.Substring(6).Trim();
                 else if (t.StartsWith("lfont=", StringComparison.OrdinalIgnoreCase))
                     lfont = t.Substring(6).Trim();
+                else if (t.StartsWith("llead=", StringComparison.OrdinalIgnoreCase))
+                    llead = (t.Substring(6) != "0");
                 else if (t.StartsWith("lx=", StringComparison.OrdinalIgnoreCase))
                     lx = D(t.Substring(3));
                 else if (t.StartsWith("ly=", StringComparison.OrdinalIgnoreCase))
@@ -8956,6 +9122,10 @@ public static class NX_MCP_Loader
             if (label != null && (double.IsNaN(lx) || double.IsNaN(ly)))
                 return ErrJson("label= requires lx= and ly= (sheet coordinates"
                     + " where the label note lands)");
+            if (llead && label == null)
+                return ErrJson("llead= requires label= (it pins the label"
+                    + " note's leader to the thread-end line drawn by this"
+                    + " rep)");
             if (label == null && (!double.IsNaN(lx) || !double.IsNaN(ly)))
                 return ErrJson("lx=/ly= require label= (they place the label"
                     + " note)");
@@ -9455,6 +9625,27 @@ public static class NX_MCP_Loader
                             else
                                 nb.Style.LetteringStyle.GeneralTextFont = fid;
                         }
+                        double[] lmid = null;
+                        if (err == null && llead)
+                        {
+                            // 规格标注指引线（2026-11-13 第二十四班，探针
+                            // nx_probe_leader 钉死语义）：钉到终止线
+                            // （side 表示第三条线，created[2]）——null 视图
+                            // + 图纸坐标中点，箭头才落在曲线上。
+                            if (kind != "side" || created.Count < 3)
+                                err = "llead= needs the side representation"
+                                    + " (the leader pins to the thread-end"
+                                    + " line; the end view has no end line)";
+                            else
+                            {
+                                LeaderOpts lo = new LeaderOpts();
+                                lo.Lt = ((int)created[2]).ToString();
+                                err = AttachLeader(lo, nb.Leader);
+                                if (err != null)
+                                    err = "thread label leader failed: " + err;
+                                lmid = lo.LeaderMid;
+                            }
+                        }
                         if (err == null)
                         {
                             string[] llines = label.Split('|');
@@ -9472,7 +9663,11 @@ public static class NX_MCP_Loader
                               .Append(",\"note_jid\":\"").Append(Esc(njid))
                               .Append("\",\"label\":\"").Append(Esc(label))
                               .Append("\",\"label_pos\":[").Append(V3(lx))
-                              .Append(',').Append(V3(ly)).Append("],");
+                              .Append(',').Append(V3(ly)).Append("],")
+                              .Append(lmid != null
+                                  ? "\"leader_mid\":[" + V3(lmid[0]) + ','
+                                    + V3(lmid[1]) + "],"
+                                  : "");
                         }
                     }
                     finally { try { nb.Destroy(); } catch { } }

@@ -754,7 +754,11 @@ class DrawThreadResult(BaseModel):
     silhouette anchors at major/2, cylindrical blank) or ``cone-sil``
     (anchors on a TRUE conical blank R/Rc, station inverted from the
     radius via tS = (md - 2*perp)/taper and cross-checked against the
-    axis projection). Empty for the end representation."""
+    axis projection). Empty for the end representation.
+
+    ``leader_mid`` (2026-11-13 第二十四班): sheet point where the label
+    note's leader arrow landed on the thread-end line when ``llead``
+    was requested (None otherwise)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -779,6 +783,7 @@ class DrawThreadResult(BaseModel):
     note_jid: str = ""
     label: str = ""
     label_pos: list[float] = Field(default_factory=list)
+    leader_mid: list[float] | None = None
     message: str = ""
 
 

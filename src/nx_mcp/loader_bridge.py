@@ -51,14 +51,21 @@ def _leader_tokens(params: dict[str, Any]) -> str:
 
     Loader-side tokens (must sit right after the fixed positional args and
     before any free text): lv=<view_id> lb=<body_id> le=<edge_index>
-    [side=left|right]. All three of lv/lb/le must be given together or the
-    loader rejects the command; side is optional. note_font=<name> is a
-    note-only option (CJK lettering font, e.g. chinesef).
+    [side=left|right] for a MODEL edge leader, or lt=<tag> for a SHEET
+    curve leader (2026-11-13 第二十四班: nx_draw_line / nx_draw_thread
+    output - the arrow lands on the line midpoint via a null-view
+    SetValue with sheet coordinates; live-probed convention). The two
+    families are mutually exclusive; side is optional. note_font=<name>
+    is a note-only option (CJK lettering font, e.g. chinesef).
     """
     lv = str(params.get("leader_view_id", "") or "").strip()
     lb = str(params.get("leader_body_id", "") or "").strip()
     le = params.get("leader_edge_index", None)
+    lt = params.get("leader_curve_tag", None)
     tokens = ""
+    if lt is not None and int(lt) > 0:
+        tokens += " lt=" + str(int(lt))
+        return tokens
     if lv:
         tokens += " lv=" + lv
     if lb:
@@ -887,6 +894,9 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
                     + " lx=" + _fmt(params["lx"]) + " ly=" + _fmt(params["ly"]))
             if params.get("lfont"):
                 cmd += " lfont=" + str(params["lfont"]).strip()
+            # 规格标注指引线（2026-11-13 第二十四班）：钉终止线
+            if params.get("llead"):
+                cmd += " llead=1"
         return cmd
     if method == "nx_list_feature_exps":
         return "nx_list_feature_exps %s" % str(params["feature"]).strip()
@@ -1704,6 +1714,7 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "note_jid": str(resp.get("note_jid", "")),
             "label": str(resp.get("label", "")),
             "label_pos": _pt("label_pos") or [],
+            "leader_mid": _pt("leader_mid"),
             "message": msg,
         }
     if method == "nx_list_feature_exps":

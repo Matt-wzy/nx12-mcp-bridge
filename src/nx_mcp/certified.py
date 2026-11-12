@@ -1443,6 +1443,7 @@ def create_certified_server(
         lx: Annotated[float | None, Field(allow_inf_nan=False)] = None,
         ly: Annotated[float | None, Field(allow_inf_nan=False)] = None,
         lfont: Annotated[str | None, Field(min_length=1, max_length=60)] = None,
+        llead: bool = False,
     ) -> DrawThreadResult:
         """Draw a GB/T 4459.1 thread representation (符号螺纹图纸侧伪表示).
 
@@ -1508,11 +1509,16 @@ def create_certified_server(
         (sheet coords) creates a plain note at that point once the
         representation succeeds (single token, '|' = line break;
         ``lfont=`` for CJK, e.g. chinesef - the same font machinery as
-        nx_create_note). No leader is drawn: attach one afterwards with
-        nx_create_note lv/lb/le against the hole edge if needed. The
-        note comes back as ``note_tag``/``note_jid`` in the response
-        (not deletable via nx_delete_drawing_object - same as
-        nx_create_note notes).
+        nx_create_note). ``llead=True`` (2026-11-13 第二十四班) pins the
+        note's leader to the thread-END line the rep just drew (side rep
+        only - the end view has no end line): the response carries
+        ``leader_mid``, the sheet point the arrow landed on. The leader
+        semantics were live-probed (nx_probe_leader): a sheet curve
+        leader needs SetValue(curve, NULL view, sheet-coords point) -
+        passing the parent view makes NX reinterpret the point as model
+        coordinates and the arrow flies off. The note comes back as
+        ``note_tag``/``note_jid`` in the response (not deletable via
+        nx_delete_drawing_object - same as nx_create_note notes).
 
         2026-11-13 live-pinned (§9 J2 结论落地): the cylinder is
         auto-identified among the view's member curves - the two end
@@ -1581,6 +1587,13 @@ def create_certified_server(
                     "NX_BAD_THREAD_PARAMS",
                     "lx=/ly= require label= (they place the label note)",
                 ).as_dict(), ensure_ascii=False))
+        if llead and label is None:
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "llead= requires label= (it pins the label note's"
+                    " leader to the thread-end line drawn by this rep)",
+                ).as_dict(), ensure_ascii=False))
         return DrawThreadResult(
             **await call(
                 "nx_draw_thread",
@@ -1590,7 +1603,7 @@ def create_certified_server(
                  "chamfer": chamfer if chamfer is not None else 0.0,
                  "taper": taper,
                  "blind": blind, "drill": drill, "label": label,
-                 "lx": lx, "ly": ly, "lfont": lfont},
+                 "lx": lx, "ly": ly, "lfont": lfont, "llead": llead},
             )
         )
 
@@ -3337,6 +3350,7 @@ def create_certified_server(
         leader_view_id: str = "",
         leader_body_id: str = "",
         leader_edge_index: int = -1,
+        leader_curve_tag: int = 0,
         leader_side: Literal["", "left", "right"] = "",
         note_font: str = "",
     ) -> OperationResult:
@@ -3350,14 +3364,24 @@ def create_certified_server(
         FangSong-style CJK font, auto-added to the part font table on demand)
         whenever text contains CJK characters.
 
-        Optional leader line (工序图指向加工面的说明文字): pass leader_view_id
-        (from nx_list_drafting_views), leader_body_id and leader_edge_index
-        (from nx_list_edges) together - the leader runs from the text to a
-        filled arrow on that edge's midpoint inside the view (the annotation
-        becomes a NX "label"). leader_side selects which side of the text the
-        stub leaves from (default: inferred).
+        Optional leader line, two families (mutually exclusive):
+        (a) model edge - pass leader_view_id (from nx_list_drafting_views),
+        leader_body_id and leader_edge_index (from nx_list_edges) together -
+        the leader runs from the text to a filled arrow on that edge's
+        midpoint inside the view (the annotation becomes a NX "label");
+        (b) sheet curve (2026-11-13 第二十四班) - pass leader_curve_tag =
+        the tag of a drawn sheet line (nx_draw_line / the nx_draw_thread
+        rep tags) and the arrow lands on that line's midpoint. Live-probed
+        convention: a sheet-curve leader goes through a NULL-view SetValue
+        with sheet coordinates - the parent view makes NX reinterpret the
+        point as model coordinates and the arrow flies off. Lines only
+        (arcs need AskArcData anchoring - probe first). leader_side
+        selects which side of the text the stub leaves from (default:
+        inferred) in either family.
         """
         params: dict[str, Any] = {"text": text, "pos_x": pos_x, "pos_y": pos_y}
+        if leader_curve_tag > 0:
+            params["leader_curve_tag"] = int(leader_curve_tag)
         if leader_view_id:
             params["leader_view_id"] = leader_view_id
         if leader_body_id:

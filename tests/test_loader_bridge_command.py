@@ -395,6 +395,32 @@ def test_note_leader_wire_format():
         },
     )
     assert cmd2 == "nx_create_note 1 2 lv=FRONT lb=B le=0 side=left 留磨量 0.3"
+    # 2026-11-13 第二十四班: sheet-curve leader lt= (leader_curve_tag) -
+    # pin to a drawn sheet line (nx_draw_line / thread rep output)
+    cmd3 = _command(
+        "nx_create_note",
+        {
+            "text": "Rc1/2",
+            "pos_x": 150.0,
+            "pos_y": 80.0,
+            "leader_curve_tag": 44340,
+        },
+    )
+    assert cmd3 == "nx_create_note 150 80 lt=44340 Rc1/2"
+    # lt= 与 lv/lb/le 互斥：lt= 优先（loader 端同款守卫兜底）
+    cmd4 = _command(
+        "nx_create_note",
+        {
+            "text": "Rc1/2",
+            "pos_x": 150.0,
+            "pos_y": 80.0,
+            "leader_curve_tag": 44340,
+            "leader_view_id": "TOP",
+            "leader_body_id": "B",
+            "leader_edge_index": 1,
+        },
+    )
+    assert cmd4 == "nx_create_note 150 80 lt=44340 Rc1/2"
     # note-only CJK font option rides in the same option block
     cmd3 = _command(
         "nx_create_note",
@@ -2100,6 +2126,20 @@ def test_adapt_draw_thread_taper():
     DrawThreadResult(**adapted)
 
 
+def test_draw_thread_wire_format_llead():
+    # 2026-11-13 第二十四班: llead= 规格标注指引线（钉终止线）
+    assert _command(
+        "nx_draw_thread",
+        {"view": "ORTHO@2", "major": 10.0, "minor": 8.5, "len": 24.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+         "internal": False, "gap": "ne", "chamfer": 0.0, "taper": 0.0625,
+         "blind": False, "drill": None,
+         "label": "Rc1/2", "lx": 150.0, "ly": 80.0, "lfont": None,
+         "llead": True},
+    ) == ("nx_draw_thread ORTHO@2 major=10 minor=8.5 len=24 from=0,0,80"
+          " taper=0.0625 label=Rc1/2 lx=150 ly=80 llead=1")
+
+
 def test_adapt_draw_thread_match_route():
     # 2026-11-13 第二十四班: match_route 回显（锥度感知匹配路线指纹）
     from nx_mcp.contracts import DrawThreadResult
@@ -2127,7 +2167,15 @@ def test_adapt_draw_thread_match_route():
         },
     )
     assert adapted["match_route"] == "cone-sil"
+    assert adapted["leader_mid"] is None
     DrawThreadResult(**adapted)
+
+    # leader_mid 透传（llead= 指引线箭头落点）
+    resp = dict(adapted)
+    resp["leader_mid"] = [150.0, 70.0]
+    adapted3 = _adapt("nx_draw_thread", {}, resp)
+    assert adapted3["leader_mid"] == [150.0, 70.0]
+    DrawThreadResult(**adapted3)
 
     # 管道响应缺 match_route（旧 DLL）→ 空串兜底
     adapted2 = _adapt(
