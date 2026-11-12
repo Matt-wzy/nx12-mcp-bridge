@@ -733,7 +733,13 @@ class DrawThreadResult(BaseModel):
     model->sheet mapping convention; ``tags`` are the created sheet-curve
     tags (deletable via nx_delete_drawing_object). Geometry echo, sheet
     coordinates: side rep carries ``start``/``end`` (thread axis segment);
-    end rep carries ``center``/``radius`` of the 3/4 arc."""
+    end rep carries ``center``/``radius`` of the 3/4 arc.
+
+    Blind-hole extras (2026-11-13 第二十二班): ``blind``/``drill`` echo the
+    blind internal-thread drill representation (drill = total drill depth in
+    model units, None when not blind). Label extras: ``note_tag``/
+    ``note_jid``/``label``/``label_pos`` echo the thread designation note
+    when ``label`` was requested (sheet coordinates)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -748,6 +754,12 @@ class DrawThreadResult(BaseModel):
     end: list[float] | None = None
     center: list[float] | None = None
     radius: float | None = None
+    blind: bool = False
+    drill: float | None = None
+    note_tag: int | None = None
+    note_jid: str = ""
+    label: str = ""
+    label_pos: list[float] = Field(default_factory=list)
     message: str = ""
 
 

@@ -1436,6 +1436,12 @@ def create_certified_server(
         internal: bool = False,
         gap: Literal["ne", "nw", "sw", "se"] = "ne",
         chamfer: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
+        blind: bool = False,
+        drill: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+        label: Annotated[str | None, Field(min_length=1, max_length=120)] = None,
+        lx: Annotated[float | None, Field(allow_inf_nan=False)] = None,
+        ly: Annotated[float | None, Field(allow_inf_nan=False)] = None,
+        lfont: Annotated[str | None, Field(min_length=1, max_length=60)] = None,
     ) -> DrawThreadResult:
         """Draw a GB/T 4459.1 thread representation (符号螺纹图纸侧伪表示).
 
@@ -1464,6 +1470,27 @@ def create_certified_server(
         cylinder from there. ``chamfer`` insets the thin lines by that
         model length (倒角区不画小径线 per GB/T).
 
+        Blind internal threads (盲孔内螺纹, 2026-11-13 第二十二班):
+        ``blind=True`` (internal only) draws the untapped drill-hole
+        continuation below the thread-end line plus the 120° drill-point
+        cone (thick lines - real surfaces), ending at ``drill`` = total
+        drill depth measured from ``from`` along the axis (default
+        len + 0.5*major, the tapping-allowance rule of thumb); the cone
+        tip lands minor/2/tan(60°) beyond drill. Requires the SIDE
+        representation (section view) - the end view shows no drill
+        bottom. Best when the modeled hole matches drill=; deeper drill
+        lines crossing hatched material are the caller's choice.
+
+        Thread designation label (螺纹规格标注): ``label`` + ``lx``/``ly``
+        (sheet coords) creates a plain note at that point once the
+        representation succeeds (single token, '|' = line break;
+        ``lfont=`` for CJK, e.g. chinesef - the same font machinery as
+        nx_create_note). No leader is drawn: attach one afterwards with
+        nx_create_note lv/lb/le against the hole edge if needed. The
+        note comes back as ``note_tag``/``note_jid`` in the response
+        (not deletable via nx_delete_drawing_object - same as
+        nx_create_note notes).
+
         2026-11-13 live-pinned (§9 J2 结论落地): the cylinder is
         auto-identified among the view's member curves - the two end
         circle edges (fitted from jid sample points) define the axis
@@ -1478,13 +1505,50 @@ def create_certified_server(
         sheet curves: ``tags`` lists them for nx_delete_drawing_object,
         and they survive save/reopen. The thread does NOT move with the
         view (same limitation as nx_draw_line)."""
+        if blind and not internal:
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "blind= is for internal threads only (the drill bottom"
+                    " sits behind the thread) - drop blind= for external"
+                    " threads",
+                ).as_dict(), ensure_ascii=False))
+        if drill is not None and not blind:
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "drill= requires blind=True (it is the total drill depth"
+                    " of the blind hole)",
+                ).as_dict(), ensure_ascii=False))
+        if drill is not None and drill <= len:
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    f"drill= must be > len (got {drill} <= {len}) - the"
+                    " tapped depth cannot reach the hole bottom",
+                ).as_dict(), ensure_ascii=False))
+        if label is not None and (lx is None or ly is None):
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "label= requires lx= and ly= (sheet coordinates where"
+                    " the label note lands)",
+                ).as_dict(), ensure_ascii=False))
+        if label is None and (lx is not None or ly is not None):
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "lx=/ly= require label= (they place the label note)",
+                ).as_dict(), ensure_ascii=False))
         return DrawThreadResult(
             **await call(
                 "nx_draw_thread",
                 {"view": view.strip(), "major": major, "minor": minor,
                  "len": len, "from_x": from_x, "from_y": from_y,
                  "from_z": from_z, "internal": internal, "gap": gap,
-                 "chamfer": chamfer if chamfer is not None else 0.0},
+                 "chamfer": chamfer if chamfer is not None else 0.0,
+                 "blind": blind, "drill": drill, "label": label,
+                 "lx": lx, "ly": ly, "lfont": lfont},
             )
         )
 

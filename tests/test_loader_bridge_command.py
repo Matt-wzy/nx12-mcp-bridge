@@ -2004,6 +2004,29 @@ def test_draw_thread_wire_format():
           " internal gap=nw chamfer=1.5")
 
 
+def test_draw_thread_wire_format_blind_label():
+    # 2026-11-13 第二十二班: blind= 盲孔内螺纹 + label= 规格标注
+    assert _command(
+        "nx_draw_thread",
+        {"view": "SEC_A@3", "major": 10.0, "minor": 8.5, "len": 14.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 30.0,
+         "internal": True, "gap": "ne", "chamfer": 0.0,
+         "blind": True, "drill": 25.0,
+         "label": None, "lx": None, "ly": None, "lfont": None},
+    ) == ("nx_draw_thread SEC_A@3 major=10 minor=8.5 len=14 from=0,0,30"
+          " internal blind=1 drill=25")
+    assert _command(
+        "nx_draw_thread",
+        {"view": "SEC_A@3", "major": 10.0, "minor": 8.5, "len": 14.0,
+         "from_x": 0.0, "from_y": 0.0, "from_z": 30.0,
+         "internal": True, "gap": "ne", "chamfer": 0.0,
+         "blind": True, "drill": None,
+         "label": "M10x1.5-6H", "lx": 60.0, "ly": 40.0,
+         "lfont": "chinesef"},
+    ) == ("nx_draw_thread SEC_A@3 major=10 minor=8.5 len=14 from=0,0,30"
+          " internal blind=1 label=M10x1.5-6H lx=60 ly=40 lfont=chinesef")
+
+
 def test_adapt_draw_thread():
     from nx_mcp.contracts import DrawThreadResult
     from nx_mcp.loader_bridge import _adapt

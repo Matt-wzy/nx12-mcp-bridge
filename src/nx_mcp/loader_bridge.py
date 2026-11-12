@@ -874,6 +874,16 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             cmd += " gap=" + str(params["gap"]).strip()
         if params.get("chamfer"):
             cmd += " chamfer=" + _fmt(params["chamfer"])
+        # 盲孔内螺纹 + 规格标注（2026-11-13 第二十二班）
+        if params.get("blind"):
+            cmd += " blind=1"
+        if params.get("drill") is not None:
+            cmd += " drill=" + _fmt(params["drill"])
+        if params.get("label"):
+            cmd += (" label=" + str(params["label"]).strip()
+                    + " lx=" + _fmt(params["lx"]) + " ly=" + _fmt(params["ly"]))
+            if params.get("lfont"):
+                cmd += " lfont=" + str(params["lfont"]).strip()
         return cmd
     if method == "nx_list_feature_exps":
         return "nx_list_feature_exps %s" % str(params["feature"]).strip()
@@ -1675,6 +1685,15 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "center": _pt("center"),
             "radius": (float(resp["radius"])
                        if isinstance(resp.get("radius"), (int, float)) else None),
+            "blind": bool(resp.get("blind", False)),
+            "drill": (float(resp["drill"])
+                      if isinstance(resp.get("drill"), (int, float)) else None),
+            "note_tag": (int(resp["note_tag"])
+                         if isinstance(resp.get("note_tag"), (int, float))
+                         else None),
+            "note_jid": str(resp.get("note_jid", "")),
+            "label": str(resp.get("label", "")),
+            "label_pos": _pt("label_pos") or [],
             "message": msg,
         }
     if method == "nx_list_feature_exps":

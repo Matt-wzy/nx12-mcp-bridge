@@ -863,7 +863,8 @@ async def test_draw_thread_maps_fields():
         "nx_draw_thread",
         {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
          "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "internal": False,
-         "gap": "ne", "chamfer": 0.0},
+         "gap": "ne", "chamfer": 0.0, "blind": False, "drill": None,
+         "label": None, "lx": None, "ly": None, "lfont": None},
     )]
     sc = result.structured_content
     assert sc["kind"] == "side"
@@ -909,6 +910,138 @@ async def test_draw_thread_rejects_minor_ge_major():
         )
 
     assert result.is_error
+    assert bridge.calls == []
+
+
+# ---- thread blind + label options (2026-11-13 第二十二班) --------------------
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_blind_label_maps_fields():
+    resp = _draw_thread_bridge_response()
+    resp.update({
+        "internal": True,
+        "blind": True,
+        "drill": 25.0,
+        "note_tag": 44500,
+        "note_jid": "NOTE/1",
+        "label": "M10x1.5-6H",
+        "label_pos": [60.0, 40.0],
+        "tags": [44397, 44398, 44399, 44401, 44402, 44403, 44404],
+    })
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "SEC_A@3", "major": 10.0, "minor": 8.5, "len": 14.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 30.0, "internal": True,
+             "blind": True, "drill": 25.0, "label": "M10x1.5-6H",
+             "lx": 60.0, "ly": 40.0},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["blind"] is True
+    assert params["drill"] == 25.0
+    assert params["label"] == "M10x1.5-6H"
+    assert params["lx"] == 60.0 and params["ly"] == 40.0
+    assert params["lfont"] is None
+    sc = result.structured_content
+    assert sc["blind"] is True
+    assert sc["drill"] == 25.0
+    assert sc["note_tag"] == 44500
+    assert sc["note_jid"] == "NOTE/1"
+    assert sc["label"] == "M10x1.5-6H"
+    assert sc["label_pos"] == [60.0, 40.0]
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_blind_external():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "blind": True},
+        )
+
+    assert result.is_error
+    assert "blind=" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_drill_without_blind():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "drill": 40.0},
+        )
+
+    assert result.is_error
+    assert "drill=" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_drill_le_len():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "internal": True, "blind": True, "drill": 30.0},
+        )
+
+    assert result.is_error
+    assert "drill=" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_label_without_pos():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "label": "M10"},
+        )
+
+    assert result.is_error
+    assert "lx=" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_rejects_pos_without_label():
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "major": 10.0, "minor": 8.376, "len": 30.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "lx": 10.0, "ly": 20.0},
+        )
+
+    assert result.is_error
+    assert "label=" in result.content[0].text
     assert bridge.calls == []
 
 

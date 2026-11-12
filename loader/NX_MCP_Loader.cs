@@ -137,7 +137,15 @@
 //                                                    端视=3/4 细实线圆弧；视图成员曲线
 //                                                    自动识别圆柱（侧视轮廓对/端视圆），
 //                                                    from=螺纹起始端轴上点（模型坐标），
-//                                                    不依赖建模螺纹特征——§9 J2 结论)
+//                                                    不依赖建模螺纹特征——§9 J2 结论；
+//                                                    [blind=1 drill=<D>] 盲孔内螺纹：
+//                                                    终止线下方画未攻丝孔壁延长+
+//                                                    120° 钻尖锥（粗实线），drill=
+//                                                    钻孔总深（模型单位，缺省
+//                                                    len+0.5*major 攻丝余量惯例）；
+//                                                    [label=<text> lx=x ly=y [lfont=f]]
+//                                                    螺纹规格标注（注释落图纸 (lx,ly)，
+//                                                    单 token 文本，'|' 换行）)
 //   nx_refset_add_bodies [name=MODEL] (把全部实体加入指定引用集（缺省新建 MODEL）；
 //                                     子件体不在引用集里=装配组件显示为空，
 //                                     出图空白——nx_add_component 前对子件调用并保存)
@@ -8789,7 +8797,8 @@ public static class NX_MCP_Loader
         if (_part == null) return ErrJson("no active part");
         if (parts.Length < 2)
             return ErrJson("usage: nx_draw_thread <view> major=<d> minor=<d>"
-                + " len=<L> from=x,y,z [internal] [gap=ne|nw|se|sw] [chamfer=<c>]");
+                + " len=<L> from=x,y,z [internal] [gap=ne|nw|se|sw] [chamfer=<c>]"
+                + " [blind=1 drill=<L>] [label=<text> lx=<x> ly=<y> [lfont=<font>]]");
         try
         {
             if (_session == null) _session = Session.GetSession();
@@ -8810,9 +8819,12 @@ public static class NX_MCP_Loader
             catch (Exception ec) { Log("sheet guard warn: " + ec.Message); }
 
             double major = -1.0, minor = -1.0, tlen = -1.0, chamfer = 0.0;
+            double drill = -1.0, lx = double.NaN, ly = double.NaN;
             double[] from = null;
             bool internal_ = false;
+            bool blind = false;
             string gap = "ne";
+            string label = null, lfont = "";
             for (int i = 2; i < parts.Length; i++)
             {
                 string t = parts[i];
@@ -8824,6 +8836,18 @@ public static class NX_MCP_Loader
                     tlen = D(t.Substring(4));
                 else if (t.StartsWith("chamfer=", StringComparison.OrdinalIgnoreCase))
                     chamfer = D(t.Substring(8));
+                else if (t.StartsWith("blind=", StringComparison.OrdinalIgnoreCase))
+                    blind = (t.Substring(6) != "0");
+                else if (t.StartsWith("drill=", StringComparison.OrdinalIgnoreCase))
+                    drill = D(t.Substring(6));
+                else if (t.StartsWith("label=", StringComparison.OrdinalIgnoreCase))
+                    label = t.Substring(6).Trim();
+                else if (t.StartsWith("lfont=", StringComparison.OrdinalIgnoreCase))
+                    lfont = t.Substring(6).Trim();
+                else if (t.StartsWith("lx=", StringComparison.OrdinalIgnoreCase))
+                    lx = D(t.Substring(3));
+                else if (t.StartsWith("ly=", StringComparison.OrdinalIgnoreCase))
+                    ly = D(t.Substring(3));
                 else if (t.StartsWith("from=", StringComparison.OrdinalIgnoreCase))
                 {
                     string[] tk = t.Substring(5).Split(',');
@@ -8853,6 +8877,25 @@ public static class NX_MCP_Loader
                     + " cylinder axis, model coordinates)");
             if (gap != "ne" && gap != "nw" && gap != "sw" && gap != "se")
                 return ErrJson("gap= must be ne|nw|sw|se (got " + gap + ")");
+            if (blind && !internal_)
+                return ErrJson("blind= is for internal threads only (the drill"
+                    + " bottom sits behind the thread) - drop blind= for external"
+                    + " threads");
+            if (!blind && drill > 0.0)
+                return ErrJson("drill= requires blind=1 (it is the total drill"
+                    + " depth of the blind hole)");
+            if (blind && drill > 0.0 && drill <= tlen)
+                return ErrJson("drill= must be > len (got " + V3(drill) + " <= "
+                    + V3(tlen) + ") - the tapped depth cannot reach the hole"
+                    + " bottom");
+            if (label != null && (double.IsNaN(lx) || double.IsNaN(ly)))
+                return ErrJson("label= requires lx= and ly= (sheet coordinates"
+                    + " where the label note lands)");
+            if (label == null && (!double.IsNaN(lx) || !double.IsNaN(ly)))
+                return ErrJson("lx=/ly= require label= (they place the label"
+                    + " note)");
+            if (blind && drill <= 0.0)
+                drill = tlen + major / 2.0;   // 攻丝深度+0.5D 钻孔深度惯例
 
             List<MemberCurve> curves = CollectMemberCurves(view);
             if (curves.Count == 0)
@@ -9082,6 +9125,27 @@ public static class NX_MCP_Loader
                         sx2 - px * wThread, sy2 - py * wThread, 1, ref err);
                     AddSheetLine(uf, created, sx2 - px * wSpan, sy2 - py * wSpan,
                         sx2 + px * wSpan, sy2 + py * wSpan, 3, ref err);
+                    if (err == null && blind)
+                    {
+                        // 盲孔内螺纹：终止线下方画未攻丝孔壁延长（小径对）
+                        // + 120° 钻尖锥（顶角，刀尖在轴线上）——粗实线
+                        // （真实表面）。锥尖超过 drill= 深度
+                        // wall/tan(60°)（GB/T 4459.1 盲孔画法）。
+                        double wall = md / 2.0 * vm.S;
+                        double extSheet = (drill - tlen) * vm.S;
+                        double tipSheet = wall / Math.Tan(Math.PI / 3.0);
+                        double ux = ax / alen, uy = ay / alen;
+                        double ex = sx2 + ux * extSheet, ey = sy2 + uy * extSheet;
+                        double tx = ex + ux * tipSheet, ty = ey + uy * tipSheet;
+                        AddSheetLine(uf, created, sx2 + px * wall, sy2 + py * wall,
+                            ex + px * wall, ey + py * wall, 3, ref err);
+                        AddSheetLine(uf, created, sx2 - px * wall, sy2 - py * wall,
+                            ex - px * wall, ey - py * wall, 3, ref err);
+                        AddSheetLine(uf, created, ex + px * wall, ey + py * wall,
+                            tx, ty, 3, ref err);
+                        AddSheetLine(uf, created, ex - px * wall, ey - py * wall,
+                            tx, ty, 3, ref err);
+                    }
                     if (err == null)
                     {
                         foreach (Tag tt in created) sb.Append(tt).Append(',');
@@ -9092,7 +9156,10 @@ public static class NX_MCP_Loader
                           .Append(V3(wThread)).Append(",\"end_line_half_span\":").Append(V3(wSpan))
                           .Append(",\"model_t\":[").Append(V3(tStart)).Append(',')
                           .Append(V3(tEnd)).Append("],\"model_extent\":[")
-                          .Append(V3(tMin)).Append(',').Append(V3(tMax)).Append("],");
+                          .Append(V3(tMin)).Append(',').Append(V3(tMax)).Append("],")
+                          .Append("\"blind\":").Append(blind ? "true" : "false")
+                          .Append(blind ? ",\"drill\":" + V3(drill) : "")
+                          .Append(',');
                     }
                 }
             }
@@ -9100,6 +9167,10 @@ public static class NX_MCP_Loader
             // ---- end representation: FACE-ON matching circle ----
             if (kind == null && err == null)
             {
+                if (blind)
+                    err = "blind= applies to the side representation only - the"
+                        + " end view (3/4 arc) shows no drill bottom; draw the"
+                        + " blind thread on the section/side view";
                 // face-on circles only (normal ~ view direction); several
                 // coaxial edges of the same cylinder (e.g. the shoulder
                 // circle and the far end circle of a stacked shaft) project
@@ -9176,6 +9247,68 @@ public static class NX_MCP_Loader
                               .Append(V3(q0 + 360.0)).Append("],");
                         }
                     }
+                }
+            }
+
+            // label note (螺纹规格标注): plain note (no leader - leaders to
+            // sheet curves are untested; use nx_create_note lv/lb/le against
+            // a real hole edge when a leader is needed). Same DraftingNoteBuilder
+            // recipe as nx_create_note (TopLeft anchor at the given point);
+            // failure rolls the thread lines back with it.
+            if (err == null && label != null)
+            {
+                try
+                {
+                    NXOpen.Annotations.DraftingNoteBuilder nb =
+                        _part.Annotations.CreateDraftingNoteBuilder(null);
+                    try
+                    {
+                        if (lfont.Length > 0)
+                        {
+                            string avail;
+                            int fid = FindCharacterFontByName(lfont, out avail);
+                            if (fid <= 0)
+                            {
+                                try { fid = _part.Fonts.AddFont(lfont); }
+                                catch (Exception af)
+                                { avail = avail + "; AddFont failed: " + af.Message; }
+                            }
+                            if (fid <= 0)
+                                err = "thread label font '" + lfont
+                                    + "' not resolvable (table: " + avail + ")";
+                            else
+                                nb.Style.LetteringStyle.GeneralTextFont = fid;
+                        }
+                        if (err == null)
+                        {
+                            string[] llines = label.Split('|');
+                            for (int i = 0; i < llines.Length; i++)
+                                llines[i] = llines[i].Trim();
+                            nb.Text.TextBlock.SetText(llines);
+                            nb.Origin.OriginPoint = new Point3d(lx, ly, 0.0);
+                            nb.Origin.Anchor =
+                                NXOpen.Annotations.OriginBuilder.AlignmentPosition.TopLeft;
+                            NXObject annObj = nb.Commit();
+                            try { annObj.SetName("MCP_THREAD_LABEL"); } catch { }
+                            string njid = "";
+                            try { njid = annObj.JournalIdentifier ?? ""; } catch { }
+                            sb.Append("\"note_tag\":").Append(annObj.Tag)
+                              .Append(",\"note_jid\":\"").Append(Esc(njid))
+                              .Append("\",\"label\":\"").Append(Esc(label))
+                              .Append("\",\"label_pos\":[").Append(V3(lx))
+                              .Append(',').Append(V3(ly)).Append("],");
+                        }
+                    }
+                    finally { try { nb.Destroy(); } catch { } }
+                    if (err == null)
+                    {
+                        try { _part.DrawingSheets.RefreshCurrentSheet(); }
+                        catch (Exception er) { Log("sheet refresh warn: " + er.Message); }
+                    }
+                }
+                catch (Exception en)
+                {
+                    err = "thread label note failed: " + en.Message;
                 }
             }
 
