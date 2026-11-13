@@ -2213,3 +2213,42 @@ async def test_linear_dimension_fit_code_passthrough():
     assert params["fit_code"] == "50H7/k6"
     # fit_show defaults to symbols (GB minimum display)
     assert params["fit_show"] == "symbols"
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_passthrough():
+    bridge = RecordingBridge({"status": "success", "message": "fit set", "dimension": "DIM1"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "DIM1", "fit_code": "H8", "fit_show": "symbols_tol"},
+        )
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_set_dimension_fit"
+    assert params["dimension_id"] == "DIM1"
+    assert params["fit_code"] == "H8"
+    assert params["fit_show"] == "symbols_tol"
+    # jid flows back out of the adapt layer into DimensionResult.dimension
+    assert result.structured_content["dimension"] == "DIM1"
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_defaults():
+    bridge = RecordingBridge({"status": "success", "message": "fit set", "dimension": "DIM2"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "DIM2", "fit_code": "k6"},
+        )
+
+    assert result.is_error is False
+    _, params = bridge.calls[0]
+    assert params["fit_code"] == "k6"
+    # fit_show defaults to symbols (GB minimum display)
+    assert params["fit_show"] == "symbols"

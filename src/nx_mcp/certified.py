@@ -816,6 +816,10 @@ CERTIFIED_TOOL_NAMES = {
     "nx_create_wave_link",
     "nx_read_sketch",
     "nx_set_dimension_value",
+    # 既有尺寸配合代号改型（27 班 create 侧 fit= 的编辑侧；jid/名称精确
+    # 寻址 + 不破关联性，区别于 nx_set_dimension_value 的按值寻址+断联改值；
+    # 复用 ApplyFitTolerance 双层字段，代码先验失败不动原尺寸）
+    "nx_set_dimension_fit",
     # NOTE: nx_create_sheet_border is implemented but NOT exposed. Commit() always
     # fails with "宽度必须大于零或小于水平或竖直区域大小..." (invalid zone width).
     # Likely cause: NXOpen.Diagramming is NX's *diagramming* (schematic) app, not
@@ -3616,6 +3620,50 @@ def create_certified_server(
             **await call(
                 "nx_set_dimension_value",
                 {"target_size": target_size, "new_value": new_value},
+            )
+        )
+
+    @mcp.tool()
+    async def nx_set_dimension_fit(
+        dimension_id: str,
+        fit_code: str,
+        fit_show: Literal["symbols", "symbols_tol", "symbols_limits", "tol_only"] = "symbols",
+    ) -> DimensionResult:
+        """Change an existing dimension's limits-and-fits (GB/T 1800) code.
+
+        The process-engineer "swap the fit on the drawing" edit - pairing
+        with the create-side fit_code= options. Unlike nx_set_dimension_value
+        this does NOT break associativity: the dimension stays tied to model
+        geometry and only the tolerance presentation moves.
+
+        dimension_id addresses the dimension (live probe 2026-11-14: NX 12
+        dimension jids look like "ENTITY 26 1 1" - they contain spaces, so
+        they cannot cross the pipe, AND they drift when more dimensions are
+        created - the create-echo is informational only). Use:
+        - "dim:<row>" - the 0-based nx_list_dimensions row; the read-back
+          row you picked IS the address (same enumeration order);
+        - the dimension name (dim_name= at create time);
+        - a space-free jid.
+        The response echoes the address back in "dimension" so it can be
+        chained, with the live jid in the message for reference.
+
+        fit_code: "H7" (uppercase = hole-basis; the response carries the
+        deviations NX computed from its ISO tables, e.g. calc=+0.021/0),
+        "g6" (lowercase = shaft-basis; NX 12 does not surface numeric
+        deviations for shaft-basis / pair codes - the reply honestly says
+        calc=none while the symbol renders; nx_list_dimensions still reads
+        the true values back), or "H7/g6" (pair display). fit_show picks
+        the display style, default symbols (GB minimum). A rejected code
+        leaves the existing dimension untouched.
+        """
+        return DimensionResult(
+            **await call(
+                "nx_set_dimension_fit",
+                {
+                    "dimension_id": dimension_id,
+                    "fit_code": fit_code,
+                    "fit_show": fit_show,
+                },
             )
         )
 

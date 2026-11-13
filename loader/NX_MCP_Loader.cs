@@ -595,6 +595,8 @@ public static class NX_MCP_Loader
                 return DeleteAnnotation(parts);
             case "nx_set_dimension_value":
                 return SetDimensionValue(parts);
+            case "nx_set_dimension_fit":
+                return SetDimensionFit(parts);
             case "nx_export_pdf":
                 return ExportPdf(parts);
             case "nx_export_image":
@@ -4388,6 +4390,105 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("set_dimension_value failed: " + e.Message);
+        }
+    }
+
+    // nx_set_dimension_fit <dim_addr> <fit_code> [fitshow=symbols|symbols_tol|symbols_limits|tol_only]
+    // Change an EXISTING dimension's limits-and-fits code (GB/T 1800) - the
+    // process-engineer "swap the fit on the drawing" edit (shift 28, pairing
+    // with shift 27's create-side fit=). Unlike nx_set_dimension_value this
+    // never breaks associativity: the dimension stays tied to model geometry
+    // and only the tolerance presentation moves.
+    // Addressing (live probe 2026-11-14): NX12 dimension JournalIdentifiers
+    // look like "ENTITY 26 1 1" - they CONTAIN SPACES, so they cannot cross
+    // the space-tokenized pipe, AND they drift when further dimensions are
+    // created (two creates echoed the same jid; the read-back showed two).
+    // So the space-free addresses are:
+    //   dim:<row>   0-based index into _part.Dimensions - THE SAME order
+    //               nx_list_dimensions prints (same enumeration), i.e. the
+    //               read-back row you picked IS the address; same fallback
+    //               convention as nx_delete_annotation.
+    //   <name>      the dimension Name (dim_name= at create time).
+    //   <jid>       only when space-free (future-proof exact match).
+    // The fit code is parsed and validated BEFORE any mutation (shift-27
+    // trap 4: a rejected option must not leave a half-edited annotation).
+    private static string SetDimensionFit(string[] parts)
+    {
+        if (parts.Length < 3)
+            return ErrJson("usage: nx_set_dimension_fit <dim_addr> <fit_code> [fitshow=symbols|symbols_tol|symbols_limits|tol_only]  (dim_addr = dim:<row> from nx_list_dimensions, 0-based | dimension name | space-free jid)");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+
+            // 1) validate the fit code first - a bad code is a caller error
+            //    and must leave the existing dimension untouched.
+            FitToleranceOpts fit = new FitToleranceOpts();
+            fit.Code = parts[2].Trim();
+            for (int i = 3; i < parts.Length; i++)
+            {
+                string t = parts[i];
+                if (t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) fit.Show = t.Substring(8).Trim();
+            }
+            string fitErr = ValidateFitOpts(fit);
+            if (fitErr != null) return ErrJson("fit parse: " + fitErr);
+
+            // 2) locate the dimension: exact jid/name first, then dim:<row>
+            //    (0-based, same enumeration order as nx_list_dimensions).
+            string token = parts[1].Trim();
+            NXOpen.Annotations.Dimension best = null;
+            NXOpen.Annotations.Dimension[] all = null;
+            try { all = _part.Dimensions.ToArray(); } catch { }
+            if (all != null)
+            {
+                foreach (NXOpen.Annotations.Dimension d in all)
+                    if (AnnotationMatches(d, token)) { best = d; break; }
+                if (best == null && token.Contains(":"))
+                {
+                    string[] kv = token.Split(':');
+                    int idx;
+                    if (kv.Length == 2 && kv[0].Trim().ToLowerInvariant() == "dim"
+                        && int.TryParse(kv[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
+                    {
+                        if (idx >= 0 && idx < all.Length) best = all[idx];
+                        else return ErrJson("dim:index out of range: " + token + " (have " + all.Length + " dimensions; the index is the 0-based nx_list_dimensions row)");
+                    }
+                }
+            }
+            if (best == null)
+                return ErrJson("no dimension matched: " + token + " (use dim:<row> - the 0-based nx_list_dimensions row - or the dimension name; NX jids contain spaces and cannot cross the pipe)");
+
+            // 3) apply through the same helper as the create-dimension fit
+            //    path (LinearTolerance display side + dimension-level numeric
+            //    side - shift-27 trap 1), under a visible undo mark.
+            NXOpen.Session.UndoMarkId mark =
+                _session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible, "Set Dimension Fit");
+            string diag = ApplyFitTolerance(best, fit);
+            if (diag.StartsWith("fit parse:"))
+            {
+                try { _session.UndoToMark(mark, null); } catch { }
+                return ErrJson(diag);
+            }
+            if (diag.Length > 0) Log("fit warn: " + diag);
+
+            foreach (NXOpen.Drawings.DrawingSheet sh in _part.DrawingSheets.ToArray())
+            {
+                try { ForceUpdateSheet(sh); } catch { }
+            }
+            string jid = ""; try { jid = best.JournalIdentifier; } catch { }
+            string fitTxt = FitEcho(best);
+            // Echo the caller's address back in "dimension" (space-free, so it
+            // can be fed into the next call) and the live jid in the message
+            // (informational only - it drifts as dimensions come and go).
+            return OkJson("dimension", token,
+                "fit set " + fitTxt
+                + FitCalcEcho(best, fit.Code, 0.0, 0.0)
+                + (diag.Length > 0 ? " warn=" + diag : "")
+                + " [addr=" + token + " jid=" + jid + "]");
+        }
+        catch (Exception e)
+        {
+            return ErrJson("set_dimension_fit failed: " + e.Message);
         }
     }
 

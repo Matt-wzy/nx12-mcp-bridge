@@ -2569,3 +2569,46 @@ def test_adapt_create_auxiliary_view():
     assert adapted["view"] == "AUX1"
     assert adapted["sxline_type"] == ""
     DrawingViewResult(**adapted)
+
+
+# ---- nx_set_dimension_fit wire (2026-11-14 shift 28) ------------------------
+# Edit-side companion of shift 27's create-side fit= tokens.
+
+def test_set_dimension_fit_wire():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "DIM1", "fit_code": "H8"})
+    assert cmd == "nx_set_dimension_fit DIM1 H8"
+
+
+def test_set_dimension_fit_wire_pair_and_show():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "DIM1", "fit_code": "H7/g6",
+                    "fit_show": "symbols_tol"})
+    assert cmd == "nx_set_dimension_fit DIM1 H7/g6 fitshow=symbols_tol"
+
+
+def test_set_dimension_fit_wire_default_show_omitted():
+    # fitshow defaults to symbols (GB minimum); the token is only sent
+    # when the caller picks a non-default style - same convention as the
+    # create-side fit tokens.
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "DIM1", "fit_code": "k6",
+                    "fit_show": "symbols"})
+    assert cmd == "nx_set_dimension_fit DIM1 k6"
+
+
+def test_adapt_set_dimension_fit():
+    # the loader answers OkJson("dimension", jid, ...) like create_dimension;
+    # the adapt layer must surface the jid into DimensionResult.dimension
+    from nx_mcp.loader_bridge import _adapt
+    from nx_mcp.contracts import DimensionResult
+
+    adapted = _adapt(
+        "nx_set_dimension_fit",
+        {},
+        {"ok": True, "dimension": "DIM1",
+         "result": "fit set fit=H8 calc=+0.039/0"},
+    )
+    assert adapted["status"] == "success"
+    assert adapted["dimension"] == "DIM1"
+    DimensionResult(**adapted)

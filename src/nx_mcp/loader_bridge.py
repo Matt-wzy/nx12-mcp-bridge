@@ -1015,6 +1015,18 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             _fmt(float(params["target_size"])),
             _fmt(float(params["new_value"])),
         )
+    if method == "nx_set_dimension_fit":
+        # Loader 语法: nx_set_dimension_fit <dim_id> <fit_code> [fitshow=..]
+        # 既有尺寸配合代号改型（27 班 create 侧 fit= 的编辑侧；jid 寻址，
+        # 不破关联性）。fitshow 仅在非默认 symbols 时发送，与 create 侧一致。
+        cmd = "nx_set_dimension_fit %s %s" % (
+            str(params["dimension_id"]).strip(),
+            str(params["fit_code"]).strip(),
+        )
+        show = str(params.get("fit_show", "") or "").strip()
+        if show and show != "symbols":
+            cmd += " fitshow=" + show
+        return cmd
     if method == "nx_create_gdt_frame":
         # Loader 语法: nx_create_gdt_frame <char> <tol> <x> <y>
         #              [d1=A] [d2=B] [d3=C] [shape=..] [mat=..]
@@ -1852,10 +1864,13 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {"status": "success", "message": "%s [%s]" % (msg, detail)}
     if method == "nx_update_views":
         return {"status": "success", "message": msg}
-    if method in ("nx_create_dimension", "nx_create_diameter_dimension"):
+    if method in ("nx_create_dimension", "nx_create_diameter_dimension",
+                  "nx_set_dimension_fit"):
         # Loader echoes OkJson("dimension", jid, ...) - surface the jid so the
-        # AI can reference the annotation it just created. 2026-11-14 shift 27:
-        # diameter joins linear here; both flow into contracts.DimensionResult.
+        # AI can reference the annotation it just created / just edited.
+        # 2026-11-14 shift 27: diameter joins linear here; both flow into
+        # contracts.DimensionResult. Shift 28: nx_set_dimension_fit joins -
+        # the fit edit re-echoes the touched dimension's jid the same way.
         return {
             "status": "success",
             "dimension": resp.get("dimension") or "",
