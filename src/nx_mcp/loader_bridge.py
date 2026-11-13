@@ -57,6 +57,12 @@ def _leader_tokens(params: dict[str, Any]) -> str:
     SetValue with sheet coordinates; live-probed convention). The two
     families are mutually exclusive; side is optional. note_font=<name>
     is a note-only option (CJK lettering font, e.g. chinesef).
+
+    2026-11-14 第二十五班 FIX: the lt= branch used to EARLY-RETURN, silently
+    dropping side= AND note_font= for the whole sheet-curve family - every
+    leader_curve_tag + note_font note rendered CJK as placeholder boxes in
+    the PDF (bisected through 6 probes: text/target/arc/line all innocent).
+    Both tokens now flow for both families.
     """
     lv = str(params.get("leader_view_id", "") or "").strip()
     lb = str(params.get("leader_body_id", "") or "").strip()
@@ -65,13 +71,13 @@ def _leader_tokens(params: dict[str, Any]) -> str:
     tokens = ""
     if lt is not None and int(lt) > 0:
         tokens += " lt=" + str(int(lt))
-        return tokens
-    if lv:
-        tokens += " lv=" + lv
-    if lb:
-        tokens += " lb=" + lb
-    if le is not None and int(le) >= 0:
-        tokens += " le=" + str(int(le))
+    else:
+        if lv:
+            tokens += " lv=" + lv
+        if lb:
+            tokens += " lb=" + lb
+        if le is not None and int(le) >= 0:
+            tokens += " le=" + str(int(le))
     side = str(params.get("leader_side", "") or "").strip().lower()
     if side:
         tokens += " side=" + side

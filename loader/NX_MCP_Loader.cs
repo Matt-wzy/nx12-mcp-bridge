@@ -1684,23 +1684,52 @@ public static class NX_MCP_Loader
         return i;
     }
 
-    // Sheet-coordinate midpoint of a UF line curve (nx_draw_line /
-    // nx_draw_thread rep output). Returns null when the tag is not a line.
-    private static double[] SheetCurveMidpoint(Tag t)
+    // Sheet-coordinate anchor of a UF curve drawn on the sheet
+    // (nx_draw_line / nx_draw_arc / nx_draw_thread rep output). Lines
+    // anchor at the endpoint midpoint; arcs anchor at the MID-SPAN point
+    // (half the swept angle start->end, wrap-corrected - a 3/4 thread arc
+    // 90..360 deg anchors at 225 deg; a full circle 0..360 at 180 deg,
+    // deterministic). AskArcData answers for UF-created sheet arcs even
+    // though NX stores partial arcs as type-5 splines (nx_draw_arc
+    // read-back already relies on this). Returns kind "line"/"arc", or
+    // null when the tag is neither.
+    private static double[] SheetCurveAnchor(Tag t, out string anchorKind)
     {
+        anchorKind = "";
         try
         {
             NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
             NXOpen.UF.UFCurve.Line rb = new NXOpen.UF.UFCurve.Line();
             uf.Curve.AskLineData(t, out rb);
-            if (rb.start_point == null || rb.end_point == null
-                || rb.start_point.Length < 3 || rb.end_point.Length < 3)
-                return null;
-            return new double[] {
-                (rb.start_point[0] + rb.end_point[0]) / 2.0,
-                (rb.start_point[1] + rb.end_point[1]) / 2.0, 0.0 };
+            if (rb.start_point != null && rb.end_point != null
+                && rb.start_point.Length >= 3 && rb.end_point.Length >= 3)
+            {
+                anchorKind = "line";
+                return new double[] {
+                    (rb.start_point[0] + rb.end_point[0]) / 2.0,
+                    (rb.start_point[1] + rb.end_point[1]) / 2.0, 0.0 };
+            }
         }
-        catch { return null; }
+        catch { }
+        try
+        {
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            NXOpen.UF.UFCurve.Arc ab = new NXOpen.UF.UFCurve.Arc();
+            uf.Curve.AskArcData(t, out ab);
+            if (ab.arc_center != null && ab.arc_center.Length >= 2
+                && ab.radius > 0.0)
+            {
+                double a0 = ab.start_angle, a1 = ab.end_angle;
+                while (a1 < a0) a1 += 2.0 * Math.PI;   // CCW span
+                double am = a0 + (a1 - a0) / 2.0;
+                anchorKind = "arc";
+                return new double[] {
+                    ab.arc_center[0] + ab.radius * Math.Cos(am),
+                    ab.arc_center[1] + ab.radius * Math.Sin(am), 0.0 };
+            }
+        }
+        catch { }
+        return null;
     }
 
     // Character-font lookup by name. NX lettering fonts are integer IDs
@@ -1748,24 +1777,37 @@ public static class NX_MCP_Loader
             if (!int.TryParse(o.Lt, NumberStyles.Integer, CultureInfo.InvariantCulture, out ltVal)
                 || ltVal <= 0)
                 return "lt= is not a tag number: '" + o.Lt + "'";
-            NXOpen.TaggedObject raw = NXOpen.Utilities.NXObjectManager.Get((Tag)ltVal);
+            NXOpen.TaggedObject raw;
+            try { raw = NXOpen.Utilities.NXObjectManager.Get((Tag)ltVal); }
+            catch (Exception gg)
+            {
+                return "lt= tag " + ltVal + " resolves to nothing (stale or"
+                    + " invalid session tag: " + gg.Message + ")";
+            }
             NXOpen.DisplayableObject disp = raw as NXOpen.DisplayableObject;
             if (disp == null)
                 return "lt= tag " + ltVal + " is not a displayable object ("
                     + (raw != null ? raw.GetType().Name : "null")
                     + " - stale session tag?)";
-            double[] mid = SheetCurveMidpoint((Tag)ltVal);
+            string akind;
+            double[] mid = SheetCurveAnchor((Tag)ltVal, out akind);
             if (mid == null)
-                return "lt= tag " + ltVal + " is not a sheet line (only line"
-                    + " curves are supported for lt= leaders; arcs need"
-                    + " AskArcData anchoring - probe first)";
+                return "lt= tag " + ltVal + " is not a sheet line or arc"
+                    + " (anchor lookup failed - only curves drawn by"
+                    + " nx_draw_line / nx_draw_arc / thread reps can take"
+                    + " lt= leaders)";
             try
             {
                 NXOpen.Annotations.LeaderData ld = _part.Annotations.CreateLeaderData();
                 ld.Leader.SetValue(disp, null, new Point3d(mid[0], mid[1], mid[2]));
                 ld.Arrowhead = NXOpen.Annotations.LeaderData.ArrowheadType.FilledArrow;
                 ld.TerminatorType = NXOpen.Annotations.LeaderData.LeaderType.Plain;
-                ld.StubSide = NXOpen.Annotations.LeaderSide.Inferred;
+                // side= also applies to the sheet-curve family (2026-11-14
+                // shift 25; before this the Python layer dropped side= for
+                // lt= via an early return, and the loader pinned Inferred)
+                if (o.Side == "left") ld.StubSide = NXOpen.Annotations.LeaderSide.Left;
+                else if (o.Side == "right") ld.StubSide = NXOpen.Annotations.LeaderSide.Right;
+                else ld.StubSide = NXOpen.Annotations.LeaderSide.Inferred;
                 lb.Leaders.Append(ld);
                 o.LeaderMid = mid;
                 return null;
@@ -1847,6 +1889,12 @@ public static class NX_MCP_Loader
                 _part.Annotations.CreateDraftingNoteBuilder(null);
             try
             {
+                // NOTE: keep the font resolution and the leader attach in the
+                // SAME builder session; order between them does not matter
+                // (live-probed 2026-11-14). The CJK-boxes mystery of shift 25
+                // was NOT the order and NOT the arc target - it was the
+                // Python _leader_tokens early-return on lt= that dropped
+                // font=/side= (fixed loader_bridge.py 2026-11-14).
                 string lerr = AttachLeader(lo, nb.Leader);
                 if (lerr != null) return ErrJson(lerr);
                 if (lo.Font.Length > 0)
@@ -8488,6 +8536,7 @@ public static class NX_MCP_Loader
     }
 
     // nx_probe_leader <note_x> <note_y> <view_id> <curve_tag> [view|null]
+    //   [anchor_x anchor_y]
     // (2026-11-13 shift 24, diagnostic, not exposed to MCP) - can a NOTE
     // LEADER attach to a SHEET CURVE (the drawn thread rep lines, nx_draw_line
     // output)? The existing leader recipe (nx_create_note lv/lb/le) attaches
@@ -8496,12 +8545,16 @@ public static class NX_MCP_Loader
     // coordinates. Two variants probed: SetValue(curve, parentView, mid) and
     // SetValue(curve, null, mid); the note is committed either way so the
     // PDF shows whether the leader + arrowhead actually render.
+    // 2026-11-14 shift 25: arc-aware - the anchor comes from
+    // SheetCurveAnchor (line midpoint OR arc mid-span via AskArcData), and
+    // optional anchor_x/anchor_y OVERRIDE the computed anchor so a probe
+    // can test an arbitrary point on the curve (e.g. an arc quarter point).
     private static string ProbeLeader(string[] parts)
     {
         if (_part == null) return ErrJson("no active part");
         if (parts.Length < 5)
             return ErrJson("usage: nx_probe_leader <note_x> <note_y>"
-                + " <view_id> <curve_tag> [view|null]");
+                + " <view_id> <curve_tag> [view|null] [anchor_x anchor_y]");
         try
         {
             double nx = D(parts[1]), ny = D(parts[2]);
@@ -8521,20 +8574,15 @@ public static class NX_MCP_Loader
             if (co == null)
                 return ErrJson("no object for tag " + parts[4]
                     + " (stale session tag?)");
-            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            double[] mid = new double[] { 0.0, 0.0, 0.0 };
-            try
+            string akind;
+            double[] mid = SheetCurveAnchor(curveTag, out akind);
+            if (mid == null)
+                return ErrJson("curve tag is not a sheet line or arc"
+                    + " (SheetCurveAnchor found neither)");
+            if (parts.Length >= 8)
             {
-                NXOpen.UF.UFCurve.Line rb = new NXOpen.UF.UFCurve.Line();
-                uf.Curve.AskLineData(curveTag, out rb);
-                mid = new double[] {
-                    (rb.start_point[0] + rb.end_point[0]) / 2.0,
-                    (rb.start_point[1] + rb.end_point[1]) / 2.0, 0.0 };
-            }
-            catch (Exception el)
-            {
-                return ErrJson("curve tag is not a sheet line (ask line data"
-                    + " failed: " + el.Message + ")");
+                mid = new double[] { D(parts[6]), D(parts[7]), 0.0 };
+                akind = akind + "+override";
             }
             NXOpen.Annotations.LeaderData ld = _part.Annotations.CreateLeaderData();
             try
@@ -8570,7 +8618,8 @@ public static class NX_MCP_Loader
                 return "{\"ok\":true,\"note_tag\":" + annObj.Tag
                     + ",\"note_jid\":\"" + Esc(jid)
                     + "\",\"leader_mid\":[" + V3(mid[0]) + "," + V3(mid[1])
-                    + "],\"variant\":\"" + Esc(variant)
+                    + "],\"anchor_kind\":\"" + Esc(akind)
+                    + "\",\"variant\":\"" + Esc(variant)
                     + "\",\"result\":\"probe note with sheet-curve leader"
                     + " committed\"}";
             }
@@ -9572,6 +9621,8 @@ public static class NX_MCP_Loader
                     double[] c = circles[h];
                     double cxm = hitCenters[0][0], cym = hitCenters[0][1];
                     double w = od / 2.0 * vm.S;
+                    kind = "end";   // the response JSON used a literal here
+                                    // before; the llead block needs the value
                     if (err == null)
                     {
                         double q0 = (gap == "ne") ? 0.0 : (gap == "nw") ? 90.0
@@ -9629,14 +9680,13 @@ public static class NX_MCP_Loader
                         if (err == null && llead)
                         {
                             // 规格标注指引线（2026-11-13 第二十四班，探针
-                            // nx_probe_leader 钉死语义）：钉到终止线
-                            // （side 表示第三条线，created[2]）——null 视图
-                            // + 图纸坐标中点，箭头才落在曲线上。
-                            if (kind != "side" || created.Count < 3)
-                                err = "llead= needs the side representation"
-                                    + " (the leader pins to the thread-end"
-                                    + " line; the end view has no end line)";
-                            else
+                            // nx_probe_leader 钉死语义）：side 表示钉到
+                            // 终止线（第三条线 created[2]）——null 视图 +
+                            // 图纸坐标中点，箭头才落在曲线上。
+                            // 2026-11-14 第二十五班：端视图也可挂——钉到
+                            // 本 rep 画的 3/4 细实线弧（created[0]），锚点
+                            // =弧中跨度角（SheetCurveAnchor AskArcData）。
+                            if (kind == "side" && created.Count >= 3)
                             {
                                 LeaderOpts lo = new LeaderOpts();
                                 lo.Lt = ((int)created[2]).ToString();
@@ -9645,6 +9695,20 @@ public static class NX_MCP_Loader
                                     err = "thread label leader failed: " + err;
                                 lmid = lo.LeaderMid;
                             }
+                            else if (kind == "end" && created.Count >= 1)
+                            {
+                                LeaderOpts lo = new LeaderOpts();
+                                lo.Lt = ((int)created[0]).ToString();
+                                err = AttachLeader(lo, nb.Leader);
+                                if (err != null)
+                                    err = "thread label leader failed: " + err;
+                                lmid = lo.LeaderMid;
+                            }
+                            else
+                                err = "llead= needs a side representation"
+                                    + " (leader pins to the thread-end line)"
+                                    + " or an end representation (leader pins"
+                                    + " to the 3/4 arc); this rep drew neither";
                         }
                         if (err == null)
                         {

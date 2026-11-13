@@ -437,6 +437,31 @@ def test_note_leader_wire_format():
     assert cmd3 == (
         "nx_create_note 100 170 lv=V_FRONT lb=BODY_1 le=6 font=chinesef 精铣此面"
     )
+    # 2026-11-14 第二十五班 FIX: lt= used to early-return and silently drop
+    # side=/note_font= for the whole sheet-curve family - leader_curve_tag
+    # + note_font notes rendered CJK as placeholder boxes in the PDF.
+    cmd5 = _command(
+        "nx_create_note",
+        {
+            "text": "端面粗糙度Ra3.2",
+            "pos_x": 220.0,
+            "pos_y": 110.0,
+            "leader_curve_tag": 44577,
+            "note_font": "chinesef",
+        },
+    )
+    assert cmd5 == "nx_create_note 220 110 lt=44577 font=chinesef 端面粗糙度Ra3.2"
+    cmd6 = _command(
+        "nx_create_note",
+        {
+            "text": "Ra3.2",
+            "pos_x": 220.0,
+            "pos_y": 110.0,
+            "leader_curve_tag": 44577,
+            "leader_side": "right",
+        },
+    )
+    assert cmd6 == "nx_create_note 220 110 lt=44577 side=right Ra3.2"
 
 
 def test_roughness_leader_wire_format():

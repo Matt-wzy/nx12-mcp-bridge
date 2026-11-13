@@ -757,8 +757,9 @@ class DrawThreadResult(BaseModel):
     axis projection). Empty for the end representation.
 
     ``leader_mid`` (2026-11-13 第二十四班): sheet point where the label
-    note's leader arrow landed on the thread-end line when ``llead``
-    was requested (None otherwise)."""
+    note's leader arrow landed when ``llead`` was requested - the
+    thread-end line midpoint (side rep) or the 3/4 arc mid-span point
+    (end rep, 2026-11-14 第二十五班); None otherwise."""
 
     model_config = ConfigDict(extra="forbid")
 

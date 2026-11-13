@@ -1510,15 +1510,18 @@ def create_certified_server(
         representation succeeds (single token, '|' = line break;
         ``lfont=`` for CJK, e.g. chinesef - the same font machinery as
         nx_create_note). ``llead=True`` (2026-11-13 第二十四班) pins the
-        note's leader to the thread-END line the rep just drew (side rep
-        only - the end view has no end line): the response carries
+        note's leader to a curve the rep just drew: the side
+        representation pins to the thread-END line, the end
+        representation to the 3/4 arc at its mid-span point (2026-11-14
+        第二十五班, AskArcData anchoring). The response carries
         ``leader_mid``, the sheet point the arrow landed on. The leader
         semantics were live-probed (nx_probe_leader): a sheet curve
         leader needs SetValue(curve, NULL view, sheet-coords point) -
         passing the parent view makes NX reinterpret the point as model
-        coordinates and the arrow flies off. The note comes back as
-        ``note_tag``/``note_jid`` in the response (not deletable via
-        nx_delete_drawing_object - same as nx_create_note notes).
+        coordinates and the arrow flies off (re-probed for arcs, same
+        result). The note comes back as ``note_tag``/``note_jid`` in the
+        response (not deletable via nx_delete_drawing_object - same as
+        nx_create_note notes).
 
         2026-11-13 live-pinned (§9 J2 结论落地): the cylinder is
         auto-identified among the view's member curves - the two end
@@ -3370,14 +3373,17 @@ def create_certified_server(
         the leader runs from the text to a filled arrow on that edge's
         midpoint inside the view (the annotation becomes a NX "label");
         (b) sheet curve (2026-11-13 第二十四班) - pass leader_curve_tag =
-        the tag of a drawn sheet line (nx_draw_line / the nx_draw_thread
-        rep tags) and the arrow lands on that line's midpoint. Live-probed
+        the tag of a drawn sheet line/arc (nx_draw_line / nx_draw_arc /
+        the nx_draw_thread rep tags). Lines anchor at the endpoint
+        midpoint; arcs anchor at the MID-SPAN point of the swept angle
+        (AskArcData; a 3/4 thread arc 90..360deg anchors at 225deg, a
+        full circle at 180deg - both live-probed 2026-11-14 第二十五班
+        with the arrow landing exactly on the curve). Live-probed
         convention: a sheet-curve leader goes through a NULL-view SetValue
         with sheet coordinates - the parent view makes NX reinterpret the
-        point as model coordinates and the arrow flies off. Lines only
-        (arcs need AskArcData anchoring - probe first). leader_side
-        selects which side of the text the stub leaves from (default:
-        inferred) in either family.
+        point as model coordinates and the arrow flies off (re-probed for
+        arcs, same result). leader_side selects which side of the text
+        the stub leaves from (default: inferred) in either family.
         """
         params: dict[str, Any] = {"text": text, "pos_x": pos_x, "pos_y": pos_y}
         if leader_curve_tag > 0:
