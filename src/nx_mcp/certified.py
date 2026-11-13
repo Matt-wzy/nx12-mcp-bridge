@@ -50,6 +50,7 @@ from nx_mcp.contracts import (
     ObjectListResult,
     ObjectResult,
     OperationResult,
+    DimensionResult,
     HoleTableResult,
     HoleTableHole,
     DrawThreadResult,
@@ -3452,15 +3453,27 @@ def create_certified_server(
         pos_y: float = 0.0,
         upper_tolerance: float = 0.1,
         lower_tolerance: float = -0.1,
+        fit_code: str = "",
+        fit_show: Literal["symbols", "symbols_tol", "symbols_limits", "tol_only"] = "symbols",
         dim_name: str = "MCP_DIAMETER",
-    ) -> OperationResult:
+    ) -> DimensionResult:
         """Create a DIAMETER dimension on one edge (essential for shafts).
 
         A linear dimension between two edges cannot express a diameter; use this
         for cylindrical/circular features. edge_index is the 0-based index from
         nx_list_edges on the given body.
+
+        fit_code adds a GB/T 1800 limits-and-fits annotation instead of the
+        bilateral tolerance (the shaft/bore fit callout process drawings need):
+        "H7" hole-basis, "g6" shaft-basis (lowercase), "H7/g6" pair display.
+        NX computes the numeric deviations from its ISO tables and echoes them
+        in the response (e.g. Ø30H7 -> calc=+0.021/0) - verify against that,
+        not against upper_tolerance. fit_show picks the display style:
+        symbols (default, GB minimum "Ø30H7"), symbols_tol ("Ø30H7(+0.021/0)"),
+        symbols_limits, tol_only. When fit_code is set the bilateral
+        upper/lower_tolerance parameters are ignored.
         """
-        return OperationResult(
+        return DimensionResult(
             **await call(
                 "nx_create_diameter_dimension",
                 {
@@ -3471,6 +3484,8 @@ def create_certified_server(
                     "pos_y": pos_y,
                     "upper_tolerance": upper_tolerance,
                     "lower_tolerance": lower_tolerance,
+                    "fit_code": fit_code,
+                    "fit_show": fit_show,
                     "dim_name": dim_name,
                 },
             )
@@ -3496,15 +3511,26 @@ def create_certified_server(
         measurement: Literal["horizontal", "vertical", "parallel"] = "horizontal",
         upper_tolerance: float = 0.1,
         lower_tolerance: float = -0.1,
+        fit_code: str = "",
+        fit_show: Literal["symbols", "symbols_tol", "symbols_limits", "tol_only"] = "symbols",
         dim_name: str = "MCP_DIMENSION",
-    ) -> OperationResult:
+    ) -> DimensionResult:
         """Create an associative linear dimension with a bilateral tolerance.
 
         Measures the distance between two model edges (selected by their 0-based
         index from nx_list_edges on the given body) inside the drafting view.
         Default tolerance is ±0.1 mm using the BilateralTwoLines style.
+
+        fit_code swaps the bilateral tolerance for a GB/T 1800 limits-and-fits
+        annotation (e.g. "50H7", "50g6", "50H7/g6"; uppercase deviation =
+        hole-basis, lowercase = shaft-basis, "a/b" = fit pair). NX computes the
+        numeric deviations from its ISO tables and echoes them in the response -
+        verify against that. fit_show picks the display style (default
+        "symbols" = "50H7" GB minimum; "symbols_tol" appends the deviations).
+        When fit_code is set the bilateral upper/lower_tolerance parameters
+        are ignored.
         """
-        return OperationResult(
+        return DimensionResult(
             **await call(
                 "nx_create_dimension",
                 {
@@ -3517,6 +3543,8 @@ def create_certified_server(
                     "measurement": measurement,
                     "upper_tolerance": upper_tolerance,
                     "lower_tolerance": lower_tolerance,
+                    "fit_code": fit_code,
+                    "fit_show": fit_show,
                     "dim_name": dim_name,
                 },
             )

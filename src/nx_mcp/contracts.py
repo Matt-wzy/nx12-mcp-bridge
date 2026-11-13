@@ -726,6 +726,24 @@ class OperationResult(BaseModel):
     message: str
 
 
+class DimensionResult(BaseModel):
+    """Created-dimension echo (nx_create_dimension / nx_create_diameter_dimension).
+
+    The loader answers OkJson("dimension", jid, ...); the jid is the dimension's
+    JournalIdentifier (session-scoped, same convention as other object ids) and
+    lets the AI reference the annotation it just created without a read-back.
+    2026-11-14 shift 27: fixes a pre-existing live bug - the adapt layer always
+    injected this key but OperationResult(extra=forbid) rejected it, so every
+    certified nx_create_dimension call died with extra_forbidden.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    dimension: str = ""
+    message: str
+
+
 class HoleTableHole(BaseModel):
     """One hole row of a created hole table (nx_create_hole_table)."""
 

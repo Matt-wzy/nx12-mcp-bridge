@@ -2141,3 +2141,75 @@ async def test_create_constraint_accepts_edge_refs():
          {"type": "concentric", "ref1": "PIN:e0", "ref2": "PLATE:e5",
           "save": False})
     ]
+from pathlib import Path
+
+import pytest
+from mcp.client import Client
+
+from nx_mcp.certified import CERTIFIED_TOOL_NAMES
+from nx_mcp.contracts import NXToolError
+from nx_mcp.server import create_server
+from nx_mcp.workspace import Workspace
+
+pytestmark = pytest.mark.integration
+
+
+class StubBridge:
+    async def call(self, method: str, params: dict):
+        return {
+            "connected": True,
+            "nx_version": "NX test",
+            "bridge_protocol": 1,
+            "active_part": None,
+        }
+
+
+class RecordingBridge:
+    def __init__(self, response: dict):
+        self.response = response
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, method: str, params: dict):
+        self.calls.append((method, params))
+        return self.response
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_diameter_dimension_fit_code_passthrough():
+    bridge = RecordingBridge({"status": "success", "message": "created", "dimension": "DIM1"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_diameter_dimension",
+            {"view_id": "0", "body_id": "1", "edge_index": 3,
+             "pos_x": 40.0, "pos_y": 20.0,
+             "fit_code": "H7/g6", "fit_show": "symbols_tol"},
+        )
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_create_diameter_dimension"
+    assert params["fit_code"] == "H7/g6"
+    assert params["fit_show"] == "symbols_tol"
+
+
+@pytest.mark.asyncio
+async def test_linear_dimension_fit_code_passthrough():
+    bridge = RecordingBridge({"status": "success", "message": "created", "dimension": "DIM2"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_dimension",
+            {"view_id": "0", "body_id": "1", "first_edge_index": 1,
+             "second_edge_index": 2, "pos_x": 10.0, "pos_y": 30.0,
+             "fit_code": "50H7/k6"},
+        )
+
+    assert result.is_error is False
+    _, params = bridge.calls[0]
+    assert params["fit_code"] == "50H7/k6"
+    # fit_show defaults to symbols (GB minimum display)
+    assert params["fit_show"] == "symbols"

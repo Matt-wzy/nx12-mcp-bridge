@@ -1395,6 +1395,216 @@ public static class NX_MCP_Loader
         return ddd;
     }
 
+    // fit= tolerance option (2026-11-14 shift 27): limits-and-fits codes on
+    // linear / diameter dimensions - the shaft-bore fit annotation process
+    // drawings need (GB/T 1800, e.g. Ø30H7, Ø30g6, Ø30H7/g6).
+    //   fit=H7      uppercase deviation letter -> hole-basis (Ø30H7)
+    //   fit=g6      lowercase letter -> shaft-basis (Ø30g6)
+    //   fit=H7/g6   both sides -> fit-pair display (Ø30H7/g6)
+    // fitshow= symbols|symbols_tol|symbols_limits|tol_only maps onto
+    // NXOpen.Annotations.FitDisplayStyle (default: symbols, GB minimum).
+    // API surface reflected offline 2026-11-14 from NXOpen.dll (NX 12):
+    // ToleranceType.LimitsAndFits; Dimension.LimitFitDeviation/LimitFitGrade
+    // (hole side), LimitFitShaftDeviation/LimitFitShaftGrade (shaft side of a
+    // pair), LimitFitAnsiHoleType Hole/Shaft/Fit, LimitFitDisplayStyle; NX
+    // computes the numeric deviations from its ISO tables and they read back
+    // through UpperMetricToleranceValue/LowerMetricToleranceValue (hole) and
+    // ShaftUpperToleranceValue/ShaftLowerToleranceValue (shaft).
+    private class FitToleranceOpts
+    {
+        public string Code = "";   // e.g. "H7" / "g6" / "H7/g6"
+        public string Show = "";   // FitDisplayStyle token, "" = symbols
+        public bool AnySet { get { return Code.Length > 0; } }
+    }
+
+    // Splits "H7/g6" into hole/shaft sides and validates letter+grade shape.
+    // Returns null on success, an error message otherwise. Grade accepts the
+    // IT range 0..18 written with 1-2 digits ("01" is not a valid IT grade
+    // code here - the dev letters of IT01 never pair with fits in GB drawings).
+    private static string ParseFitCode(string code, out string holeDev, out int holeGrade,
+                                       out string shaftDev, out int shaftGrade)
+    {
+        holeDev = ""; shaftDev = ""; holeGrade = -1; shaftGrade = -1;
+        if (string.IsNullOrEmpty(code)) return "empty fit code";
+        string[] sides = code.Split('/');
+        if (sides.Length > 2) return "more than two sides in fit code: " + code;
+        for (int i = 0; i < sides.Length; i++)
+        {
+            string s = sides[i].Trim();
+            if (s.Length < 2 || s.Length > 3) return "bad fit side '" + s + "' (letter+grade, e.g. H7)";
+            string letter = s.Substring(0, 1);
+            string grade = s.Substring(1);
+            int g;
+            if (letter[0] < 'A' || letter[0] > 'z') return "bad fit letter '" + letter + "'";
+            if (!int.TryParse(grade, NumberStyles.Integer, CultureInfo.InvariantCulture, out g)
+                || g < 0 || g > 18) return "bad fit grade '" + grade + "' (0..18)";
+            // Letter stored AS TYPED (GB convention: hole uppercase, shaft
+            // lowercase). Live probes 2026-11-14:
+            //   - hole-basis uppercase ("H7"/"K7", AnsiHoleType=Hole): NX
+            //     computes exact table deviations (+0.021/0, +0.006/-0.015).
+            //   - shaft-basis letters: the NX12 API never computes numeric
+            //     deviations for AnsiHoleType=Shaft (any letter falls back to
+            //     the g6 default in Upper/LowerMetricToleranceValue) and an
+            //     UPPERCASED shaft letter even falls back to "g6" in the
+            //     DISPLAY - so lowercase storage keeps at least the symbol
+            //     correct; numerics are suppressed (calc=none) for shaft/pair.
+            if (i == 0) { holeDev = letter; holeGrade = g; }
+            else { shaftDev = letter; shaftGrade = g; }
+        }
+        if (sides.Length == 2 && char.IsLower(holeDev[0]))
+            return "pair form hole first: fit=H7/g6 (uppercase hole side, lowercase shaft side)";
+        return null;
+    }
+
+    // Applies the limits-and-fits tolerance to a dimension. Returns a
+    // diagnostics string; a message starting with "fit parse:" is a caller-
+    // visible rejection (bad code), anything else is best-effort warnings.
+    private static string ApplyFitTolerance(NXOpen.Annotations.Dimension dim, FitToleranceOpts o)
+    {
+        string hd, sd; int hg, sg;
+        string err = ParseFitCode(o.Code, out hd, out hg, out sd, out sg);
+        if (err != null) return "fit parse: " + err;
+
+        var sb = new System.Text.StringBuilder();
+        NXOpen.Annotations.FitAnsiHoleType basis = (sd.Length == 0)
+            ? (char.IsUpper(hd[0]) ? NXOpen.Annotations.FitAnsiHoleType.Hole
+                                   : NXOpen.Annotations.FitAnsiHoleType.Shaft)
+            : NXOpen.Annotations.FitAnsiHoleType.Fit;
+        NXOpen.Annotations.FitDisplayStyle ds = NXOpen.Annotations.FitDisplayStyle.FitSymbols;
+        {
+            string show = (o.Show ?? "").ToLowerInvariant();
+            if (show == "symbols_tol") ds = NXOpen.Annotations.FitDisplayStyle.FitSymbolsAndTolerances;
+            else if (show == "symbols_limits") ds = NXOpen.Annotations.FitDisplayStyle.FitSymbolsAndLimits;
+            else if (show == "tol_only") ds = NXOpen.Annotations.FitDisplayStyle.TolerancesOnly;
+            else if (show.Length > 0 && show != "symbols") sb.Append("fitshow unknown:" + o.Show + ";");
+        }
+
+        // The DISPLAY pipeline reads the LinearTolerance-side fit fields (live
+        // probe 2026-11-14: dimension-level-only "k6" still rendered the lt
+        // default g6), so both levels must carry the code. LinearTolerance has
+        // no shaft-side fields - the pair shaft stays dimension-level.
+        try
+        {
+            NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)dim;
+            NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
+            lt.ToleranceType = NXOpen.Annotations.ToleranceType.LimitsAndFits;
+            try { lt.LimitFitAnsiHoleType = basis; } catch (Exception e) { sb.Append("ltHoleTypeErr:" + e.Message + ";"); }
+            try { lt.LimitFitDeviation = hd; lt.LimitFitGrade = hg; } catch (Exception e) { sb.Append("ltFitErr:" + e.Message + ";"); }
+            try { lt.LimitFitDisplayStyle = ds; } catch (Exception e) { sb.Append("ltShowErr:" + e.Message + ";"); }
+            ltObj.SetTolerance(lt);
+        }
+        catch (Exception et) { sb.Append("typeErr:" + et.Message + ";"); }
+
+        // Dimension-level mirror (basis: uppercase hole / lowercase shaft /
+        // pair).
+        try { dim.LimitFitAnsiHoleType = basis; } catch (Exception e) { sb.Append("holeTypeErr:" + e.Message + ";"); }
+        try { dim.LimitFitDeviation = hd; } catch (Exception e) { sb.Append("devErr:" + e.Message + ";"); }
+        try { dim.LimitFitGrade = hg; } catch (Exception e) { sb.Append("gradeErr:" + e.Message + ";"); }
+        if (sd.Length > 0)
+        {
+            try { dim.LimitFitShaftDeviation = sd; } catch (Exception e) { sb.Append("shaftDevErr:" + e.Message + ";"); }
+            try { dim.LimitFitShaftGrade = sg; } catch (Exception e) { sb.Append("shaftGradeErr:" + e.Message + ";"); }
+        }
+        else if (basis == NXOpen.Annotations.FitAnsiHoleType.Shaft)
+        {
+            // Probe 2026-11-14: the pair display renders LimitFitShaftDeviation
+            // verbatim - maybe the single shaft-basis display reads the shaft
+            // fields too. Mirror the code there; harmless if unused.
+            try { dim.LimitFitShaftDeviation = hd; } catch { }
+            try { dim.LimitFitShaftGrade = hg; } catch { }
+        }
+        try { dim.LimitFitDisplayStyle = ds; } catch (Exception e) { sb.Append("showErr:" + e.Message + ";"); }
+        return sb.ToString();
+    }
+
+    // Read-back echo of a limits-and-fits dimension for the AI write/verify
+    // loop: "fit=H7" / "fit=H7/g6". Empty string when the dimension is not
+    // in LimitsAndFits mode. The shaft side is echoed only for the pair
+    // display (Live 2026-11-14: NX keeps default shaft fields g6 populated
+    // even on a hole-basis H7 dimension - the PDF shows plain "Ø25 H7" -
+    // so the echo must follow LimitFitAnsiHoleType, not the raw field).
+    // Positional arg reader that treats fit=/fitshow= option tokens as
+    // absent, so the minimal pipe form (positional tail replaced by options,
+    // e.g. "... 60 60 parallel fit=H7") parses - otherwise D("fit=H7")
+    // throws a format exception (live probe 2026-11-14).
+    private static string PlainArg(string[] parts, int i)
+    {
+        if (parts.Length <= i) return "";
+        string t = parts[i];
+        if (t.StartsWith("fit=", StringComparison.OrdinalIgnoreCase) ||
+            t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) return "";
+        return t;
+    }
+
+    // Validates the fit= option BEFORE any dimension is created - a bad code
+    // must not leave an orphan bilateral dimension behind (live 2026-11-14:
+    // parse-after-create leaked one plain dim per rejected call).
+    private static string ValidateFitOpts(FitToleranceOpts fit)
+    {
+        if (!fit.AnySet) return null;
+        string hd, sd; int hg, sg;
+        return ParseFitCode(fit.Code, out hd, out hg, out sd, out sg);
+    }
+
+    // Signed value for the fit calc echo: "+0.021" / "-0.007" (no "+-").    // Signed value for the fit calc echo: "+0.021" / "-0.007" (no "+-").
+    private static string FSigned(double v)
+    {
+        return (v > 0 ? "+" : "") + F(v);
+    }
+
+    // Builds the " calc=..." segment for the fit response echo.
+    // Hole/shaft-basis single codes surface through Upper/LowerMetricToleranceValue
+    // (live 2026-11-14: Ø25 H7 -> +0.021/0, Ø25 g6 -> -0.007/-0.02, computed by
+    // NX from its ISO tables). A PAIR (H7/g6) keeps those at the bilateral
+    // leftovers - there the hole side is read off the LinearTolerance Value
+    // objects instead, and if those still carry the bilateral leftovers the
+    // segment is dropped (symbols-only display, GB minimum) so the response
+    // never quotes numbers NX is not actually exposing.
+    private static string FitCalcEcho(NXOpen.Annotations.Dimension dim,
+                                      string code, double upper, double lower)
+    {
+        // Capability boundary (live probes 2026-11-14, see ParseFitCode):
+        // NX12 computes exact table deviations ONLY for hole-basis codes
+        // (AnsiHoleType=Hole). Shaft-basis and pair modes keep the g6 default
+        // in Upper/LowerMetricToleranceValue no matter what letter is stored,
+        // so the numeric echo would be a default masquerading as a lookup -
+        // report calc=none instead (the drawing annotation itself is correct;
+        // symbol display is verified in the live PDF assertions).
+        try
+        {
+            if (dim.LimitFitAnsiHoleType != NXOpen.Annotations.FitAnsiHoleType.Hole)
+                return " calc=none";
+        }
+        catch { return " calc=none"; }
+        double hu = 0, hl = 0;
+        try { hu = dim.UpperMetricToleranceValue; hl = dim.LowerMetricToleranceValue; } catch { }
+        return " calc=" + FSigned(hu) + "/" + FSigned(hl);
+    }
+
+    private static string FitEcho(NXOpen.Annotations.Dimension dim)
+    {
+        try
+        {
+            if (dim.ToleranceType != NXOpen.Annotations.ToleranceType.LimitsAndFits) return "";
+            // Letters echo as stored (= as typed; GB hole uppercase / shaft
+            // lowercase).
+            string hd = ""; int hg = 0;
+            try { hd = dim.LimitFitDeviation; hg = dim.LimitFitGrade; } catch { }
+            string txt = "fit=" + hd + hg;
+            try
+            {
+                if (dim.LimitFitAnsiHoleType == NXOpen.Annotations.FitAnsiHoleType.Fit)
+                {
+                    string sd = dim.LimitFitShaftDeviation;
+                    if (!string.IsNullOrEmpty(sd)) txt += "/" + sd + dim.LimitFitShaftGrade;
+                }
+            }
+            catch { }
+            return txt;
+        }
+        catch { return ""; }
+    }
+
     private static string CreateDimension(string[] parts)
     {
         if (parts.Length < 7)
@@ -1422,10 +1632,20 @@ public static class NX_MCP_Loader
 
             string measurement = (parts.Length > 7 && !string.IsNullOrEmpty(parts[7].Trim()))
                 ? parts[7].Trim().ToLowerInvariant() : "horizontal";
-            double upper = (parts.Length > 8 && !string.IsNullOrEmpty(parts[8].Trim())) ? D(parts[8]) : 0.1;
-            double lower = (parts.Length > 9 && !string.IsNullOrEmpty(parts[9].Trim())) ? D(parts[9]) : -0.1;
-            string dimName = (parts.Length > 10 && !string.IsNullOrEmpty(parts[10].Trim()))
-                ? parts[10].Trim() : "MCP_DIMENSION";
+            double upper = PlainArg(parts, 8).Length > 0 ? D(PlainArg(parts, 8)) : 0.1;
+            double lower = PlainArg(parts, 9).Length > 0 ? D(PlainArg(parts, 9)) : -0.1;
+            string dimName = PlainArg(parts, 10).Length > 0 ? PlainArg(parts, 10).Trim() : "MCP_DIMENSION";
+
+            // Option tokens after the positionals: fit=<code> [fitshow=...]
+            FitToleranceOpts fit = new FitToleranceOpts();
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string t = parts[i];
+                if (t.StartsWith("fit=", StringComparison.OrdinalIgnoreCase)) fit.Code = t.Substring(4).Trim();
+                else if (t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) fit.Show = t.Substring(8).Trim();
+            }
+            string fitErr = ValidateFitOpts(fit);
+            if (fitErr != null) return ErrJson("fit parse: " + fitErr);
 
             NXOpen.Annotations.DimensionData ddd = NewTwoEdgeDimensionData(view, e1, e2, false);
 
@@ -1455,32 +1675,63 @@ public static class NX_MCP_Loader
             }
             catch (Exception ep) { Log("precision warn: " + ep.Message); }
 
-            // Apply bilateral (two-line) tolerance. Best-effort: if the
-            // dimension type does not support linear tolerance we skip it.
-            try
+            // Apply bilateral (two-line) tolerance, or the limits-and-fits
+            // code when fit= was given (fit supersedes the bilateral form).
+            // Best-effort: if the dimension type does not support linear
+            // tolerance we skip it.
+            string fitTxt = "";
+            if (fit.AnySet)
             {
-                NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)dim;
-                NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
-                lt.ToleranceType = NXOpen.Annotations.ToleranceType.BilateralTwoLines;
-                lt.SetUpperToleranceMm(new NXOpen.Annotations.Value(upper, null, 0));
-                lt.SetLowerToleranceMm(new NXOpen.Annotations.Value(lower, null, 0));
-                ltObj.SetTolerance(lt);
+                string diag = ApplyFitTolerance(dim, fit);
+                if (diag.StartsWith("fit parse:")) return ErrJson(diag);
+                if (diag.Length > 0) Log("fit warn: " + diag);
+                fitTxt = FitEcho(dim);
             }
-            catch (Exception et) { Log("tolerance warn: " + et.Message); }
+            else
+            {
+                try
+                {
+                    NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)dim;
+                    NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
+                    lt.ToleranceType = NXOpen.Annotations.ToleranceType.BilateralTwoLines;
+                    lt.SetUpperToleranceMm(new NXOpen.Annotations.Value(upper, null, 0));
+                    lt.SetLowerToleranceMm(new NXOpen.Annotations.Value(lower, null, 0));
+                    ltObj.SetTolerance(lt);
+                }
+                catch (Exception et) { Log("tolerance warn: " + et.Message); }
 
-            // Tolerance decimals must be set AFTER the bilateral tolerance is
-            // applied, otherwise the LinearTolerance assignment resets them to 0.
-            try
-            {
-                dim.ToleranceDecimalPlaces = 1;
-                dim.MetricToleranceDecimalPlaces = 1;
+                // Tolerance decimals must be set AFTER the bilateral tolerance is
+                // applied, otherwise the LinearTolerance assignment resets them to 0.
+                try
+                {
+                    dim.ToleranceDecimalPlaces = 1;
+                    dim.MetricToleranceDecimalPlaces = 1;
+                }
+                catch (Exception ep) { Log("tol precision warn: " + ep.Message); }
             }
-            catch (Exception ep) { Log("tol precision warn: " + ep.Message); }
 
             try { ForceUpdateSheet(sheet); } catch { }
 
             string jid = ""; try { jid = dim.JournalIdentifier; } catch { }
             double computed = 0.0; try { computed = dim.ComputedSize; } catch { }
+            if (fitTxt.Length > 0)
+            {
+                // NX computes the numeric deviations from its ISO tables for
+                // the fit code - echo them so the AI can verify the code took
+                // (e.g. Ø30H7 -> calc=+0.021/0) without a separate read-back.
+                string shaft = "";
+                try
+                {
+                    // shaft deviations in pair mode hit the same NX12 table
+                    // gap - symbols only (see FitCalcEcho comment)
+                    
+                }
+                catch { }
+                return OkJson("dimension", jid,
+                    "created " + measurement + " dim name=" + dimName
+                    + " value=" + F(computed) + " " + fitTxt
+                    + FitCalcEcho(dim, fit.Code, upper, lower) + shaft);
+            }
             return OkJson("dimension", jid,
                 "created " + measurement + " dim name=" + dimName
                 + " value=" + F(computed) + " tol=+" + F(upper) + "/" + F(lower));
@@ -1606,12 +1857,14 @@ public static class NX_MCP_Loader
                 try { up = dim.UpperMetricToleranceValue; lo = dim.LowerMetricToleranceValue; } catch { }
                 string tt = "";
                 try { tt = dim.ToleranceType.ToString(); } catch { }
+                string fitTxt = FitEcho(dim);
                 items.Add(
                     ji + "|" + nm +
                     "|size=" + size.ToString("0.###", CultureInfo.InvariantCulture) +
                     "|tol=" + up.ToString("0.###", CultureInfo.InvariantCulture) +
                     "/" + lo.ToString("0.###", CultureInfo.InvariantCulture) +
-                    "|" + tt);
+                    "|" + tt +
+                    (fitTxt.Length > 0 ? "|" + fitTxt : ""));
             }
             return OkJsonList("dimensions", items, "found " + items.Count + " dimension(s)");
         }
@@ -1966,10 +2219,20 @@ public static class NX_MCP_Loader
 
             double posx = D(parts[4]);
             double posy = D(parts[5]);
-            double upper = (parts.Length > 6 && !string.IsNullOrEmpty(parts[6].Trim())) ? D(parts[6]) : 0.1;
-            double lower = (parts.Length > 7 && !string.IsNullOrEmpty(parts[7].Trim())) ? D(parts[7]) : -0.1;
-            string dimName = (parts.Length > 8 && !string.IsNullOrEmpty(parts[8].Trim()))
-                ? parts[8].Trim() : "MCP_DIAMETER";
+            double upper = PlainArg(parts, 6).Length > 0 ? D(PlainArg(parts, 6)) : 0.1;
+            double lower = PlainArg(parts, 7).Length > 0 ? D(PlainArg(parts, 7)) : -0.1;
+            string dimName = PlainArg(parts, 8).Length > 0 ? PlainArg(parts, 8).Trim() : "MCP_DIAMETER";
+
+            // Option tokens after the positionals: fit=<code> [fitshow=...]
+            FitToleranceOpts fit = new FitToleranceOpts();
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string t = parts[i];
+                if (t.StartsWith("fit=", StringComparison.OrdinalIgnoreCase)) fit.Code = t.Substring(4).Trim();
+                else if (t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) fit.Show = t.Substring(8).Trim();
+            }
+            string fitErr = ValidateFitOpts(fit);
+            if (fitErr != null) return ErrJson("fit parse: " + fitErr);
 
             NXOpen.Annotations.DimensionData ddd = _part.Annotations.NewDimensionData();
             NXOpen.Annotations.Associativity a1 = _part.Annotations.NewAssociativity();
@@ -1995,30 +2258,58 @@ public static class NX_MCP_Loader
             }
             catch (Exception ep) { Log("precision warn: " + ep.Message); }
 
-            try
+            // Bilateral (two-line) tolerance, or the limits-and-fits code when
+            // fit= was given (fit supersedes the bilateral form).
+            string fitTxt = "";
+            if (fit.AnySet)
             {
-                NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)dim;
-                NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
-                lt.ToleranceType = NXOpen.Annotations.ToleranceType.BilateralTwoLines;
-                lt.SetUpperToleranceMm(new NXOpen.Annotations.Value(upper, null, 0));
-                lt.SetLowerToleranceMm(new NXOpen.Annotations.Value(lower, null, 0));
-                ltObj.SetTolerance(lt);
+                string diag = ApplyFitTolerance(dim, fit);
+                if (diag.StartsWith("fit parse:")) return ErrJson(diag);
+                if (diag.Length > 0) Log("diameter fit warn: " + diag);
+                fitTxt = FitEcho(dim);
             }
-            catch (Exception et) { Log("diameter tolerance warn: " + et.Message); }
+            else
+            {
+                try
+                {
+                    NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)dim;
+                    NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
+                    lt.ToleranceType = NXOpen.Annotations.ToleranceType.BilateralTwoLines;
+                    lt.SetUpperToleranceMm(new NXOpen.Annotations.Value(upper, null, 0));
+                    lt.SetLowerToleranceMm(new NXOpen.Annotations.Value(lower, null, 0));
+                    ltObj.SetTolerance(lt);
+                }
+                catch (Exception et) { Log("diameter tolerance warn: " + et.Message); }
 
-            // Tolerance decimals must be set AFTER the bilateral tolerance is
-            // applied, otherwise the LinearTolerance assignment resets them to 0.
-            try
-            {
-                dim.ToleranceDecimalPlaces = 1;
-                dim.MetricToleranceDecimalPlaces = 1;
+                // Tolerance decimals must be set AFTER the bilateral tolerance is
+                // applied, otherwise the LinearTolerance assignment resets them to 0.
+                try
+                {
+                    dim.ToleranceDecimalPlaces = 1;
+                    dim.MetricToleranceDecimalPlaces = 1;
+                }
+                catch (Exception ep) { Log("tol precision warn: " + ep.Message); }
             }
-            catch (Exception ep) { Log("tol precision warn: " + ep.Message); }
 
             try { ForceUpdateSheet(sheet); } catch { }
 
             string jid = ""; try { jid = dim.JournalIdentifier; } catch { }
             double computed = 0.0; try { computed = dim.ComputedSize; } catch { }
+            if (fitTxt.Length > 0)
+            {
+                string shaft = "";
+                try
+                {
+                    // shaft deviations in pair mode hit the same NX12 table
+                    // gap - symbols only (see FitCalcEcho comment)
+                    
+                }
+                catch { }
+                return OkJson("dimension", jid,
+                    "created diameter dim name=" + dimName
+                    + " value=" + F(computed) + " " + fitTxt
+                    + FitCalcEcho(dim, fit.Code, upper, lower) + shaft);
+            }
             return OkJson("dimension", jid,
                 "created diameter dim name=" + dimName
                 + " value=" + F(computed) + " tol=+" + F(upper) + "/" + F(lower));

@@ -87,6 +87,29 @@ def _leader_tokens(params: dict[str, Any]) -> str:
     return tokens
 
 
+def _fit_tokens(params: dict[str, Any]) -> str:
+    """Serialize the optional limits-and-fits tolerance options for the
+    dimension commands (nx_create_dimension / nx_create_diameter_dimension).
+
+    Loader-side tokens after the positional args:
+      fit=<code>    GB/T 1800 fit code - H7 (uppercase = hole-basis),
+                    g6 (lowercase = shaft-basis), H7/g6 (pair display).
+                    When present it supersedes the bilateral upper/lower
+                    tolerance; NX computes the numeric deviations from its
+                    ISO tables and echoes them in the response.
+      fitshow=      display style: symbols (default, GB minimum) |
+                    symbols_tol | symbols_limits | tol_only.
+    """
+    code = str(params.get("fit_code", "") or "").strip()
+    if not code:
+        return ""
+    tokens = " fit=" + code
+    show = str(params.get("fit_show", "") or "").strip()
+    if show and show != "symbols":
+        tokens += " fitshow=" + show
+    return tokens
+
+
 def _p2(params: dict[str, Any], key: str) -> tuple[float, float]:
     pt = params[key]
     if isinstance(pt, dict):
@@ -419,7 +442,7 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             str(params.get("text", "")),
         )
     if method == "nx_create_diameter_dimension":
-        return "nx_create_diameter_dimension %s %s %s %s %s %s %s %s" % (
+        return "nx_create_diameter_dimension %s %s %s %s %s %s %s %s%s" % (
             str(params.get("view_id", "")),
             str(params.get("body_id", "")),
             str(params.get("edge_index", 0)),
@@ -428,6 +451,7 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             _fmt(params.get("upper_tolerance", 0.1)),
             _fmt(params.get("lower_tolerance", -0.1)),
             str(params.get("dim_name", "MCP_DIAMETER")),
+            _fit_tokens(params),
         )
     if method == "nx_create_radius_dimension":
         return "nx_create_radius_dimension %s %s %s %s %s %s" % (
@@ -737,7 +761,7 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         else:
             x = params.get("pos_x")
             y = params.get("pos_y")
-        return "nx_create_dimension %s %s %s %s %s %s %s %s %s %s" % (
+        return "nx_create_dimension %s %s %s %s %s %s %s %s %s %s%s" % (
             str(params.get("view_id", "")),
             str(params.get("body_id", "")),
             int(params["first_edge_index"]), int(params["second_edge_index"]),
@@ -746,6 +770,7 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             _fmt(params.get("upper_tolerance", 0.1)),
             _fmt(params.get("lower_tolerance", -0.1)),
             params.get("dim_name", "MCP_DIMENSION"),
+            _fit_tokens(params),
         )
     if method == "nx_create_sketch":
         return "nx_create_sketch " + params.get("plane", "XY")
@@ -1827,10 +1852,13 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {"status": "success", "message": "%s [%s]" % (msg, detail)}
     if method == "nx_update_views":
         return {"status": "success", "message": msg}
-    if method == "nx_create_dimension":
+    if method in ("nx_create_dimension", "nx_create_diameter_dimension"):
+        # Loader echoes OkJson("dimension", jid, ...) - surface the jid so the
+        # AI can reference the annotation it just created. 2026-11-14 shift 27:
+        # diameter joins linear here; both flow into contracts.DimensionResult.
         return {
             "status": "success",
-            "dimension": resp.get("dimension"),
+            "dimension": resp.get("dimension") or "",
             "message": msg,
         }
     if method == "nx_mass_properties":

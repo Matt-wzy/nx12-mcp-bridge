@@ -262,6 +262,74 @@ def test_measure_angle_wire_format():
     assert cmd == "nx_measure_angle 1 2 5"
 
 
+# ---- fit= limits-and-fits tolerance tokens (2026-11-14 shift 27) ----------
+
+def test_diameter_dimension_wire_fit_tokens():
+    cmd = _command(
+        "nx_create_diameter_dimension",
+        {"view_id": "0", "body_id": "1", "edge_index": 3,
+         "pos_x": 40.0, "pos_y": 20.0, "fit_code": "H7"},
+    )
+    assert cmd.endswith(" fit=H7")
+
+
+def test_diameter_dimension_wire_fit_pair_and_show():
+    cmd = _command(
+        "nx_create_diameter_dimension",
+        {"view_id": "0", "body_id": "1", "edge_index": 3,
+         "pos_x": 40.0, "pos_y": 20.0,
+         "fit_code": "H7/g6", "fit_show": "symbols_tol"},
+    )
+    assert cmd.endswith(" fit=H7/g6 fitshow=symbols_tol")
+
+
+def test_diameter_dimension_wire_fit_default_show_omitted():
+    # fitshow defaults to symbols (GB minimum); the token is only sent
+    # when the caller picks a non-default style.
+    cmd = _command(
+        "nx_create_diameter_dimension",
+        {"view_id": "0", "body_id": "1", "edge_index": 3,
+         "pos_x": 40.0, "pos_y": 20.0,
+         "fit_code": "g6", "fit_show": "symbols"},
+    )
+    assert cmd.endswith(" fit=g6")
+
+
+def test_diameter_dimension_wire_without_fit_unchanged():
+    cmd = _command(
+        "nx_create_diameter_dimension",
+        {"view_id": "0", "body_id": "1", "edge_index": 3,
+         "pos_x": 40.0, "pos_y": 20.0, "upper_tolerance": 0.1,
+         "lower_tolerance": -0.1, "dim_name": "MCP_DIAMETER"},
+    )
+    assert cmd == (
+        "nx_create_diameter_dimension 0 1 3 40 20 0.1 -0.1 MCP_DIAMETER"
+    )
+
+
+def test_linear_dimension_wire_fit_tokens():
+    cmd = _command(
+        "nx_create_dimension",
+        {"view_id": "0", "body_id": "1", "first_edge_index": 1,
+         "second_edge_index": 2, "pos_x": 10.0, "pos_y": 30.0,
+         "fit_code": "50H7/k6"},
+    )
+    assert cmd.endswith(" fit=50H7/k6")
+
+
+def test_linear_dimension_wire_without_fit_unchanged():
+    cmd = _command(
+        "nx_create_dimension",
+        {"view_id": "0", "body_id": "1", "first_edge_index": 1,
+         "second_edge_index": 2, "pos_x": 10.0, "pos_y": 30.0,
+         "measurement": "horizontal", "upper_tolerance": 0.1,
+         "lower_tolerance": -0.1, "dim_name": "MCP_DIMENSION"},
+    )
+    assert cmd == (
+        "nx_create_dimension 0 1 1 2 10 30 horizontal 0.1 -0.1 MCP_DIMENSION"
+    )
+
+
 def test_mass_properties_per_body_flag():
     cmd = _command(
         "nx_mass_properties",
