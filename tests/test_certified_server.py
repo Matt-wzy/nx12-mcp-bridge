@@ -1165,6 +1165,34 @@ async def test_draw_thread_rejects_llead_without_label():
 
 
 @pytest.mark.asyncio
+async def test_move_view_maps_fields():
+    # 2026-11-14 第二十五班: view moved so its border CENTRE lands on the
+    # request point; read-back verified loader-side, no-op echoes moved=False
+    resp = {
+        "status": "success", "moved": True, "before": [124.74, 60.0],
+        "after": [200.0, 80.0],
+        "border_after": [186.15, 66.15, 213.85, 93.85],
+        "message": "view moved to (200,80)",
+    }
+    bridge = RecordingBridge(resp)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_move_view", {"view_id": "ORTHO@2", "x": 200.0, "y": 80.0},
+        )
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_move_view"
+    assert params == {"view_id": "ORTHO@2", "x": 200.0, "y": 80.0}
+    sc = result.structured_content
+    assert sc["moved"] is True
+    assert sc["after"] == [200.0, 80.0]
+    assert sc["border_after"] == [186.15, 66.15, 213.85, 93.85]
+
+
+@pytest.mark.asyncio
 async def test_draw_thread_rejects_pos_without_label():
     bridge = RecordingBridge(_draw_thread_bridge_response())
     server = create_server(bridge)

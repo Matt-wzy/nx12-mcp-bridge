@@ -677,6 +677,26 @@ class MoveAnnotationResult(BaseModel):
     message: str = ""
 
 
+class MoveViewResult(BaseModel):
+    """Result of nx_move_view (2026-11-14 第二十五班): a drawing view moved
+    so its border CENTRE lands on the requested sheet point - the same
+    convention as view placement (border centre == placement point).
+    before/after are the border centres around the call, border_after the
+    full [xmin, ymin, xmax, ymax] rectangle after the move, and moved=False
+    means the view was already at the target (no-op, not an error). The
+    loader verifies the landing explicitly - an off-target move never
+    reaches this model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    moved: bool = False
+    before: list[float] = Field(default_factory=list)
+    after: list[float] = Field(default_factory=list)
+    border_after: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
 class LayoutCheckResult(BaseModel):
     """Result of nx_check_drawing_layout (annotation quality closed loop).
 

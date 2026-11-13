@@ -629,6 +629,8 @@ public static class NX_MCP_Loader
                 return ReadAnnotations(parts);
             case "nx_read_view_borders":
                 return ReadViewBorders(parts);
+            case "nx_move_view":
+                return MoveDrawingView(parts);
             case "nx_move_annotation":
                 return MoveAnnotation(parts);
             case "nx_list_attributes":
@@ -3691,6 +3693,75 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("read_view_borders failed: " + e.Message);
+        }
+    }
+
+    // nx_move_view <view_id> <x> <y> - move a drawing view so its border
+    // CENTRE lands at the given sheet point (same convention as view
+    // placement: nx_read_view_borders centre == the placement point, live
+    // 2026-11-11). Implementation (2026-11-14 shift 25): read the border
+    // centre, translate the view's DrawingReferencePoint by the delta via
+    // UF_DRAW_move_view, then read the border back and demand the centre
+    // hit the request (explicit error otherwise). Closes the drawing
+    // layout loop: nx_read_view_borders -> (overlap) -> nx_move_view for
+    // VIEWS, nx_move_annotation for annotations. Related views (projections
+    // anchored to a parent) may drag along or refuse - the read-back is the
+    // arbiter either way.
+    private static string MoveDrawingView(string[] parts)
+    {
+        if (parts.Length < 4)
+            return ErrJson("usage: nx_move_view <view_id> <x> <y>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            DrawingSheet sheet;
+            // STRICT resolver: name/jid/0-based index from
+            // nx_list_drafting_views - a wrong view id must error, not
+            // silently move the first view on the sheet.
+            DraftingView view = ResolveViewStrict(parts[1].Trim(), out sheet);
+            double tx, ty;
+            if (!double.TryParse(parts[2], NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out tx))
+                return ErrJson("x is not a number: " + parts[2]);
+            if (!double.TryParse(parts[3], NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out ty))
+                return ErrJson("y is not a number: " + parts[3]);
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            double[] b0 = new double[4];
+            try { uf.Draw.AskViewBorders(view.Tag, b0); }
+            catch (Exception eb) { return ErrJson("view border lookup failed: " + eb.Message); }
+            double cx0 = (b0[0] + b0[2]) / 2.0, cy0 = (b0[1] + b0[3]) / 2.0;
+            double dx = tx - cx0, dy = ty - cy0;
+            if (Math.Abs(dx) < 0.005 && Math.Abs(dy) < 0.005)
+                return "{\"ok\":true,\"moved\":false,\"before\":[" + V3(cx0) + ","
+                    + V3(cy0) + "],\"after\":[" + V3(cx0) + "," + V3(cy0)
+                    + "],\"result\":\"" + Esc("view already at ("
+                    + V3(tx) + "," + V3(ty) + ")") + "\"}";
+            Point3d rp = view.GetDrawingReferencePoint();
+            double[] newRef = new double[] { rp.X + dx, rp.Y + dy };
+            uf.Draw.MoveView(view.Tag, newRef);
+            double[] b1 = new double[4];
+            try { uf.Draw.AskViewBorders(view.Tag, b1); }
+            catch (Exception eb) { return ErrJson("post-move border lookup failed: " + eb.Message); }
+            double cx1 = (b1[0] + b1[2]) / 2.0, cy1 = (b1[1] + b1[3]) / 2.0;
+            double err = Math.Abs(cx1 - tx) + Math.Abs(cy1 - ty);
+            if (err > 0.01)
+                return ErrJson("view did not land where asked (centre err "
+                    + err.ToString("G3", CultureInfo.InvariantCulture)
+                    + " - target (" + V3(tx) + "," + V3(ty) + "), landed ("
+                    + V3(cx1) + "," + V3(cy1) + "))");
+            try { _part.DrawingSheets.RefreshCurrentSheet(); } catch { }
+            return "{\"ok\":true,\"moved\":true,\"before\":[" + V3(cx0) + ","
+                + V3(cy0) + "],\"after\":[" + V3(cx1) + "," + V3(cy1)
+                + "],\"border_after\":[" + V3(b1[0]) + "," + V3(b1[1]) + ","
+                + V3(b1[2]) + "," + V3(b1[3])
+                + "],\"result\":\"" + Esc("view moved to (" + V3(tx) + ","
+                + V3(ty) + ")") + "\"}";
+        }
+        catch (Exception e)
+        {
+            return ErrJson("move_view failed: " + e.Message);
         }
     }
 

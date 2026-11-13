@@ -28,6 +28,7 @@ from nx_mcp.contracts import (
     ImportAttrsResult,
     LayoutCheckResult,
     MoveAnnotationResult,
+    MoveViewResult,
     ViewBordersResult,
     DatumAxisResult,
     DatumPlaneResult,
@@ -732,6 +733,10 @@ CERTIFIED_TOOL_NAMES = {
     "nx_read_annotations",
     "nx_read_view_borders",
     "nx_move_annotation",
+    # 视图移动（布局修复闭环的视图侧执行器，2026-11-14 第二十五班）：
+    # nx_read_view_borders 发现视图重叠/出图框 → nx_move_view 挪视图
+    # → 复检清零 → nx_export_pdf；边框中心落位读回自校验
+    "nx_move_view",
     "nx_check_drawing_layout",
     # 阶梯剖（向剖切线追加割段，NX 自动转折更新；多孔零件工艺图常用）
     "nx_add_section_segment",
@@ -3950,6 +3955,24 @@ def create_certified_server(
         the fix with nx_check_drawing_layout."""
         return MoveAnnotationResult(**await call(
             "nx_move_annotation", {"tag": int(tag), "x": x, "y": y}))
+
+    @mcp.tool()
+    async def nx_move_view(view_id: str, x: float, y: float) -> MoveViewResult:
+        """Move a drawing view so its border CENTRE lands at (x, y) in sheet
+        coordinates (视图移动 - 布局修复闭环的视图侧执行器).
+
+        Same placement convention as view creation: the border centre lands
+        exactly on the requested point (2026-11-14 第二十五班 live-probed,
+        read-back verified - the loader re-reads the border rectangle after
+        the move and refuses off-target landings). Use nx_list_drafting_views
+        ids (name / journal id / 0-based index). Get the current layout from
+        nx_read_view_borders, detect overlaps with nx_check_drawing_layout,
+        move views here / annotations with nx_move_annotation, re-check, then
+        nx_export_pdf. moved=False means the view was already at the target.
+        Note: sheet curves drawn by nx_draw_line/nx_draw_arc/thread reps do
+        NOT follow the view (same limitation as those tools' documentation)."""
+        return MoveViewResult(**await call(
+            "nx_move_view", {"view_id": str(view_id), "x": float(x), "y": float(y)}))
 
     @mcp.tool()
     async def nx_check_drawing_layout(

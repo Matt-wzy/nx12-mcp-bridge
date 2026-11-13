@@ -1723,6 +1723,7 @@ def test_sheet_curve_adapt_readback():
         FeatureExpListResult,
         FeatureExpSetResult,
         MoveAnnotationResult,
+        MoveViewResult,
         ViewBordersResult,
     )
     from nx_mcp.loader_bridge import _adapt
@@ -1774,6 +1775,43 @@ def test_sheet_curve_adapt_readback():
     )
     assert adapted["before"] == [90.0, 15.0]
     MoveAnnotationResult(**adapted)
+
+
+def test_move_view_wire_and_adapt():
+    # 2026-11-14 第二十五班: view moved so its border CENTRE lands on the
+    # request point (layout-repair loop actuator for views).
+    from nx_mcp.contracts import MoveViewResult
+    from nx_mcp.loader_bridge import _adapt
+    assert (
+        _command("nx_move_view", {"view_id": "ORTHO@2", "x": 200.0, "y": 80.0})
+        == "nx_move_view ORTHO@2 200 80"
+    )
+    assert (
+        _command("nx_move_view", {"view_id": "1", "x": 124.74, "y": 60})
+        == "nx_move_view 1 124.74 60"
+    )
+    adapted = _adapt(
+        "nx_move_view",
+        {"view_id": "1", "x": 200, "y": 80},
+        {"ok": True, "moved": True, "before": [124.74, 60.0],
+         "after": [200.0, 80.0],
+         "border_after": [186.15, 66.15, 213.85, 93.85],
+         "result": "view moved to (200,80)"},
+    )
+    assert adapted["moved"] is True
+    assert adapted["after"] == [200.0, 80.0]
+    assert adapted["border_after"] == [186.15, 66.15, 213.85, 93.85]
+    MoveViewResult(**adapted)
+    # no-op response (already at target) adapts too
+    adapted2 = _adapt(
+        "nx_move_view",
+        {"view_id": "1", "x": 200, "y": 80},
+        {"ok": True, "moved": False, "before": [200.0, 80.0],
+         "after": [200.0, 80.0],
+         "result": "view already at (200,80)"},
+    )
+    assert adapted2["moved"] is False
+    MoveViewResult(**adapted2)
 
 # ---- assembly constraints (装配约束, 2026-11-11 第十五班) ---------------------
 

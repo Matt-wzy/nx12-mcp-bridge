@@ -292,6 +292,15 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             "nx_move_annotation", str(int(params["tag"])),
             _fmt(float(params["x"])), _fmt(float(params["y"])),
         ])
+    if method == "nx_move_view":
+        # 2026-11-14 第二十五班: move a drawing view so its border CENTRE
+        # lands on (x, y) - same convention as view placement (borders
+        # centre == placement point). Closes the layout-repair loop for
+        # VIEWS the way nx_move_annotation does it for annotations.
+        return " ".join([
+            "nx_move_view", str(params["view_id"]),
+            _fmt(float(params["x"])), _fmt(float(params["y"])),
+        ])
     # ---- assembly explosion (爆炸视图, 装配工艺卡配图) -----------------------
     if method == "nx_create_explosion":
         name = str(params.get("name", "") or "")
@@ -1620,6 +1629,15 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "tag": int(resp.get("tag", 0)),
             "before": [float(v) for v in resp.get("before") or []],
             "origin": [float(v) for v in resp.get("origin") or []],
+            "message": msg,
+        }
+    if method == "nx_move_view":
+        return {
+            "status": "success",
+            "moved": bool(resp.get("moved", False)),
+            "before": [float(v) for v in resp.get("before") or []],
+            "after": [float(v) for v in resp.get("after") or []],
+            "border_after": [float(v) for v in resp.get("border_after") or []],
             "message": msg,
         }
     if method == "nx_extrude":
