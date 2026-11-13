@@ -1812,6 +1812,88 @@ async def test_check_drawing_layout_small_overlap_passes_threshold():
     sc = result.structured_content
     assert sc["violations"] == []  # 1x1 mm2 graze below threshold
 
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_flags_view_overlap_and_view_out_of_sheet():
+    # 2026-11-14 第二十六班: view-side layout checks. TOP and ISO borders
+    # intersect (10x100 mm2), RIGHT sticks 10 mm past the 420 sheet edge.
+    bridge = _layout_bridge(
+        [],
+        [
+            {"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]},
+            {"journal_id": "V2", "name": "ISO", "borders": [190, 140, 300, 260]},
+            {"journal_id": "V3", "name": "RIGHT", "borders": [400, 260, 430, 290]},
+        ],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    kinds = sorted(v["kind"] for v in sc["violations"])
+    assert kinds == ["view_out_of_sheet", "view_overlap"]
+    vo = next(v for v in sc["violations"] if v["kind"] == "view_overlap")
+    assert vo["views"] == ["TOP|V1", "ISO|V2"]
+    assert vo["journal_ids"] == ["V1", "V2"]
+    assert vo["area_mm2"] == 1000.0
+    assert vo["borders"] == [[100.0, 150.0, 200.0, 250.0],
+                             [190.0, 140.0, 300.0, 260.0]]
+    vout = next(v for v in sc["violations"] if v["kind"] == "view_out_of_sheet")
+    assert vout["view"] == "RIGHT|V3"
+    assert vout["border"] == [400.0, 260.0, 430.0, 290.0]
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_view_overlap_threshold():
+    # 2x1.5 mm2 view-border graze stays under the default 4 mm2 threshold;
+    # the same pair widened to 12x100 mm2 flags with both journal ids
+    graze = [
+        {"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]},
+        {"journal_id": "V2", "name": "SEC", "borders": [198, 248.5, 300, 260]},
+    ]
+    server = create_server(_layout_bridge([], graze))
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+        assert result.structured_content["violations"] == []
+
+    wide = [
+        graze[0],
+        {"journal_id": "V2", "name": "SEC", "borders": [188, 149, 300, 260]},
+    ]
+    server2 = create_server(_layout_bridge([], wide))
+
+    async with Client(server2) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+        sc = result.structured_content
+        assert [v["kind"] for v in sc["violations"]] == ["view_overlap"]
+        assert sc["violations"][0]["journal_ids"] == ["V1", "V2"]
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_zero_threshold_disables_view_overlap_only():
+    # min_view_overlap_area=0 disables the view-overlap check entirely but
+    # view_out_of_sheet stays active (same spirit as the annotation checks).
+    bridge = _layout_bridge(
+        [],
+        [
+            {"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]},
+            {"journal_id": "V2", "name": "SEC", "borders": [190, 150, 300, 260]},
+            {"journal_id": "V3", "name": "EDGE", "borders": [400, 260, 430, 290]},
+        ],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_check_drawing_layout", {"min_view_overlap_area": 0})
+
+    kinds = sorted(v["kind"] for v in result.structured_content["violations"])
+    assert kinds == ["view_out_of_sheet"]
+    assert result.structured_content["violations"][0]["view"] == "EDGE|V3"
+
 # ---- assembly constraints (装配约束, 2026-11-11 第十五班) ---------------------
 
 

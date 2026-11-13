@@ -3977,19 +3977,29 @@ def create_certified_server(
     @mcp.tool()
     async def nx_check_drawing_layout(
         min_overlap_area: float = 4.0,
+        min_view_overlap_area: float = 4.0,
     ) -> LayoutCheckResult:
         """Quality gate for a generated drawing: detect annotations that fall
-        OUTSIDE the sheet and annotations whose exact text boxes OVERLAP
-        (标注质量闭环 - 检查面).
+        OUTSIDE the sheet, annotations whose exact text boxes OVERLAP, and
+        VIEWS that leave the sheet or overlap each other (标注质量闭环 -
+        检查面).
 
         Reads annotations (exact text bounding boxes) and view borders via
         the loader, then checks in Python:
         - kind=out_of_sheet: annotation box crosses the sheet frame;
         - kind=overlap: two annotation boxes intersect with area greater
           than min_overlap_area (mm², default 4 - boxes merely touching do
-          not flag).
-        An empty violations list means the layout passed. Fix findings with
-        nx_move_annotation (or re-create), then re-check. Run BEFORE
+          not flag);
+        - kind=view_out_of_sheet: a view's border rectangle crosses the
+          sheet frame (2026-11-14 第二十六班);
+        - kind=view_overlap: two view border rectangles intersect with area
+          greater than min_view_overlap_area (mm², default 4 - pass 0 to
+          disable the view-overlap check, e.g. when a detail/section
+          boundary legitimately sits over the parent view).
+        An empty violations list means the layout passed. Fix annotations with
+        nx_move_annotation (or re-create) and views with nx_move_view (the
+        violation entries carry the view name/journal_id and both border
+        rectangles, ready to feed the mover), then re-check. Run BEFORE
         nx_export_pdf so a human never sees a broken layout first."""
         borders = ViewBordersResult(**await call("nx_read_view_borders", {}))
         annots = AnnotationListResult(**await call("nx_read_annotations", {}))
@@ -4034,6 +4044,56 @@ def create_certified_server(
                                       str(a2["a"].get("text", ""))],
                             "area_mm2": round(area, 2),
                         })
+
+        # view-side checks (2026-11-14 第二十六班): a view whose border
+        # rectangle leaves the sheet, or two views whose borders overlap -
+        # the fixer nx_move_view landed 2026-11-14 第二十五班, so the
+        # layout-repair loop now covers views too.
+        def _view_label(v: dict) -> str:
+            nm = str(v.get("name", "") or "")
+            ji = str(v.get("journal_id", "") or "")
+            return "%s|%s" % (nm, ji) if nm and ji else (nm or ji)
+
+        vboxed: list[dict[str, Any]] = []
+        for v in borders.views:
+            b = v.get("borders") or []
+            if len(b) < 4:
+                continue  # AskViewBorders failed on this view - nothing to test
+            vx1, vy1 = float(b[0]), float(b[1])
+            vx2, vy2 = float(b[2]), float(b[3])
+            vboxed.append({"v": v, "b": [vx1, vy1, vx2, vy2]})
+            if sheet_l > 0 and sheet_h > 0 and (
+                vx1 < 0 or vy1 < 0 or vx2 > sheet_l or vy2 > sheet_h
+            ):
+                violations.append({
+                    "kind": "view_out_of_sheet",
+                    "view": _view_label(v),
+                    "journal_id": str(v.get("journal_id", "") or ""),
+                    "border": [vx1, vy1, vx2, vy2],
+                    "sheet": {"length": sheet_l, "height": sheet_h},
+                })
+
+        if float(min_view_overlap_area) > 0:
+            for i in range(len(vboxed)):
+                for j in range(i + 1, len(vboxed)):
+                    v1, v2 = vboxed[i], vboxed[j]
+                    b1, b2 = v1["b"], v2["b"]
+                    ix = max(b1[0], b2[0])
+                    iy = max(b1[1], b2[1])
+                    ix2 = min(b1[2], b2[2])
+                    iy2 = min(b1[3], b2[3])
+                    if ix2 > ix and iy2 > iy:
+                        area = (ix2 - ix) * (iy2 - iy)
+                        if area > float(min_view_overlap_area):
+                            violations.append({
+                                "kind": "view_overlap",
+                                "views": [_view_label(v1["v"]),
+                                          _view_label(v2["v"])],
+                                "journal_ids": [str(v1["v"].get("journal_id", "") or ""),
+                                                str(v2["v"].get("journal_id", "") or "")],
+                                "borders": [b1, b2],
+                                "area_mm2": round(area, 2),
+                            })
 
         message = "layout check: %d annotation(s), %d view(s), %d violation(s)" % (
             annots.count, borders.count, len(violations))
