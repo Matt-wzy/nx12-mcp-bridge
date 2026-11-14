@@ -2252,3 +2252,241 @@ async def test_set_dimension_fit_defaults():
     assert params["fit_code"] == "k6"
     # fit_show defaults to symbols (GB minimum display)
     assert params["fit_show"] == "symbols"
+
+
+# ---- shift 29 (2026-11-15): view_annotation_overlap / fit clear / dim CSV ----
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_flags_view_annotation_overlap():
+    # "8xM6" box (195..225 x 155..162) straddles the TOP view border
+    # [100,150,200,250]: 5x7 = 35 mm2 pokes inside and the box is NOT
+    # contained - the straddling kind presses on the view edge.
+    bridge = _layout_bridge(
+        [{"tag": 7, "type": "annotation", "subtype": 0, "text": "8xM6",
+          "origin": [195.0, 155.0],
+          "box": {"x": 195.0, "y": 155.0, "w": 30.0, "h": 7.0}}],
+        [{"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]}],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    kinds = [v["kind"] for v in sc["violations"]]
+    assert kinds == ["view_annotation_overlap"]
+    v = sc["violations"][0]
+    assert v["tag"] == 7
+    assert v["view"] == "TOP|V1"
+    assert v["journal_id"] == "V1"
+    assert v["area_mm2"] == 35.0
+    assert v["view_border"] == [100.0, 150.0, 200.0, 250.0]
+    assert v["box"] == {"x": 195.0, "y": 155.0, "w": 30.0, "h": 7.0}
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_view_annotation_inside_whitelisted():
+    # a hole-table tag / ID bubble fully inside the view border sits there
+    # by design - 12x6 = 72 mm2 of overlap but no straddle, not flagged
+    bridge = _layout_bridge(
+        [{"tag": 9, "type": "annotation", "subtype": 0, "text": "A2",
+          "origin": [120.0, 160.0],
+          "box": {"x": 120.0, "y": 160.0, "w": 12.0, "h": 6.0}}],
+        [{"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]}],
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+
+    assert result.structured_content["violations"] == []
+
+
+@pytest.mark.asyncio
+async def test_check_drawing_layout_view_annotation_threshold_and_disable():
+    # a 2x1 mm2 graze stays under the default 4 mm2 threshold; the same
+    # straddle flags with min_view_annot_area=1; min_view_annot_area=0
+    # disables the check entirely.
+    ann = [{"tag": 3, "type": "annotation", "subtype": 1, "text": "t",
+            "origin": [198.0, 155.0],
+            "box": {"x": 198.0, "y": 155.0, "w": 10.0, "h": 5.0}}]
+    view = [{"journal_id": "V1", "name": "TOP", "borders": [100, 150, 200, 250]}]
+    # intersection: x 198..200 (2) x y 155..160 (5) = 10 mm2 - above default
+    server = create_server(_layout_bridge(ann, view))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_check_drawing_layout", {})
+        kinds = [v["kind"] for v in result.structured_content["violations"]]
+        assert kinds == ["view_annotation_overlap"]
+
+    server2 = create_server(_layout_bridge(ann, view))
+    async with Client(server2) as client:
+        result = await client.call_tool(
+            "nx_check_drawing_layout", {"min_view_annot_area": 0})
+        assert result.structured_content["violations"] == []
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_clear_passthrough():
+    # clear route: revert the fit code to a plain bilateral tolerance;
+    # upper_tol/lower_tol override the deviations NX computed for the fit.
+    bridge = RecordingBridge({
+        "status": "success",
+        "message": "fit cleared tol=+0.021/0 type=BilateralTwoLines",
+        "dimension": "dim:0",
+    })
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "dim:0", "fit_code": "clear",
+             "upper_tol": 0.021, "lower_tol": 0.0},
+        )
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_set_dimension_fit"
+    assert params["fit_code"] == "clear"
+    assert params["upper_tol"] == 0.021
+    assert params["lower_tol"] == 0.0
+    assert result.structured_content["dimension"] == "dim:0"
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_clear_defaults_omit_tol_keys():
+    # without overrides the loader keeps the deviations NX computed for
+    # the fit - the tol keys must not cross the bridge at all.
+    bridge = RecordingBridge({
+        "status": "success",
+        "message": "fit cleared tol=+0.021/0 type=BilateralTwoLines",
+        "dimension": "DIM1",
+    })
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "DIM1", "fit_code": "clear"},
+        )
+
+    assert result.is_error is False
+    _, params = bridge.calls[0]
+    assert "upper_tol" not in params
+    assert "lower_tol" not in params
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_upper_tol_without_clear_rejected():
+    # upper_tol/lower_tol only make sense on the clear route - reject the
+    # mixture before any bridge call.
+    bridge = RecordingBridge({"status": "success", "message": "fit set",
+                              "dimension": "DIM1"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "DIM1", "fit_code": "H7", "upper_tol": 0.021},
+        )
+
+    assert result.is_error is True
+    assert "NX_FIT_TOL_WITHOUT_CLEAR" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_clear_with_fitshow_rejected():
+    # fit_show is ignored on the clear route - reject instead of silently
+    # dropping a display-style the caller explicitly picked.
+    bridge = RecordingBridge({"status": "success", "message": "fit cleared",
+                              "dimension": "DIM1"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "DIM1", "fit_code": "clear",
+             "fit_show": "symbols_tol"},
+        )
+
+    assert result.is_error is True
+    assert "NX_FIT_CLEAR_WITH_FITSHOW" in result.content[0].text
+    assert bridge.calls == []
+
+
+def test_parse_dimension_item_variants():
+    from nx_mcp.certified import _parse_dimension_item
+
+    r = _parse_dimension_item(
+        "ENTITY 26 1 1|MCP_DIMENSION|size=25|tol=0.021/0|LimitsAndFits|fit=H7")
+    assert r is not None
+    assert r["journal_id"] == "ENTITY 26 1 1"
+    assert r["name"] == "MCP_DIMENSION"
+    assert r["value_mm"] == 25.0
+    assert r["upper_tol_mm"] == 0.021
+    assert r["lower_tol_mm"] == 0.0
+    assert r["tolerance_type"] == "LimitsAndFits"
+    assert r["fit_code"] == "H7"
+
+    r2 = _parse_dimension_item(
+        "jid2|LEN_120|size=120|tol=0.1/-0.1|BilateralTwoLines")
+    assert r2 is not None
+    assert r2["fit_code"] == ""
+    assert r2["tolerance_type"] == "BilateralTwoLines"
+    assert r2["upper_tol_mm"] == 0.1
+    assert r2["lower_tol_mm"] == -0.1
+
+    assert _parse_dimension_item("junk") is None
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_csv_writes_inspection_sheet(tmp_path: Path):
+    rows = [
+        "ENTITY 26 1 1|MCP_DIMENSION|size=25|tol=0.021/0|LimitsAndFits|fit=H7",
+        "ENTITY 26 2 1|LEN_120|size=120|tol=0.1/-0.1|BilateralTwoLines",
+    ]
+
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_dimensions"
+            return {"status": "success", "message": "found 2 dimension(s)",
+                    "dimensions": rows}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv", {"path": "dims.csv"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert "exported 2 dimension(s)" in sc["message"]
+    assert "1 with fit code" in sc["message"]
+    out = tmp_path / "dims.csv"
+    assert out.exists()
+    text = out.read_text(encoding="utf-8-sig")
+    lines = text.strip().splitlines()
+    assert lines[0] == ("no,name,value_mm,upper_tol_mm,lower_tol_mm,"
+                        "tolerance_type,fit_code,journal_id")
+    assert "MCP_DIMENSION" in lines[1] and "H7" in lines[1]
+    assert "BilateralTwoLines" in lines[2] and "LEN_120" in lines[2]
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_csv_empty_errors(tmp_path: Path):
+    class EmptyBridge:
+        async def call(self, method: str, params: dict):
+            return {"status": "success", "message": "found 0 dimension(s) []",
+                    "dimensions": []}
+
+    server = create_server(EmptyBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv", {"path": "dims.csv"})
+
+    assert result.is_error is True
+    assert "NX_NO_DIMENSIONS" in result.content[0].text

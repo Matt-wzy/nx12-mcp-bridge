@@ -1017,15 +1017,25 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         )
     if method == "nx_set_dimension_fit":
         # Loader 语法: nx_set_dimension_fit <dim_id> <fit_code> [fitshow=..]
+        #                                  | nx_set_dimension_fit <dim_id> clear [upper=..] [lower=..]
         # 既有尺寸配合代号改型（27 班 create 侧 fit= 的编辑侧；jid 寻址，
         # 不破关联性）。fitshow 仅在非默认 symbols 时发送，与 create 侧一致。
+        # fit_code="clear"（29 班）走清除路线：回退双向公差，upper=/lower=
+        # 可选覆盖（缺省保留 NX 为该配合算出的偏差）。
+        fit_code = str(params["fit_code"]).strip()
+        is_clear = fit_code.lower() == "clear"
         cmd = "nx_set_dimension_fit %s %s" % (
             str(params["dimension_id"]).strip(),
-            str(params["fit_code"]).strip(),
+            "clear" if is_clear else fit_code,
         )
         show = str(params.get("fit_show", "") or "").strip()
-        if show and show != "symbols":
+        if show and show != "symbols" and not is_clear:
             cmd += " fitshow=" + show
+        if is_clear:
+            if params.get("upper_tol") is not None:
+                cmd += " upper=" + _fmt(float(params["upper_tol"]))
+            if params.get("lower_tol") is not None:
+                cmd += " lower=" + _fmt(float(params["lower_tol"]))
         return cmd
     if method == "nx_create_gdt_frame":
         # Loader 语法: nx_create_gdt_frame <char> <tol> <x> <y>
@@ -1861,7 +1871,15 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             items = resp.get("annotations")
         items = items or []
         detail = ", ".join(str(i) for i in items) if items else "none"
-        return {"status": "success", "message": "%s [%s]" % (msg, detail)}
+        out = {"status": "success", "message": "%s [%s]" % (msg, detail)}
+        if method == "nx_list_dimensions":
+            # 2026-11-15 shift 29: keep the structured rows (jid|name|size=..
+            # |tol=../..|ToleranceType|fit=.. pipe items) on the response for
+            # nx_export_dimension_csv; nx_list_dimensions itself constructs
+            # its OperationResult from status/message only, so the extra key
+            # never reaches the extra=forbid contract.
+            out["dimensions"] = items
+        return out
     if method == "nx_update_views":
         return {"status": "success", "message": msg}
     if method in ("nx_create_dimension", "nx_create_diameter_dimension",

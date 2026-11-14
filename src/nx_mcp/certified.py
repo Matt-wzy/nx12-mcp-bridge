@@ -307,6 +307,86 @@ def _write_hole_csv(path: str, rows: list[dict[str, Any]]) -> str:
     return message
 
 
+def _parse_dimension_item(item: str) -> dict[str, Any] | None:
+    """Parse one nx_list_dimensions row (2026-11-15 shift 29).
+
+    Loader wire format: "<jid>|<name>|size=<v>|tol=<up>/<lo>|<ToleranceType>"
+    with an optional trailing "|fit=<code>" for limits-and-fits dimensions.
+    The jid may contain spaces (NX12 "ENTITY 26 1 1") but never pipes; the
+    tail tokens are keyed, so a name containing '|' only shifts the jid/name
+    split, not the keyed fields. Returns None when the row is unparseable.
+    """
+    parts = str(item).split("|")
+    if len(parts) < 3:
+        return None
+    out: dict[str, Any] = {
+        "journal_id": parts[0].strip(),
+        "name": parts[1].strip(),
+        "fit_code": "",
+    }
+    tol_type = ""
+    for tok in parts[2:]:
+        if tok.startswith("size="):
+            try:
+                out["value_mm"] = float(tok[5:])
+            except ValueError:
+                out["value_mm"] = 0.0
+        elif tok.startswith("tol="):
+            uv, _, lv = tok[4:].partition("/")
+            try:
+                out["upper_tol_mm"] = float(uv)
+            except ValueError:
+                out["upper_tol_mm"] = 0.0
+            try:
+                out["lower_tol_mm"] = float(lv)
+            except ValueError:
+                out["lower_tol_mm"] = 0.0
+        elif tok.startswith("fit="):
+            out["fit_code"] = tok[4:].strip()
+        else:
+            tol_type = tok.strip()
+    out["tolerance_type"] = tol_type
+    return out
+
+
+def _write_dimension_csv(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write parsed nx_list_dimensions rows as an inspection-sheet CSV.
+
+    utf-8-sig so Excel opens it correctly; one row per dimension with the
+    nominal, the signed upper/lower deviations and the limits-and-fits code
+    when present - the 检验 (inspection) column set a quality clerk ticks
+    off against the measured part.
+    """
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
+             "tolerance_type", "fit_code", "journal_id"]
+        )
+        for i, r in enumerate(rows, start=1):
+            writer.writerow(
+                [
+                    i,
+                    r.get("name", ""),
+                    r.get("value_mm", 0.0),
+                    r.get("upper_tol_mm", 0.0),
+                    r.get("lower_tol_mm", 0.0),
+                    r.get("tolerance_type", ""),
+                    r.get("fit_code", ""),
+                    r.get("journal_id", ""),
+                ]
+            )
+    n_fit = sum(1 for r in rows if r.get("fit_code"))
+    message = "exported %d dimension(s) to %s" % (len(rows), out_abs)
+    if n_fit:
+        message += "; %d with fit code" % n_fit
+    return message
+
+
 # ---- 工序卡（process card）模板 --------------------------------------------
 # Data model: the part's user attributes ARE the process card. Per-operation
 # entries follow OP<序号>_<字段> (e.g. OP10_NAME / OP10_设备), set via
@@ -754,6 +834,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_export_bom_csv",
     "nx_list_holes",
     "nx_export_hole_table_csv",
+    # 尺寸检验清单 CSV 导出（检验卡/质检用；29 班，纯 Python 聚合
+    # nx_list_dimensions 行 → utf-8-sig CSV）
+    "nx_export_dimension_csv",
     # 毛坯生成（box/cyl 包络+余量+材料利用率，UF_MODL_create_block1/cylinder 路线；
     # 工艺材料定额/毛坯图第一步）
     "nx_create_stock",
@@ -1947,12 +2030,19 @@ def create_certified_server(
         """Read back every dimension in the part: measured size and tolerance.
 
         Returns one entry per dimension, formatted as
-        "<journal_id>|<name>|size=<value>|tol=<upper>/<lower>|<tolerance_type>".
-        Use this to verify dimensions you just created, or to READ an existing
-        NX 2D drawing: sizes and tolerances are recovered from the model, so an
-        agent can understand what a drawing specifies without opening the UI.
+        "<journal_id>|<name>|size=<value>|tol=<upper>/<lower>|<tolerance_type>"
+        (a limits-and-fits dimension appends "|fit=<code>"). Use this to verify
+        dimensions you just created, or to READ an existing NX 2D drawing:
+        sizes and tolerances are recovered from the model, so an agent can
+        understand what a drawing specifies without opening the UI. The row
+        order IS the dim:<row> addressing order of nx_set_dimension_fit.
+        nx_export_dimension_csv writes these rows out as an inspection sheet.
         """
-        return OperationResult(**await call("nx_list_dimensions", {}))
+        # The adapt layer adds structured "dimensions" rows for
+        # nx_export_dimension_csv; this MCP surface stays status/message-only
+        # (OperationResult is extra=forbid).
+        resp = await call("nx_list_dimensions", {})
+        return OperationResult(status="success", message=str(resp.get("message", "")))
 
     @mcp.tool()
     async def nx_list_annotations() -> OperationResult:
@@ -3267,6 +3357,40 @@ def create_certified_server(
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
+    async def nx_export_dimension_csv(path: str) -> ExportResult:
+        """Export every drawing dimension as an inspection-sheet CSV (检验清单).
+
+        Runs nx_list_dimensions and writes
+        no,name,value_mm,upper_tol_mm,lower_tol_mm,tolerance_type,fit_code,journal_id
+        into the workspace file ``path`` (UTF-8 BOM, so Excel opens it
+        correctly). Signed deviations come straight from the dimension
+        (limits-and-fits dimensions carry the deviations NX computed from its
+        ISO tables, e.g. H7 -> +0.021/0); the fit_code column repeats the
+        GB/T 1800 code when the dimension is in limits-and-fits mode. Pair
+        with nx_set_dimension_fit: swap fits on the drawing, re-export, and
+        the inspection clerk ticks the new columns. Errors out when the part
+        has no dimensions.
+        """
+        resolved = resolve_path(path)
+        resp = await call("nx_list_dimensions", {})
+        items = resp.get("dimensions") or []
+        rows = [r for r in (_parse_dimension_item(i) for i in items) if r]
+        if not rows:
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_NO_DIMENSIONS",
+                        "the active part has no dimensions to export; create "
+                        "dimensions first (nx_create_dimension / "
+                        "nx_create_diameter_dimension / ...)",
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
+            )
+        message = await asyncio.to_thread(_write_dimension_csv, resolved, rows)
+        return ExportResult(status="success", path=resolved, message=message)
+
+    @mcp.tool()
     async def nx_export_process_card(
         path: str,
         format: Literal["text", "csv"] = "text",
@@ -3628,8 +3752,12 @@ def create_certified_server(
         dimension_id: str,
         fit_code: str,
         fit_show: Literal["symbols", "symbols_tol", "symbols_limits", "tol_only"] = "symbols",
+        upper_tol: float | None = None,
+        lower_tol: float | None = None,
     ) -> DimensionResult:
-        """Change an existing dimension's limits-and-fits (GB/T 1800) code.
+        """Change an existing dimension's limits-and-fits (GB/T 1800) code,
+        or CLEAR the fit back to a plain bilateral tolerance with
+        fit_code="clear".
 
         The process-engineer "swap the fit on the drawing" edit - pairing
         with the create-side fit_code= options. Unlike nx_set_dimension_value
@@ -3652,20 +3780,54 @@ def create_certified_server(
         "g6" (lowercase = shaft-basis; NX 12 does not surface numeric
         deviations for shaft-basis / pair codes - the reply honestly says
         calc=none while the symbol renders; nx_list_dimensions still reads
-        the true values back), or "H7/g6" (pair display). fit_show picks
-        the display style, default symbols (GB minimum). A rejected code
-        leaves the existing dimension untouched.
+        the true values back), "H7/g6" (pair display), or "clear"
+        (2026-11-15 第二十九班: revert to a plain bilateral two-line
+        tolerance - the undo path when a drawing review rejects the fit
+        callout). clear keeps the deviations NX computed for the fit
+        (H7 -> +0.021/0 renders as +0.021/0); pass upper_tol=/lower_tol= to
+        pin other values. Tolerance decimals auto-size so +0.021 does not
+        collapse to +0.0. fit_show is ignored on the clear route.
+
+        fit_show picks the display style, default symbols (GB minimum). A
+        rejected code leaves the existing dimension untouched.
         """
-        return DimensionResult(
-            **await call(
-                "nx_set_dimension_fit",
-                {
-                    "dimension_id": dimension_id,
-                    "fit_code": fit_code,
-                    "fit_show": fit_show,
-                },
+        params: dict[str, Any] = {
+            "dimension_id": dimension_id,
+            "fit_code": fit_code,
+            "fit_show": fit_show,
+        }
+        is_clear = str(fit_code).strip().lower() == "clear"
+        if not is_clear and (upper_tol is not None or lower_tol is not None):
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_FIT_TOL_WITHOUT_CLEAR",
+                        "upper_tol/lower_tol are clear-route options: pass "
+                        "fit_code='clear' to revert the dimension to a plain "
+                        "bilateral tolerance.",
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
             )
-        )
+        if is_clear:
+            if fit_show != "symbols":
+                raise MCPToolError(
+                    json.dumps(
+                        NXToolError(
+                            "NX_FIT_CLEAR_WITH_FITSHOW",
+                            "fit_show is ignored on the clear route (the fit "
+                            "display style leaves with the fit code); pass "
+                            "fit_show='symbols' (default) or use a fit code "
+                            "instead.",
+                        ).as_dict(),
+                        ensure_ascii=False,
+                    )
+                )
+            if upper_tol is not None:
+                params["upper_tol"] = float(upper_tol)
+            if lower_tol is not None:
+                params["lower_tol"] = float(lower_tol)
+        return DimensionResult(**await call("nx_set_dimension_fit", params))
 
     @mcp.tool()
     async def nx_get_selection() -> SelectionResult:
@@ -4054,6 +4216,7 @@ def create_certified_server(
     async def nx_check_drawing_layout(
         min_overlap_area: float = 4.0,
         min_view_overlap_area: float = 4.0,
+        min_view_annot_area: float = 4.0,
     ) -> LayoutCheckResult:
         """Quality gate for a generated drawing: detect annotations that fall
         OUTSIDE the sheet, annotations whose exact text boxes OVERLAP, and
@@ -4071,7 +4234,15 @@ def create_certified_server(
         - kind=view_overlap: two view border rectangles intersect with area
           greater than min_view_overlap_area (mm², default 4 - pass 0 to
           disable the view-overlap check, e.g. when a detail/section
-          boundary legitimately sits over the parent view).
+          boundary legitimately sits over the parent view);
+        - kind=view_annotation_overlap: an annotation text box STRADDLES a
+          view border - it intersects the border rectangle with area greater
+          than min_view_annot_area (mm², default 4 - pass 0 to disable)
+          WITHOUT being fully contained in it (2026-11-15 第二十九班).
+          Boxes fully inside a view are whitelisted: hole table tags / ID
+          symbol bubbles / notes anchored inside the view sit there by
+          design; only the straddling kind presses on the view edge and
+          reads broken.
         An empty violations list means the layout passed. Fix annotations with
         nx_move_annotation (or re-create) and views with nx_move_view (the
         violation entries carry the view name/journal_id and both border
@@ -4170,6 +4341,44 @@ def create_certified_server(
                                 "borders": [b1, b2],
                                 "area_mm2": round(area, 2),
                             })
+
+        # annotation-vs-view check (2026-11-15 第二十九班): an annotation
+        # whose text box STRADDLES a view border rectangle - it intersects
+        # the border with area above the threshold without being fully
+        # contained in it. Fully-inside boxes are whitelisted (hole table
+        # tags / ID symbol bubbles / notes anchored inside the view are
+        # normal); the straddling kind presses on the view edge.
+        if float(min_view_annot_area) > 0:
+            for a in boxed:
+                for vb in vboxed:
+                    b = vb["b"]
+                    ix = max(a["x"], b[0])
+                    iy = max(a["y"], b[1])
+                    ix2 = min(a["x"] + a["w"], b[2])
+                    iy2 = min(a["y"] + a["h"], b[3])
+                    if ix2 <= ix or iy2 <= iy:
+                        continue
+                    area = (ix2 - ix) * (iy2 - iy)
+                    if area <= float(min_view_annot_area):
+                        continue
+                    contained = (
+                        a["x"] >= b[0] - 1e-6 and a["y"] >= b[1] - 1e-6
+                        and a["x"] + a["w"] <= b[2] + 1e-6
+                        and a["y"] + a["h"] <= b[3] + 1e-6
+                    )
+                    if contained:
+                        continue
+                    violations.append({
+                        "kind": "view_annotation_overlap",
+                        "tag": int(a["a"].get("tag", 0)),
+                        "text": str(a["a"].get("text", "")),
+                        "box": {"x": a["x"], "y": a["y"],
+                                "w": a["w"], "h": a["h"]},
+                        "view": _view_label(vb["v"]),
+                        "journal_id": str(vb["v"].get("journal_id", "") or ""),
+                        "view_border": b,
+                        "area_mm2": round(area, 2),
+                    })
 
         message = "layout check: %d annotation(s), %d view(s), %d violation(s)" % (
             annots.count, borders.count, len(violations))

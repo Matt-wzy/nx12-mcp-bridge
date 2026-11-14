@@ -2612,3 +2612,55 @@ def test_adapt_set_dimension_fit():
     assert adapted["status"] == "success"
     assert adapted["dimension"] == "DIM1"
     DimensionResult(**adapted)
+
+
+# ---- nx_set_dimension_fit clear wire (2026-11-15 shift 29) -------------------
+# Undo path of the fit tools: revert the limits-and-fits code to a plain
+# bilateral two-line tolerance.
+
+def test_set_dimension_fit_wire_clear():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "DIM1", "fit_code": "clear"})
+    assert cmd == "nx_set_dimension_fit DIM1 clear"
+
+
+def test_set_dimension_fit_wire_clear_accepts_fit_prefix():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "DIM1", "fit_code": "CLEAR"})
+    assert cmd == "nx_set_dimension_fit DIM1 clear"
+
+
+def test_set_dimension_fit_wire_clear_with_tol_overrides():
+    # upper=/lower= override the deviations NX computed for the fit
+    # (default route keeps them).
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "dim:0", "fit_code": "clear",
+                    "upper_tol": 0.021, "lower_tol": 0.0})
+    assert cmd == "nx_set_dimension_fit dim:0 clear upper=0.021 lower=0"
+
+
+def test_set_dimension_fit_wire_clear_drops_fitshow():
+    # fit_show is meaningless on the clear route - the display style leaves
+    # with the fit code, so the token must not be sent even when present.
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "DIM1", "fit_code": "clear",
+                    "fit_show": "symbols_tol"})
+    assert cmd == "nx_set_dimension_fit DIM1 clear"
+
+
+def test_adapt_list_dimensions_keeps_structured_rows():
+    # shift 29: nx_export_dimension_csv needs the raw pipe rows; the adapt
+    # layer must keep them under "dimensions" while the message stays
+    # unchanged for nx_list_dimensions.
+    from nx_mcp.loader_bridge import _adapt
+
+    row = "ENTITY 26 1 1|MCP_DIMENSION|size=25|tol=0.021/0|LimitsAndFits|fit=H7"
+    adapted = _adapt(
+        "nx_list_dimensions",
+        {},
+        {"ok": True, "dimensions": [row], "count": 1,
+         "result": "found 1 dimension(s)"},
+    )
+    assert adapted["status"] == "success"
+    assert adapted["dimensions"] == [row]
+    assert "MCP_DIMENSION" in adapted["message"]

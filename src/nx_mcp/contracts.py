@@ -701,12 +701,17 @@ class LayoutCheckResult(BaseModel):
     """Result of nx_check_drawing_layout (annotation quality closed loop).
 
     violations carry one entry per finding (kind=out_of_sheet/overlap/
-    view_out_of_sheet/view_overlap, tags or view ids involved, sheet
-    rectangle details) - an empty list means the layout passed.
+    view_out_of_sheet/view_overlap/view_annotation_overlap, tags or view
+    ids involved, sheet rectangle details) - an empty list means the
+    layout passed.
     overlap is a bbox-intersection test on NX's exact text boxes
     (AskAnnotationTextBox), not a heuristic; view_overlap/view_out_of_sheet
     test the per-view border rectangles the same way (2026-11-14 第二十六班,
-    fixable with nx_move_view)."""
+    fixable with nx_move_view); view_annotation_overlap flags an annotation
+    box STRADDLING a view border (intersects the border rectangle without
+    being fully contained in it - fully-inside boxes like hole table tags /
+    ID bubbles are whitelisted; 2026-11-15 第二十九班, fixable with
+    nx_move_annotation)."""
 
     model_config = ConfigDict(extra="forbid")
 

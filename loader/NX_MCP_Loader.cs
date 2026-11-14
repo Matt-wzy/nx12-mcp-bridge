@@ -4394,6 +4394,10 @@ public static class NX_MCP_Loader
     }
 
     // nx_set_dimension_fit <dim_addr> <fit_code> [fitshow=symbols|symbols_tol|symbols_limits|tol_only]
+    // nx_set_dimension_fit <dim_addr> clear [upper=..] [lower=..]   (shift 29:
+    // revert the fit code to a plain bilateral two-line tolerance - the undo
+    // path of the fit tools; default deviations = the values NX computed for
+    // the fit, upper=/lower= override, decimals auto-sized so +0.021 survives)
     // Change an EXISTING dimension's limits-and-fits code (GB/T 1800) - the
     // process-engineer "swap the fit on the drawing" edit (shift 28, pairing
     // with shift 27's create-side fit=). Unlike nx_set_dimension_value this
@@ -4415,54 +4419,122 @@ public static class NX_MCP_Loader
     private static string SetDimensionFit(string[] parts)
     {
         if (parts.Length < 3)
-            return ErrJson("usage: nx_set_dimension_fit <dim_addr> <fit_code> [fitshow=symbols|symbols_tol|symbols_limits|tol_only]  (dim_addr = dim:<row> from nx_list_dimensions, 0-based | dimension name | space-free jid)");
+            return ErrJson("usage: nx_set_dimension_fit <dim_addr> <fit_code> [fitshow=symbols|symbols_tol|symbols_limits|tol_only] | nx_set_dimension_fit <dim_addr> clear [upper=..] [lower=..]  (dim_addr = dim:<row> from nx_list_dimensions, 0-based | dimension name | space-free jid; clear reverts the limits-and-fits code to a plain bilateral two-line tolerance, keeping the deviations NX computed for the fit unless upper=/lower= override them)");
         try
         {
             _session = Session.GetSession();
             if (_part == null) return ErrJson("no active part");
 
-            // 1) validate the fit code first - a bad code is a caller error
-            //    and must leave the existing dimension untouched.
-            FitToleranceOpts fit = new FitToleranceOpts();
-            fit.Code = parts[2].Trim();
+            string token = parts[1].Trim();
+            string codeTok = parts[2].Trim();
+            // clear route (2026-11-15 shift 29): revert the fit code to a
+            // plain bilateral two-line tolerance - the undo path of the
+            // 27/28-shift fit= tools, e.g. when a drawing review rejects
+            // the fit callout and the dimension must fall back to
+            // deviations-only presentation.
+            bool clear = codeTok.Equals("clear", StringComparison.OrdinalIgnoreCase)
+                      || codeTok.Equals("fit=clear", StringComparison.OrdinalIgnoreCase);
+
+            string showOpt = "";
+            double upperOpt = 0.0, lowerOpt = 0.0;
+            bool haveUpper = false, haveLower = false;
             for (int i = 3; i < parts.Length; i++)
             {
                 string t = parts[i];
-                if (t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) fit.Show = t.Substring(8).Trim();
+                if (t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) showOpt = t.Substring(8).Trim();
+                else if (t.StartsWith("upper=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!double.TryParse(t.Substring(6).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out upperOpt))
+                        return ErrJson("upper parse: '" + t.Substring(6).Trim() + "' is not a number");
+                    haveUpper = true;
+                }
+                else if (t.StartsWith("lower=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!double.TryParse(t.Substring(6).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out lowerOpt))
+                        return ErrJson("lower parse: '" + t.Substring(6).Trim() + "' is not a number");
+                    haveLower = true;
+                }
             }
+            if (!clear && (haveUpper || haveLower))
+                return ErrJson("upper=/lower= are clear-route options: pass 'clear' as the fit code to revert the dimension to a plain bilateral tolerance");
+
+            // locate the dimension: exact jid/name first, then dim:<row>
+            // (0-based, same enumeration order as nx_list_dimensions).
+            string dimErr;
+            NXOpen.Annotations.Dimension best = ResolveDimForFit(token, out dimErr);
+            if (best == null) return ErrJson(dimErr);
+
+            NXOpen.Session.UndoMarkId mark =
+                _session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible,
+                                     clear ? "Clear Dimension Fit" : "Set Dimension Fit");
+
+            if (clear)
+            {
+                // Default deviations = whatever NX currently computes for the
+                // fit (hole-basis codes carry exact table values in
+                // Upper/LowerMetricToleranceValue); upper=/lower= override.
+                double up = 0.0, lo = 0.0;
+                try { up = best.UpperMetricToleranceValue; } catch { }
+                try { lo = best.LowerMetricToleranceValue; } catch { }
+                if (haveUpper) up = upperOpt;
+                if (haveLower) lo = lowerOpt;
+
+                var sb = new System.Text.StringBuilder();
+                // Display side first (LinearTolerance) - same dual-layer
+                // convention as ApplyFitTolerance (shift-27 trap 1), just the
+                // reverse direction.
+                try
+                {
+                    NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)best;
+                    NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
+                    lt.ToleranceType = NXOpen.Annotations.ToleranceType.BilateralTwoLines;
+                    lt.SetUpperToleranceMm(new NXOpen.Annotations.Value(up, null, 0));
+                    lt.SetLowerToleranceMm(new NXOpen.Annotations.Value(lo, null, 0));
+                    ltObj.SetTolerance(lt);
+                }
+                catch (Exception et) { sb.Append("ltErr:" + et.Message + ";"); }
+                // Tolerance decimals: minimal count that round-trips both
+                // values, so a cleared +0.021 keeps rendering as +0.021
+                // instead of collapsing to +0.0 at 1 decimal.
+                int dec = DecimalsNeeded(up, lo);
+                try { best.ToleranceDecimalPlaces = dec; } catch (Exception e) { sb.Append("decErr:" + e.Message + ";"); }
+                try { best.MetricToleranceDecimalPlaces = dec; } catch { }
+
+                foreach (NXOpen.Drawings.DrawingSheet sh in _part.DrawingSheets.ToArray())
+                {
+                    try { ForceUpdateSheet(sh); } catch { }
+                }
+                string tt = ""; try { tt = best.ToleranceType.ToString(); } catch { }
+                double rup = 0.0, rlo = 0.0;
+                try { rup = best.UpperMetricToleranceValue; rlo = best.LowerMetricToleranceValue; } catch { }
+                string fitTxt = FitEcho(best);
+                string jid = ""; try { jid = best.JournalIdentifier; } catch { }
+                string resp = "fit cleared tol=+" + F(rup) + "/" + F(rlo) + " type=" + tt;
+                if (!string.IsNullOrEmpty(fitTxt)) resp += " WARN_fit_echo=" + fitTxt;
+                if (tt == "LimitsAndFits")
+                {
+                    // the revert did not take - roll the whole route back so
+                    // the dimension keeps its previous fit presentation
+                    try { _session.UndoToMark(mark, null); } catch { }
+                    return ErrJson("fit clear did not take (type still LimitsAndFits)"
+                                   + (sb.Length > 0 ? " warn=" + sb.ToString() : ""));
+                }
+                if (sb.Length > 0) resp += " warn=" + sb.ToString();
+                return OkJson("dimension", token,
+                    resp + " [addr=" + token + " jid=" + jid + "]");
+            }
+
+            // set route: validate the fit code first - a bad code is a caller
+            // error and must leave the existing dimension untouched.
+            FitToleranceOpts fit = new FitToleranceOpts();
+            fit.Code = codeTok;
+            fit.Show = showOpt;
             string fitErr = ValidateFitOpts(fit);
             if (fitErr != null) return ErrJson("fit parse: " + fitErr);
 
-            // 2) locate the dimension: exact jid/name first, then dim:<row>
-            //    (0-based, same enumeration order as nx_list_dimensions).
-            string token = parts[1].Trim();
-            NXOpen.Annotations.Dimension best = null;
-            NXOpen.Annotations.Dimension[] all = null;
-            try { all = _part.Dimensions.ToArray(); } catch { }
-            if (all != null)
-            {
-                foreach (NXOpen.Annotations.Dimension d in all)
-                    if (AnnotationMatches(d, token)) { best = d; break; }
-                if (best == null && token.Contains(":"))
-                {
-                    string[] kv = token.Split(':');
-                    int idx;
-                    if (kv.Length == 2 && kv[0].Trim().ToLowerInvariant() == "dim"
-                        && int.TryParse(kv[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
-                    {
-                        if (idx >= 0 && idx < all.Length) best = all[idx];
-                        else return ErrJson("dim:index out of range: " + token + " (have " + all.Length + " dimensions; the index is the 0-based nx_list_dimensions row)");
-                    }
-                }
-            }
-            if (best == null)
-                return ErrJson("no dimension matched: " + token + " (use dim:<row> - the 0-based nx_list_dimensions row - or the dimension name; NX jids contain spaces and cannot cross the pipe)");
-
-            // 3) apply through the same helper as the create-dimension fit
-            //    path (LinearTolerance display side + dimension-level numeric
-            //    side - shift-27 trap 1), under a visible undo mark.
-            NXOpen.Session.UndoMarkId mark =
-                _session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible, "Set Dimension Fit");
+            // apply through the same helper as the create-dimension fit
+            // path (LinearTolerance display side + dimension-level numeric
+            // side - shift-27 trap 1).
             string diag = ApplyFitTolerance(best, fit);
             if (diag.StartsWith("fit parse:"))
             {
@@ -4475,21 +4547,64 @@ public static class NX_MCP_Loader
             {
                 try { ForceUpdateSheet(sh); } catch { }
             }
-            string jid = ""; try { jid = best.JournalIdentifier; } catch { }
-            string fitTxt = FitEcho(best);
+            string jid2 = ""; try { jid2 = best.JournalIdentifier; } catch { }
+            string fitTxt2 = FitEcho(best);
             // Echo the caller's address back in "dimension" (space-free, so it
             // can be fed into the next call) and the live jid in the message
             // (informational only - it drifts as dimensions come and go).
             return OkJson("dimension", token,
-                "fit set " + fitTxt
+                "fit set " + fitTxt2
                 + FitCalcEcho(best, fit.Code, 0.0, 0.0)
                 + (diag.Length > 0 ? " warn=" + diag : "")
-                + " [addr=" + token + " jid=" + jid + "]");
+                + " [addr=" + token + " jid=" + jid2 + "]");
         }
         catch (Exception e)
         {
             return ErrJson("set_dimension_fit failed: " + e.Message);
         }
+    }
+
+    // Resolves a dimension by token for the fit-edit tools: exact jid/name
+    // match first, then dim:<row> (0-based, same enumeration order as
+    // nx_list_dimensions). Returns null with err set when nothing matches.
+    private static NXOpen.Annotations.Dimension ResolveDimForFit(string token, out string err)
+    {
+        err = null;
+        NXOpen.Annotations.Dimension best = null;
+        NXOpen.Annotations.Dimension[] all = null;
+        try { all = _part.Dimensions.ToArray(); } catch { }
+        if (all != null)
+        {
+            foreach (NXOpen.Annotations.Dimension d in all)
+                if (AnnotationMatches(d, token)) { best = d; break; }
+            if (best == null && token.Contains(":"))
+            {
+                string[] kv = token.Split(':');
+                int idx;
+                if (kv.Length == 2 && kv[0].Trim().ToLowerInvariant() == "dim"
+                    && int.TryParse(kv[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
+                {
+                    if (idx >= 0 && idx < all.Length) best = all[idx];
+                    else err = "dim:index out of range: " + token + " (have " + all.Length + " dimensions; the index is the 0-based nx_list_dimensions row)";
+                }
+            }
+        }
+        if (best == null && err == null)
+            err = "no dimension matched: " + token + " (use dim:<row> - the 0-based nx_list_dimensions row - or the dimension name; NX jids contain spaces and cannot cross the pipe)";
+        return best;
+    }
+
+    // Minimal decimal count (1..4) that represents both tolerance values
+    // without rounding loss; 4 as the fallback. Used by the fit-clear route
+    // so a computed deviation like +0.021 survives the bilateral display.
+    private static int DecimalsNeeded(double a, double b)
+    {
+        for (int d = 1; d <= 4; d++)
+        {
+            if (Math.Abs(Math.Round(a, d) - a) < 1e-9 && Math.Abs(Math.Round(b, d) - b) < 1e-9)
+                return d;
+        }
+        return 4;
     }
 
     // nx_list_annotations
