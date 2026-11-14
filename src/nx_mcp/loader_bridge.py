@@ -701,10 +701,16 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             "1" if str(params.get("zones", "1")) in ("1", "true", "True") else "0"
         )
     if method == "nx_set_attribute":
-        return "nx_set_attribute %s %s" % (
+        # 31 班：dimension_id 非空时追加 dim=<addr>（必须是最后一个参数，
+        # Loader 端只认最后 token；批量地址 dim:0,2-5 混名称，全有或全无）。
+        cmd = "nx_set_attribute %s %s" % (
             str(params.get("name", "")),
             str(params.get("value", "")),
         )
+        dim = str(params.get("dimension_id", "") or "").strip()
+        if dim:
+            cmd += " dim=" + dim
+        return cmd
     if method == "nx_list_attributes":
         return "nx_list_attributes"
     if method == "nx_create_title_block":

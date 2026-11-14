@@ -1860,13 +1860,42 @@ public static class NX_MCP_Loader
                 string tt = "";
                 try { tt = dim.ToleranceType.ToString(); } catch { }
                 string fitTxt = FitEcho(dim);
+                // op= token (shift 31, 2026-11-15): the operation tag stamped
+                // with nx_set_attribute OP <n> dim=<addr>;
+                // nx_export_dimension_csv group_by=op groups the inspection
+                // sheet by it. Read via GetUserAttributes (the typed
+                // GetStringUserAttribute throws when the title is absent);
+                // only the canonical "OP" title matches - no Chinese alias
+                // here, the loader compiles on the ANSI code page (see
+                // nx_create_gdt_frame). '|' in the value would shift the row
+                // parse, so it is sanitized away.
+                string opTxt = "";
+                try
+                {
+                    // AttributeInformation is the nested type the NX12 .NET
+                    // assembly returns from GetUserAttributes (same shape as
+                    // the nx_list_attributes enumeration below).
+                    foreach (NXOpen.NXObject.AttributeInformation a in dim.GetUserAttributes())
+                    {
+                        string at = "";
+                        try { at = a.Title ?? ""; } catch { }
+                        if (string.Equals(at, "OP", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { opTxt = a.StringValue ?? ""; } catch { }
+                            break;
+                        }
+                    }
+                }
+                catch { }
+                opTxt = (opTxt ?? "").Trim().Replace('|', ' ');
                 items.Add(
                     ji + "|" + nm +
                     "|size=" + size.ToString("0.###", CultureInfo.InvariantCulture) +
                     "|tol=" + up.ToString("0.###", CultureInfo.InvariantCulture) +
                     "/" + lo.ToString("0.###", CultureInfo.InvariantCulture) +
                     "|" + tt +
-                    (fitTxt.Length > 0 ? "|" + fitTxt : ""));
+                    (fitTxt.Length > 0 ? "|" + fitTxt : "") +
+                    (opTxt.Length > 0 ? "|op=" + opTxt : ""));
             }
             return OkJsonList("dimensions", items, "found " + items.Count + " dimension(s)");
         }
@@ -3360,30 +3389,109 @@ public static class NX_MCP_Loader
         }
     }
 
-    // nx_set_attribute <name> <value...>
+    // nx_set_attribute <name> <value...> [dim=<addr>]
     // Title-block cells normally display PART ATTRIBUTES, so filling a title block
     // means setting attributes. Value may contain spaces (tokens are re-joined).
+    // dim=<addr> (shift 31, 2026-11-15): stamp the attribute on DRAWING
+    // DIMENSIONS instead of the part - the operation tag the process engineer
+    // puts on key dimensions (nx_set_attribute OP 10 dim=dim:0,2-3) and
+    // nx_export_dimension_csv group_by=op groups the inspection sheet by.
+    // The address follows the shift-30 batch convention (dim:<row> /
+    // dim:<a>-<b> inclusive range / dimension name, comma-separated) and must
+    // be the LAST argument, so multi-word part-level values keep their old
+    // behaviour. All-or-nothing: every address resolves before anything is
+    // applied, one undo mark covers the batch, and a read-back compare per
+    // dimension rolls everything back on a silent miss.
     private static string SetAttributeCmd(string[] parts)
     {
         if (parts.Length < 3)
-            return ErrJson("usage: nx_set_attribute <name> <value...>");
+            return ErrJson("usage: nx_set_attribute <name> <value...> [dim=<addr>]  (dim= must be the LAST argument; addr = dim:<row> from nx_list_dimensions (0-based) | dim:<a>-<b> inclusive range | dimension name, comma-separated for a batch - all-or-nothing)");
         try
         {
             _session = Session.GetSession();
             if (_part == null) return ErrJson("no active part; run nx_create_part first");
 
             string name = parts[1].Trim();
+            // The batch target is only recognized as the LAST token: a value
+            // like "length dim=5" would otherwise be silently split.
+            string dimToken = "";
+            int valueEnd = parts.Length;
+            string last = parts[parts.Length - 1];
+            if (last.StartsWith("dim=", StringComparison.OrdinalIgnoreCase)
+                && last.Length > 4)
+            {
+                dimToken = last.Substring(4).Trim();
+                valueEnd = parts.Length - 1;
+            }
+            if (valueEnd < 3)
+                return ErrJson("no value: nx_set_attribute <name> <value...> [dim=<addr>] (the attribute value is missing)");
             var sb = new StringBuilder();
-            for (int i = 2; i < parts.Length; i++)
+            for (int i = 2; i < valueEnd; i++)
             {
                 if (i > 2) sb.Append(" ");
                 sb.Append(parts[i]);
             }
             string value = sb.ToString().Trim();
 
-            // Second arg is the array INDEX, not the type: -1 means "not an array".
-            _part.SetUserAttribute(name, -1, value, NXOpen.Update.Option.Now);
-            return OkJson("attribute", name, "set " + name + " = " + value);
+            if (dimToken.Length == 0)
+            {
+                // Second arg is the array INDEX, not the type: -1 means "not an array".
+                _part.SetUserAttribute(name, -1, value, NXOpen.Update.Option.Now);
+                return OkJson("attribute", name, "set " + name + " = " + value);
+            }
+
+            // Dimension route (shift 31): resolve the whole batch first, then
+            // stamp + read back each target; any miss rolls the batch back so
+            // the drawing is never half-tagged.
+            string dimErr;
+            List<DimTarget> targets = ResolveDimsForFit(dimToken, out dimErr);
+            if (targets == null || targets.Count == 0) return ErrJson(dimErr);
+
+            NXOpen.Session.UndoMarkId mark =
+                _session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible,
+                                     "Set Dimension Attribute");
+
+            var echo = new System.Text.StringBuilder();
+            bool failed = false;
+            string failWhy = "";
+            for (int i = 0; i < targets.Count; i++)
+            {
+                NXOpen.Annotations.Dimension t = targets[i].Dim;
+                try
+                {
+                    t.SetUserAttribute(name, -1, value, NXOpen.Update.Option.Now);
+                }
+                catch (Exception et)
+                {
+                    failed = true;
+                    failWhy = "set attribute failed on '" + targets[i].Addr + "': " + et.Message;
+                    break;
+                }
+                string got = "";
+                try { got = t.GetStringUserAttribute(name, -1); } catch { }
+                if (got != value)
+                {
+                    failed = true;
+                    failWhy = "attribute read-back mismatch on '" + targets[i].Addr
+                              + "': wanted '" + value + "' got '" + got + "'";
+                    break;
+                }
+                if (echo.Length > 0) echo.Append("; ");
+                echo.Append(targets[i].Addr + ": " + name + "=" + value);
+            }
+            if (failed)
+            {
+                try { _session.UndoToMark(mark, null); } catch { }
+                return ErrJson(failWhy);
+            }
+            if (targets.Count > 1)
+            {
+                return OkJson("attribute", name,
+                    "set " + name + " on " + targets.Count + " dimension(s): "
+                    + echo.ToString() + " [addr=" + dimToken + "]");
+            }
+            return OkJson("attribute", name,
+                "set " + name + " = " + value + " on dimension " + targets[0].Addr);
         }
         catch (Exception e)
         {

@@ -1,4 +1,5 @@
 from pathlib import Path
+import zipfile
 
 import pytest
 from mcp.client import Client
@@ -2142,6 +2143,7 @@ async def test_create_constraint_accepts_edge_refs():
           "save": False})
     ]
 from pathlib import Path
+import zipfile
 
 import pytest
 from mcp.client import Client
@@ -2470,7 +2472,7 @@ async def test_export_dimension_csv_writes_inspection_sheet(tmp_path: Path):
     text = out.read_text(encoding="utf-8-sig")
     lines = text.strip().splitlines()
     assert lines[0] == ("no,name,value_mm,upper_tol_mm,lower_tol_mm,"
-                        "tolerance_type,fit_code,journal_id")
+                        "tolerance_type,fit_code,op,journal_id")
     assert "MCP_DIMENSION" in lines[1] and "H7" in lines[1]
     assert "BilateralTwoLines" in lines[2] and "LEN_120" in lines[2]
 
@@ -2583,6 +2585,229 @@ async def test_export_dimension_csv_filter_no_match_errors(tmp_path: Path):
     assert "NX_NO_DIMENSIONS_MATCH" in result.content[0].text
     assert "4" in result.content[0].text  # pre-filter row count in the message
     assert not (tmp_path / "key_dims.csv").exists()
+
+
+# ---- inspection sheet: op tag + grouping + xlsx (2026-11-15 shift 31) ------
+
+def _op_dim_rows() -> list[str]:
+    # rows carry the shift-31 op= token when the dimension was stamped with
+    # nx_set_attribute OP <n> dim=<addr>; OP20 row sits out of drawing order
+    # on purpose so the grouping sort has something to move.
+    return [
+        "ENTITY 26 1 1|AXLE_H7|size=25|tol=0.021/0|LimitsAndFits|fit=H7"
+        "|op=20",
+        "ENTITY 26 2 1|LEN_120|size=120|tol=0.1/-0.1|BilateralTwoLines",
+        "ENTITY 26 3 1|DIA_10|size=10|tol=0.02/-0.02|BilateralTwoLines"
+        "|op=10",
+        "ENTITY 26 4 1|FACE_DA|size=40|tol=0.03/0|BilateralTwoLines|op=10",
+    ]
+
+
+def test_parse_dimension_item_op_token():
+    from nx_mcp.certified import _parse_dimension_item
+
+    r = _parse_dimension_item(
+        "ENTITY 26 1 1|AXLE_H7|size=25|tol=0.021/0|LimitsAndFits|fit=H7"
+        "|op=20")
+    assert r is not None
+    assert r["op"] == "20"
+    assert r["fit_code"] == "H7"
+
+    r2 = _parse_dimension_item(
+        "jid2|LEN_120|size=120|tol=0.1/-0.1|BilateralTwoLines")
+    assert r2 is not None
+    assert r2["op"] == ""  # untagged rows stay parseable
+
+
+def test_group_dimension_rows_order():
+    from nx_mcp.certified import _group_dimension_rows
+    from nx_mcp.certified import _parse_dimension_item as _parse_row
+
+    rows = [_parse_row(i) for i in _op_dim_rows()]
+
+    # group_by="" is a single pass-through - no reordering
+    assert _group_dimension_rows(rows, "") == [("", rows)]
+
+    # op groups: numeric tags ascending, untagged last keeping draw order
+    grouped = _group_dimension_rows(rows, "op")
+    assert [k for k, _ in grouped] == ["10", "20", ""]
+    assert [r["name"] for _, grp in grouped for r in grp] == [
+        "DIA_10", "FACE_DA", "AXLE_H7", "LEN_120"]
+
+    # non-numeric tags sort after the numeric ones (5 < 10 < 100 < A)
+    rows2 = [_parse_row(i) for i in [
+        "j1|A|size=1|tol=0/0|BilateralTwoLines|op=FINISH",
+        "j2|B|size=2|tol=0/0|BilateralTwoLines|op=100",
+        "j3|C|size=3|tol=0/0|BilateralTwoLines|op=5",
+    ]]
+    grouped2 = _group_dimension_rows(rows2, "op")
+    assert [k for k, _ in grouped2] == ["5", "100", "FINISH"]
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_csv_group_by_op(tmp_path: Path):
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_dimensions"
+            return {"status": "success", "message": "found 4 dimension(s)",
+                    "dimensions": _op_dim_rows()}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv",
+            {"path": "insp.csv", "group_by": "op"})
+
+    assert result.is_error is False
+    assert "grouped by op: 3 tagged in 2 group(s)" in \
+        result.structured_content["message"]
+    out = tmp_path / "insp.csv"
+    lines = out.read_text(encoding="utf-8-sig").strip().splitlines()
+    # flat table, reordered by op (10, 10, 20, untagged last)
+    assert lines[1].split(",")[7] == "10" and "DIA_10" in lines[1]
+    assert "FACE_DA" in lines[2] and lines[2].split(",")[7] == "10"
+    assert "AXLE_H7" in lines[3] and lines[3].split(",")[7] == "20"
+    assert "LEN_120" in lines[4] and lines[4].split(",")[7] == ""
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_csv_group_by_op_untagged_warns(tmp_path: Path):
+    # exporting before any dimension is tagged must still work - the sheet
+    # is valid, only the message tells the caller the tags are missing.
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            return {"status": "success", "message": "found 2 dimension(s)",
+                    "dimensions": _dim_rows()}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv",
+            {"path": "insp.csv", "group_by": "op"})
+
+    assert result.is_error is False
+    msg = result.structured_content["message"]
+    assert "no dimension carries an op attribute" in msg
+    assert "nx_set_attribute OP <n> dim=<addr>" in msg
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_xlsx_basic(tmp_path: Path):
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            return {"status": "success", "message": "found 4 dimension(s)",
+                    "dimensions": _dim_rows()}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv",
+            {"path": "insp.csv", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    # .csv path swapped to .xlsx - the message path is where bytes landed
+    out = tmp_path / "insp.xlsx"
+    assert sc["path"].endswith("insp.xlsx")
+    assert out.exists()
+    with zipfile.ZipFile(out) as zf:
+        names = zf.namelist()
+        for part in ("[Content_Types].xml", "_rels/.rels", "xl/workbook.xml",
+                     "xl/_rels/workbook.xml.rels", "xl/styles.xml",
+                     "xl/worksheets/sheet1.xml"):
+            assert part in names
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "AXLE_H7" in sheet and "LEN_120" in sheet
+        assert "journal_id" in sheet  # frozen bold header row
+        assert "frozen" in sheet  # flat layout freezes row 1
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+        assert "检验清单" in wb
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_xlsx_grouped_sections(tmp_path: Path):
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            return {"status": "success", "message": "found 4 dimension(s)",
+                    "dimensions": _op_dim_rows()}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv",
+            {"path": "insp.xlsx", "group_by": "op", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    assert "2 section(s)" in result.structured_content["message"]
+    out = tmp_path / "insp.xlsx"
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    # one bold section row per op group, unassigned last
+    assert "op=10 - 2 item(s)" in sheet
+    assert "op=20 - 1 item(s)" in sheet
+    assert "op=unassigned - 1 item(s)" in sheet
+    assert "frozen" not in sheet  # sectioned layout scrolls free
+    # the header row is written once at the top - sections carry their own
+    # bold title row instead of repeating the column headers
+    assert sheet.count("<t>name</t>") == 1
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_xlsx_appends_suffix(tmp_path: Path):
+    # a bare path gets .xlsx appended so the bytes match what Excel opens
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            return {"status": "success", "message": "found 1 dimension(s)",
+                    "dimensions": _dim_rows()[:1]}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv", {"path": "insp", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    assert (tmp_path / "insp.xlsx").exists()
+
+
+@pytest.mark.asyncio
+async def test_set_attribute_dimension_route_passthrough():
+    # the dim batch token crosses to the bridge verbatim as dimension_id;
+    # the expansion / all-or-nothing resolution happens loader-side.
+    bridge = RecordingBridge({"status": "success", "message":
+                              "set OP on 2 dimension(s)"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_attribute",
+            {"name": "OP", "value": "10", "dimension_id": "dim:0,2-3"})
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_set_attribute"
+    assert params["name"] == "OP"
+    assert params["value"] == "10"
+    assert params["dimension_id"] == "dim:0,2-3"
+
+
+@pytest.mark.asyncio
+async def test_set_attribute_part_route_unchanged():
+    # no dimension_id -> the part-level call keeps its old shape
+    bridge = RecordingBridge({"status": "success", "message": "set 名称 = 轴"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        await client.call_tool(
+            "nx_set_attribute", {"name": "名称", "value": "轴"})
+
+    method, params = bridge.calls[0]
+    assert method == "nx_set_attribute"
+    assert params["dimension_id"] == ""
 
 
 @pytest.mark.asyncio

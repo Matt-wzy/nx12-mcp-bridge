@@ -7,6 +7,7 @@ import csv
 import json
 import os
 import re
+import zipfile
 from typing import Annotated, Any, Literal, Protocol
 
 from mcp.server.mcpserver import MCPServer
@@ -311,7 +312,9 @@ def _parse_dimension_item(item: str) -> dict[str, Any] | None:
     """Parse one nx_list_dimensions row (2026-11-15 shift 29).
 
     Loader wire format: "<jid>|<name>|size=<v>|tol=<up>/<lo>|<ToleranceType>"
-    with an optional trailing "|fit=<code>" for limits-and-fits dimensions.
+    with an optional trailing "|fit=<code>" for limits-and-fits dimensions
+    and "|op=<n>" (shift 31) for dimensions carrying the operation tag
+    stamped with nx_set_attribute OP <n> dim=<addr>.
     The jid may contain spaces (NX12 "ENTITY 26 1 1") but never pipes; the
     tail tokens are keyed, so a name containing '|' only shifts the jid/name
     split, not the keyed fields. Returns None when the row is unparseable.
@@ -323,6 +326,7 @@ def _parse_dimension_item(item: str) -> dict[str, Any] | None:
         "journal_id": parts[0].strip(),
         "name": parts[1].strip(),
         "fit_code": "",
+        "op": "",
     }
     tol_type = ""
     for tok in parts[2:]:
@@ -343,6 +347,8 @@ def _parse_dimension_item(item: str) -> dict[str, Any] | None:
                 out["lower_tol_mm"] = 0.0
         elif tok.startswith("fit="):
             out["fit_code"] = tok[4:].strip()
+        elif tok.startswith("op="):
+            out["op"] = tok[3:].strip()
         else:
             tol_type = tok.strip()
     out["tolerance_type"] = tol_type
@@ -386,8 +392,48 @@ def _filter_dimension_rows(
     return kept
 
 
+def _group_dimension_rows(
+    rows: list[dict[str, Any]], group_by: str
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Group inspection rows for the 工序-organised sheet (2026-11-15 shift 31).
+
+    group_by="op" sorts the rows by the dimension's op tag (stamped with
+    nx_set_attribute OP <n> dim=<addr>): tagged rows come first in numeric op
+    order (OP5 < OP10 < OP100, non-numeric tags after the numeric ones),
+    untagged rows last keeping the drawing order - the clerk works through
+    one operation at a time and the unassigned leftovers are the review
+    queue. Returns [(group_key, rows_in_group)]; group_by="" is a single
+    ungrouped pass-through so the callers share one code path.
+    """
+    if group_by != "op":
+        return [("", rows)]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for r in rows:
+        key = str(r.get("op", "") or "")
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+
+    def _op_sort_key(k: str) -> tuple[int, float, str]:
+        if not k:
+            return (1, 0.0, "")  # untagged last
+        try:
+            return (0, float(k), k)  # numeric ops ascending
+        except ValueError:
+            return (0, float("inf"), k)  # non-numeric tags after numeric
+
+    return [(k, groups[k]) for k in sorted(order, key=_op_sort_key)]
+
+
+_DIM_CSV_HEADER = ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
+                   "tolerance_type", "fit_code", "op", "journal_id"]
+
+
 def _write_dimension_csv(path: str, rows: list[dict[str, Any]],
-                         total: int | None = None) -> str:
+                         total: int | None = None,
+                         group_by: str = "") -> str:
     """Write parsed nx_list_dimensions rows as an inspection-sheet CSV.
 
     utf-8-sig so Excel opens it correctly; one row per dimension with the
@@ -395,17 +441,19 @@ def _write_dimension_csv(path: str, rows: list[dict[str, Any]],
     when present - the 检验 (inspection) column set a quality clerk ticks
     off against the measured part. ``total`` (shift 30) is the pre-filter
     row count, so a key-dimension export reads "exported 3 of 12".
+    ``group_by="op"`` (shift 31) reorders the rows by the operation tag -
+    the CSV stays one flat table (filterable in Excel), the op column
+    carries the group and no column renumbers the journal_id trace.
     """
+    if group_by == "op":
+        rows = [r for _, grp in _group_dimension_rows(rows, "op") for r in grp]
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
     if outdir:
         os.makedirs(outdir, exist_ok=True)
     with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
-        writer.writerow(
-            ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
-             "tolerance_type", "fit_code", "journal_id"]
-        )
+        writer.writerow(_DIM_CSV_HEADER)
         for i, r in enumerate(rows, start=1):
             writer.writerow(
                 [
@@ -416,6 +464,7 @@ def _write_dimension_csv(path: str, rows: list[dict[str, Any]],
                     r.get("lower_tol_mm", 0.0),
                     r.get("tolerance_type", ""),
                     r.get("fit_code", ""),
+                    r.get("op", ""),
                     r.get("journal_id", ""),
                 ]
             )
@@ -425,6 +474,189 @@ def _write_dimension_csv(path: str, rows: list[dict[str, Any]],
     message = head + " to %s" % out_abs
     if n_fit:
         message += "; %d with fit code" % n_fit
+    if group_by == "op":
+        n_op = sum(1 for r in rows if r.get("op"))
+        groups = _group_dimension_rows(rows, "op")
+        message += "; grouped by op: %d tagged in %d group(s)" % (
+            n_op, len(groups) - (1 if n_op < len(rows) else 0))
+        if n_op == 0:
+            message += (" (no dimension carries an op attribute yet - tag "
+                        "with nx_set_attribute OP <n> dim=<addr>; all rows "
+                        "under unassigned)")
+    return message
+
+
+def _xlsx_col_ref(idx: int) -> str:
+    """1-based column index -> spreadsheet cell column letters (1->A, 27->AA)."""
+    out = ""
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        out = chr(ord("A") + rem) + out
+    return out
+
+
+def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
+                          total: int | None = None,
+                          group_by: str = "") -> str:
+    """Write the inspection sheet as a real .xlsx with the stdlib zipfile.
+
+    The venv carries zero spreadsheet dependencies (mcp + pydantic only),
+    so the workbook is emitted by hand: [Content_Types].xml + workbook +
+    one worksheet + a minimal style sheet, inline strings (no sharedStrings
+    table), UTF-8 everywhere - Excel opens it like any other workbook.
+    Flat layout (header row frozen) without group_by; with group_by=op one
+    bold section row per operation group, the per-operation inspection-card
+    layout the clerk prints.
+    """
+    from xml.sax.saxutils import escape
+
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    groups = _group_dimension_rows(rows, group_by) if group_by == "op" \
+        else [("", rows)]
+
+    # Build (cells, is_section_row) per output row; numbers as floats,
+    # strings inline so no sharedStrings part is needed.
+    out_rows: list[tuple[list[tuple[str, object, bool]], bool]] = []
+    for key, grp in groups:
+        if group_by == "op":
+            label = "op=%s - %d item(s)" % (key if key else "unassigned",
+                                            len(grp))
+            out_rows.append(([("A", label, True)], True))
+        for i, r in enumerate(grp, start=1):
+            vals: list[object] = [
+                i,
+                r.get("name", ""),
+                r.get("value_mm", 0.0),
+                r.get("upper_tol_mm", 0.0),
+                r.get("lower_tol_mm", 0.0),
+                r.get("tolerance_type", ""),
+                r.get("fit_code", ""),
+                r.get("op", ""),
+                r.get("journal_id", ""),
+            ]
+            cells = [(_xlsx_col_ref(c + 1), v, False)
+                     for c, v in enumerate(vals)]
+            out_rows.append((cells, False))
+
+    sheet_rows: list[str] = []
+    header = ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
+              "tolerance_type", "fit_code", "op", "journal_id"]
+    sheet_rows.append(
+        '<row r="1">'
+        + "".join(
+            '<c r="%s1" t="inlineStr" s="1"><is><t>%s</t></is></c>'
+            % (_xlsx_col_ref(c + 1), escape(h)) for c, h in enumerate(header))
+        + "</row>")
+    row_no = 1
+    for cells, _section in out_rows:
+        row_no += 1
+        ref_row = row_no
+        xml_cells = []
+        for col, v, bold in cells:
+            ref = "%s%d" % (col, ref_row)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                xml_cells.append('<c r="%s" s="%d"><v>%s</v></c>'
+                                 % (ref, 1 if bold else 0, v))
+            else:
+                xml_cells.append(
+                    '<c r="%s" t="inlineStr" s="%d"><is><t>%s</t></is></c>'
+                    % (ref, 1 if bold else 0, escape(str(v))))
+        sheet_rows.append('<row r="%d">%s</row>' % (ref_row, "".join(xml_cells)))
+
+    widths = [6, 18, 10, 12, 12, 16, 10, 8, 22]
+    cols_xml = "".join(
+        '<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i, i, w)
+        for i, w in enumerate(widths, start=1))
+    # Freeze the header row for the flat layout only - sectioned sheets read
+    # better scrolling free (every section carries its own bold title row).
+    if group_by != "op":
+        sheet_view = ('<sheetViews><sheetView workbookViewId="0"><pane '
+                      'ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
+                      'state="frozen"/></sheetView></sheetViews>')
+    else:
+        sheet_view = ('<sheetViews><sheetView workbookViewId="0"/>'
+                      '</sheetViews>')
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="%s"><dimension ref="A1:I%d"/>%s<cols>%s</cols>'
+        '<sheetData>%s</sheetData></worksheet>'
+        % (ns, row_no, sheet_view, cols_xml, "".join(sheet_rows)))
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+        'content-types">'
+        '<Default Extension="rels" ContentType="application/'
+        'vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+        '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+        'worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>')
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+        '2006/relationships"><Relationship Id="rId1" Type="http://'
+        'schemas.openxmlformats.org/officeDocument/2006/relationships/'
+        'officeDocument" Target="xl/workbook.xml"/></Relationships>')
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/relationships"><sheets><sheet name="检验清单" '
+        'sheetId="1" r:id="rId1"/></sheets></workbook>' % ns)
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+        '2006/relationships"><Relationship Id="rId1" Type="http://schemas.'
+        'openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type='
+        '"http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/styles" Target="styles.xml"/></Relationships>')
+    styles = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="%s"><fonts count="2"><font><sz val="11"/>'
+        '<name val="Calibri"/></font><font><b/><sz val="11"/>'
+        '<name val="Calibri"/></font></fonts><fills count="2">'
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border/></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
+        'borderId="0"/></cellStyleXfs><cellXfs count="2">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" '
+        'applyFont="1"/></cellXfs></styleSheet>' % ns)
+
+    with zipfile.ZipFile(out_abs, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", workbook)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        zf.writestr("xl/styles.xml", styles)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    n_fit = sum(1 for r in rows if r.get("fit_code"))
+    head = ("exported %d of %d dimension(s)" % (len(rows), total)
+            if total is not None else "exported %d dimension(s)" % len(rows))
+    message = head + " to %s (xlsx)" % out_abs
+    if n_fit:
+        message += "; %d with fit code" % n_fit
+    if group_by == "op":
+        n_op = sum(1 for r in rows if r.get("op"))
+        n_groups = len(groups) - (1 if n_op < len(rows) else 0)
+        message += "; %d section(s)" % max(n_groups, 1)
+        if n_op == 0:
+            message += (" (no dimension carries an op attribute yet - tag "
+                        "with nx_set_attribute OP <n> dim=<addr>; all rows "
+                        "under unassigned)")
     return message
 
 
@@ -875,8 +1107,10 @@ CERTIFIED_TOOL_NAMES = {
     "nx_export_bom_csv",
     "nx_list_holes",
     "nx_export_hole_table_csv",
-    # 尺寸检验清单 CSV 导出（检验卡/质检用；29 班，纯 Python 聚合
-    # nx_list_dimensions 行 → utf-8-sig CSV）
+    # 尺寸检验清单导出（检验卡/质检用；29 班纯 Python 聚合
+    # nx_list_dimensions 行 → utf-8-sig CSV；31 班 fmt=xlsx（stdlib
+    # zipfile 手写 OOXML，零表格依赖）+ group_by=op 按工序分组——
+    # 配 nx_set_attribute dim= 批量打工序标签）
     "nx_export_dimension_csv",
     # 毛坯生成（box/cyl 包络+余量+材料利用率，UF_MODL_create_block1/cylinder 路线；
     # 工艺材料定额/毛坯图第一步）
@@ -2236,15 +2470,36 @@ def create_certified_server(
         )
 
     @mcp.tool()
-    async def nx_set_attribute(name: str, value: str) -> OperationResult:
-        """Set a string attribute on the part.
+    async def nx_set_attribute(
+        name: str,
+        value: str,
+        dimension_id: str = "",
+    ) -> OperationResult:
+        """Set a string attribute on the part - or on drawing dimensions.
 
         This is how a title block gets its CONTENT: title-block cells usually
         reference part attributes. Typical names: 名称 / 图号 / 材料 / 设计 /
         审核 / 比例 / 单位. Value may contain spaces.
+
+        Dimension route (2026-11-15 shift 31): pass dimension_id to stamp the
+        attribute on drawing DIMENSIONS instead of the part - the operation
+        tag nx_export_dimension_csv group_by=op sorts the inspection sheet
+        by, e.g. nx_set_attribute("OP", "10", dimension_id="dim:0,2-3").
+        dimension_id follows the nx_set_dimension_fit batch addressing
+        (dim:<row> from nx_list_dimensions, 0-based | dim:<a>-<b> inclusive
+        range | dimension name, comma-separated for a batch) and is
+        all-or-nothing: every address resolves before anything is applied,
+        one undo mark covers the batch, and a per-dimension read-back
+        compare rolls everything back on a silent miss. Use the title "OP"
+        with a plain number value (10 / 20 / 30) - that is the tag the
+        grouped export reads.
         """
         return OperationResult(
-            **await call("nx_set_attribute", {"name": name, "value": value})
+            **await call("nx_set_attribute", {
+                "name": name,
+                "value": value,
+                "dimension_id": str(dimension_id or "").strip(),
+            })
         )
 
     @mcp.tool()
@@ -3404,22 +3659,25 @@ def create_certified_server(
         fit_code: str = "",
         max_tol_band_mm: float | None = None,
         name_contains: str = "",
+        group_by: Literal["", "op"] = "",
+        fmt: Literal["csv", "xlsx"] = "csv",
     ) -> ExportResult:
-        """Export drawing dimensions as an inspection-sheet CSV (检验清单),
-        optionally filtered down to the key dimensions (关键尺寸).
+        """Export drawing dimensions as an inspection sheet (检验清单) - CSV
+        or Excel - optionally filtered down to the key dimensions (关键尺寸)
+        and grouped by operation (工序).
 
-        Runs nx_list_dimensions and writes
-        no,name,value_mm,upper_tol_mm,lower_tol_mm,tolerance_type,fit_code,journal_id
-        into the workspace file ``path`` (UTF-8 BOM, so Excel opens it
-        correctly). Signed deviations come straight from the dimension
-        (limits-and-fits dimensions carry the deviations NX computed from its
-        ISO tables, e.g. H7 -> +0.021/0); the fit_code column repeats the
-        GB/T 1800 code when the dimension is in limits-and-fits mode. Pair
-        with nx_set_dimension_fit: swap fits on the drawing, re-export, and
-        the inspection clerk ticks the new columns. Errors out when the part
-        has no dimensions at all.
+        Runs nx_list_dimensions and writes one row per dimension (columns
+        no,name,value_mm,upper_tol_mm,lower_tol_mm,tolerance_type,fit_code,
+        op,journal_id; UTF-8 BOM for the CSV, so Excel opens it correctly).
+        Signed deviations come straight from the dimension (limits-and-fits
+        dimensions carry the deviations NX computed from its ISO tables, e.g.
+        H7 -> +0.021/0); the fit_code column repeats the GB/T 1800 code when
+        the dimension is in limits-and-fits mode. Pair with
+        nx_set_dimension_fit: swap fits on the drawing, re-export, and the
+        inspection clerk ticks the new columns. Errors out when the part has
+        no dimensions at all.
 
-        Key-dimension filters (2026-11-15 shift 30, combinable; the CSV "no"
+        Key-dimension filters (2026-11-15 shift 30, combinable; the "no"
         column renumbers the kept rows, journal_id keeps the trace back to
         the drawing):
         - fit_only: only dimensions carrying a limits-and-fits code (配合尺寸);
@@ -3432,8 +3690,33 @@ def create_certified_server(
         When filters are set and nothing matches, the call errors with
         NX_NO_DIMENSIONS_MATCH (an empty sheet would look like a finished
         checklist) and the message carries the pre-filter row count.
+
+        Operation grouping (2026-11-15 shift 31): tag the key dimensions with
+        nx_set_attribute OP <n> dim=<addr> (the shift-30 batch addressing,
+        e.g. dim:0,2-3 - all-or-nothing), then group_by="op" sorts the sheet
+        by that tag: the CSV stays one flat filterable table with the op
+        column filled, the xlsx gets one bold section row per 工序 (tagged
+        ops ascending, untagged rows last under unassigned). Op values sort
+        numerically (5 < 10 < 100). Exporting with group_by="op" before any
+        dimension is tagged still works - every row lands in the unassigned
+        section and the message says so.
+
+        fmt="xlsx" (shift 31) writes a real .xlsx built with the stdlib
+        zipfile (no spreadsheet dependency): bold frozen header, sized
+        columns, one worksheet 检验清单. The path is normalized for xlsx -
+        a .csv suffix is swapped to .xlsx, a missing suffix gets .xlsx
+        appended, so the message's path is where the file actually went.
         """
         resolved = resolve_path(path)
+        if fmt == "xlsx":
+            # Normalize the extension: a byte-stream xlsx named .csv would
+            # look corrupt to the clerk's Excel; keep the message path
+            # truthful about where the workbook landed.
+            low = resolved.lower()
+            if low.endswith(".csv"):
+                resolved = resolved[:-4] + ".xlsx"
+            elif not low.endswith(".xlsx"):
+                resolved = resolved + ".xlsx"
         resp = await call("nx_list_dimensions", {})
         items = resp.get("dimensions") or []
         rows = [r for r in (_parse_dimension_item(i) for i in items) if r]
@@ -3477,8 +3760,9 @@ def create_certified_server(
                         ensure_ascii=False,
                     )
                 )
+        writer = _write_dimension_xlsx if fmt == "xlsx" else _write_dimension_csv
         message = await asyncio.to_thread(
-            _write_dimension_csv, resolved, rows, total)
+            writer, resolved, rows, total, str(group_by))
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
