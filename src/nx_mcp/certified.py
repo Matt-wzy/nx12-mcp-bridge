@@ -27,6 +27,7 @@ from nx_mcp.contracts import (
     AnnotationListResult,
     CurveResult,
     ImportAttrsResult,
+    InspectionTableResult,
     LayoutCheckResult,
     MoveAnnotationResult,
     MoveViewResult,
@@ -218,13 +219,44 @@ def _pick_attr(attrs: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+_BOM_HEADER = ["level", "name", "display_name", "part_path", "children",
+               "qty", "material", "drawing_no"]
+_BOM_WIDTHS = [6, 24, 24, 40, 9, 6, 14, 16]
+
+
+def _bom_row_values(row: dict[str, Any]) -> list[object]:
+    """Flatten one nx_list_assembly row into the BOM column values.
+
+    material / drawing_no come from the prototype part's user attributes
+    (MATERIAL/材料, DB_PART_NO/图号/PART_NO/DWG_NO/名称); shared by the
+    CSV and xlsx writers so both stay column-identical.
+    """
+    attrs = row.get("attributes") or {}
+    # NX renames a user "MATERIAL" attribute to "NX_Material" on save,
+    # so both spellings (and the Chinese 材料/材质) are looked up.
+    material = _pick_attr(
+        attrs, ("MATERIAL", "NX_MATERIAL", "材料", "MATERIAL_SPEC", "材质")
+    )
+    drawing_no = _pick_attr(
+        attrs, ("DB_PART_NO", "图号", "PART_NO", "DWG_NO", "DRAWING_NO", "件号")
+    )
+    return [
+        int(row.get("level", 1)),
+        str(row.get("name", "")),
+        str(row.get("display_name", "")),
+        str(row.get("part_path", "")),
+        int(row.get("children", 0)),
+        int(row.get("qty", 1)),
+        material,
+        drawing_no,
+    ]
+
+
 def _write_bom_csv(path: str, rows: list[dict[str, Any]]) -> str:
     """Write flattened assembly rows as a CSV bill of materials.
 
     utf-8-sig so Excel opens Chinese part names correctly; one row per
-    component instance. qty totals the instances of the same prototype part;
-    material / drawing_no are pulled from the prototype part's user
-    attributes (MATERIAL/材料, DB_PART_NO/图号/PART_NO/DWG_NO/名称).
+    component instance. qty totals the instances of the same prototype part.
     """
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
@@ -232,66 +264,50 @@ def _write_bom_csv(path: str, rows: list[dict[str, Any]]) -> str:
         os.makedirs(outdir, exist_ok=True)
     with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
-        writer.writerow(
-            ["level", "name", "display_name", "part_path", "children",
-             "qty", "material", "drawing_no"]
-        )
+        writer.writerow(_BOM_HEADER)
         for row in rows:
-            attrs = row.get("attributes") or {}
-            # NX renames a user "MATERIAL" attribute to "NX_Material" on save,
-            # so both spellings (and the Chinese 材料/材质) are looked up.
-            material = _pick_attr(
-                attrs, ("MATERIAL", "NX_MATERIAL", "材料", "MATERIAL_SPEC", "材质")
-            )
-            drawing_no = _pick_attr(
-                attrs, ("DB_PART_NO", "图号", "PART_NO", "DWG_NO", "DRAWING_NO", "件号")
-            )
-            writer.writerow(
-                [
-                    int(row.get("level", 1)),
-                    str(row.get("name", "")),
-                    str(row.get("display_name", "")),
-                    str(row.get("part_path", "")),
-                    int(row.get("children", 0)),
-                    int(row.get("qty", 1)),
-                    material,
-                    drawing_no,
-                ]
-            )
+            writer.writerow(_bom_row_values(row))
     return "exported %d BOM row(s) to %s" % (len(rows), out_abs)
 
 
-def _write_hole_csv(path: str, rows: list[dict[str, Any]]) -> str:
-    """Write hole rows (nx_list_holes kind=hole) as a CSV hole table.
+def _write_bom_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the BOM as a real .xlsx via the shared OOXML writer (shift 32).
 
-    utf-8-sig so Excel opens it correctly; one row per hole instance with
-    the model-space axis position (z = wall mid-height, so a blind hole
-    reads z = start + depth/2) and the area-derived depth. The message
-    carries the per-diameter totals a process sheet needs (e.g. d8x4 d10x1)
-    and a warning count for partial walls (cross-drilled / milled), whose
-    centroid positions are off-axis and must be verified manually.
+    One flat frozen-header sheet 明细表 - the purchasing / planning
+    spreadsheet, same columns as the CSV.
     """
-    out_abs = os.path.abspath(path)
-    outdir = os.path.dirname(out_abs)
-    if outdir:
-        os.makedirs(outdir, exist_ok=True)
-    with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(
-            ["hole_no", "dia_mm", "x_mm", "y_mm", "z_mm", "depth_mm", "face_index"]
-        )
-        for i, h in enumerate(rows, start=1):
-            writer.writerow(
-                [
-                    i,
-                    round(float(h.get("diameter", 0.0)), 3),
-                    round(float(h.get("x", 0.0)), 3),
-                    round(float(h.get("y", 0.0)), 3),
-                    round(float(h.get("z", 0.0)), 3),
-                    round(float(h.get("depth", 0.0)), 3),
-                    int(h.get("face_index", 0)),
-                ]
-            )
+    out_abs = _write_table_xlsx(
+        path, "明细表", _BOM_HEADER,
+        [_bom_row_values(row) for row in rows],
+        widths=_BOM_WIDTHS,
+    )
+    return "exported %d BOM row(s) to %s (xlsx)" % (len(rows), out_abs)
+
+
+_HOLE_HEADER = ["hole_no", "dia_mm", "x_mm", "y_mm", "z_mm", "depth_mm",
+                "face_index"]
+_HOLE_WIDTHS = [8, 9, 10, 10, 10, 10, 11]
+
+
+def _hole_row_values(i: int, h: dict[str, Any]) -> list[object]:
+    """Flatten one nx_list_holes row into the hole-table column values.
+
+    z is the wall mid-height (a blind hole reads z = start + depth/2);
+    shared by the CSV and xlsx writers so both stay column-identical.
+    """
+    return [
+        i,
+        round(float(h.get("diameter", 0.0)), 3),
+        round(float(h.get("x", 0.0)), 3),
+        round(float(h.get("y", 0.0)), 3),
+        round(float(h.get("z", 0.0)), 3),
+        round(float(h.get("depth", 0.0)), 3),
+        int(h.get("face_index", 0)),
+    ]
+
+
+def _hole_summary(rows: list[dict[str, Any]]) -> str:
+    """Per-diameter totals + partial-wall warning for hole-table messages."""
     by_dia: dict[float, int] = {}
     partial = 0
     for h in rows:
@@ -302,10 +318,47 @@ def _write_hole_csv(path: str, rows: list[dict[str, Any]]) -> str:
     summary = " ".join(
         "d%sx%d" % (("%g" % dia), n) for dia, n in sorted(by_dia.items())
     )
-    message = "exported %d hole(s) to %s; by dia: %s" % (len(rows), out_abs, summary)
+    message = "by dia: %s" % summary
     if partial:
         message += "; %d partial wall row(s) - verify positions manually" % partial
     return message
+
+
+def _write_hole_csv(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write hole rows (nx_list_holes kind=hole) as a CSV hole table.
+
+    utf-8-sig so Excel opens it correctly; one row per hole instance with
+    the model-space axis position and the area-derived depth. The message
+    carries the per-diameter totals a process sheet needs (e.g. d8x4 d10x1)
+    and a warning count for partial walls (cross-drilled / milled).
+    """
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(_HOLE_HEADER)
+        for i, h in enumerate(rows, start=1):
+            writer.writerow(_hole_row_values(i, h))
+    message = "exported %d hole(s) to %s; %s" % (
+        len(rows), out_abs, _hole_summary(rows))
+    return message
+
+
+def _write_hole_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the hole table as a real .xlsx via the shared writer (shift 32).
+
+    One flat frozen-header sheet 孔表 - same columns as the CSV; the drill
+    operator reads coordinates straight off the spreadsheet.
+    """
+    out_abs = _write_table_xlsx(
+        path, "孔表", _HOLE_HEADER,
+        [_hole_row_values(i, h) for i, h in enumerate(rows, start=1)],
+        widths=_HOLE_WIDTHS,
+    )
+    return "exported %d hole(s) to %s (xlsx); %s" % (
+        len(rows), out_abs, _hole_summary(rows))
 
 
 def _parse_dimension_item(item: str) -> dict[str, Any] | None:
@@ -431,6 +484,17 @@ _DIM_CSV_HEADER = ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
                    "tolerance_type", "fit_code", "op", "journal_id"]
 
 
+def _fmt_tol_cell(v: float) -> str:
+    """Signed tolerance cell for the drawing-side inspection table.
+
+    Zero prints "0" (not "+0" / "-0"); everything else carries the explicit
+    sign the clerk reads on the shop floor, compact %g (0.021 -> +0.021).
+    """
+    if abs(v) < 5e-13:
+        return "0"
+    return "%+g" % v
+
+
 def _write_dimension_csv(path: str, rows: list[dict[str, Any]],
                          total: int | None = None,
                          group_by: str = "") -> str:
@@ -495,18 +559,27 @@ def _xlsx_col_ref(idx: int) -> str:
     return out
 
 
-def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
-                          total: int | None = None,
-                          group_by: str = "") -> str:
-    """Write the inspection sheet as a real .xlsx with the stdlib zipfile.
+def _write_table_xlsx(
+    path: str,
+    sheet_name: str,
+    header: list[str],
+    rows: list[list[object]],
+    widths: list[int],
+    freeze_header: bool = True,
+    bold_rows: set[int] | None = None,
+) -> str:
+    """Emit a one-worksheet .xlsx with the stdlib zipfile (2026-11-15 shift 32).
 
     The venv carries zero spreadsheet dependencies (mcp + pydantic only),
     so the workbook is emitted by hand: [Content_Types].xml + workbook +
     one worksheet + a minimal style sheet, inline strings (no sharedStrings
     table), UTF-8 everywhere - Excel opens it like any other workbook.
-    Flat layout (header row frozen) without group_by; with group_by=op one
-    bold section row per operation group, the per-operation inspection-card
-    layout the clerk prints.
+    Shared by every xlsx export: the dimension inspection sheet (section
+    rows via bold_rows), the BOM and the hole table. ``rows`` holds plain
+    value lists - numbers become numeric cells, everything else an inline
+    string; a row whose index is in ``bold_rows`` is written with the bold
+    style (and may carry fewer cells, e.g. just the section label in col A).
+    Returns the absolute path the workbook landed at.
     """
     from xml.sax.saxutils import escape
 
@@ -516,49 +589,21 @@ def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
         os.makedirs(outdir, exist_ok=True)
 
     ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    groups = _group_dimension_rows(rows, group_by) if group_by == "op" \
-        else [("", rows)]
+    bold_rows = bold_rows or set()
 
-    # Build (cells, is_section_row) per output row; numbers as floats,
-    # strings inline so no sharedStrings part is needed.
-    out_rows: list[tuple[list[tuple[str, object, bool]], bool]] = []
-    for key, grp in groups:
-        if group_by == "op":
-            label = "op=%s - %d item(s)" % (key if key else "unassigned",
-                                            len(grp))
-            out_rows.append(([("A", label, True)], True))
-        for i, r in enumerate(grp, start=1):
-            vals: list[object] = [
-                i,
-                r.get("name", ""),
-                r.get("value_mm", 0.0),
-                r.get("upper_tol_mm", 0.0),
-                r.get("lower_tol_mm", 0.0),
-                r.get("tolerance_type", ""),
-                r.get("fit_code", ""),
-                r.get("op", ""),
-                r.get("journal_id", ""),
-            ]
-            cells = [(_xlsx_col_ref(c + 1), v, False)
-                     for c, v in enumerate(vals)]
-            out_rows.append((cells, False))
-
-    sheet_rows: list[str] = []
-    header = ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
-              "tolerance_type", "fit_code", "op", "journal_id"]
-    sheet_rows.append(
+    sheet_rows: list[str] = [
         '<row r="1">'
         + "".join(
             '<c r="%s1" t="inlineStr" s="1"><is><t>%s</t></is></c>'
             % (_xlsx_col_ref(c + 1), escape(h)) for c, h in enumerate(header))
-        + "</row>")
-    row_no = 1
-    for cells, _section in out_rows:
-        row_no += 1
-        ref_row = row_no
+        + "</row>"
+    ]
+    for i, vals in enumerate(rows):
+        ref_row = i + 2
+        bold = i in bold_rows
         xml_cells = []
-        for col, v, bold in cells:
-            ref = "%s%d" % (col, ref_row)
+        for c, v in enumerate(vals):
+            ref = "%s%d" % (_xlsx_col_ref(c + 1), ref_row)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 xml_cells.append('<c r="%s" s="%d"><v>%s</v></c>'
                                  % (ref, 1 if bold else 0, v))
@@ -568,13 +613,13 @@ def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
                     % (ref, 1 if bold else 0, escape(str(v))))
         sheet_rows.append('<row r="%d">%s</row>' % (ref_row, "".join(xml_cells)))
 
-    widths = [6, 18, 10, 12, 12, 16, 10, 8, 22]
+    last_ref = "%s%d" % (_xlsx_col_ref(len(header)), len(rows) + 1)
     cols_xml = "".join(
         '<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i, i, w)
         for i, w in enumerate(widths, start=1))
-    # Freeze the header row for the flat layout only - sectioned sheets read
+    # Freeze the header row for the flat layouts only - sectioned sheets read
     # better scrolling free (every section carries its own bold title row).
-    if group_by != "op":
+    if freeze_header:
         sheet_view = ('<sheetViews><sheetView workbookViewId="0"><pane '
                       'ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
                       'state="frozen"/></sheetView></sheetViews>')
@@ -583,9 +628,9 @@ def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
                       '</sheetViews>')
     sheet_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="%s"><dimension ref="A1:I%d"/>%s<cols>%s</cols>'
+        '<worksheet xmlns="%s"><dimension ref="A1:%s"/>%s<cols>%s</cols>'
         '<sheetData>%s</sheetData></worksheet>'
-        % (ns, row_no, sheet_view, cols_xml, "".join(sheet_rows)))
+        % (ns, last_ref, sheet_view, cols_xml, "".join(sheet_rows)))
 
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -611,8 +656,9 @@ def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
     workbook = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/'
-        'officeDocument/2006/relationships"><sheets><sheet name="检验清单" '
-        'sheetId="1" r:id="rId1"/></sheets></workbook>' % ns)
+        'officeDocument/2006/relationships"><sheets><sheet name="%s" '
+        'sheetId="1" r:id="rId1"/></sheets></workbook>'
+        % (ns, escape(sheet_name)))
     workbook_rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
@@ -642,6 +688,68 @@ def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
         zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
         zf.writestr("xl/styles.xml", styles)
         zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return out_abs
+
+
+def _normalize_xlsx_path(path: str) -> str:
+    """Normalize an export path for xlsx bytes (2026-11-15 shift 32).
+
+    A byte-stream xlsx named .csv would look corrupt to the clerk's Excel:
+    a .csv suffix is swapped to .xlsx, a missing suffix gets .xlsx appended,
+    so the message's path is where the file actually went.
+    """
+    low = path.lower()
+    if low.endswith(".csv"):
+        return path[:-4] + ".xlsx"
+    if not low.endswith(".xlsx"):
+        return path + ".xlsx"
+    return path
+
+
+def _write_dimension_xlsx(path: str, rows: list[dict[str, Any]],
+                          total: int | None = None,
+                          group_by: str = "") -> str:
+    """Write the inspection sheet as a real .xlsx (shared OOXML writer).
+
+    Flat layout (header row frozen) without group_by; with group_by=op one
+    bold section row per operation group, the per-operation inspection-card
+    layout the clerk prints. The workbook assembly lives in
+    _write_table_xlsx; this wrapper only lays out the rows.
+    """
+    groups = _group_dimension_rows(rows, group_by) if group_by == "op" \
+        else [("", rows)]
+
+    out_rows: list[list[object]] = []
+    bold_rows: set[int] = set()
+    for key, grp in groups:
+        if group_by == "op":
+            label = "op=%s - %d item(s)" % (key if key else "unassigned",
+                                            len(grp))
+            bold_rows.add(len(out_rows))
+            out_rows.append([label])
+        for i, r in enumerate(grp, start=1):
+            out_rows.append([
+                i,
+                r.get("name", ""),
+                r.get("value_mm", 0.0),
+                r.get("upper_tol_mm", 0.0),
+                r.get("lower_tol_mm", 0.0),
+                r.get("tolerance_type", ""),
+                r.get("fit_code", ""),
+                r.get("op", ""),
+                r.get("journal_id", ""),
+            ])
+
+    out_abs = _write_table_xlsx(
+        path,
+        "检验清单",
+        ["no", "name", "value_mm", "upper_tol_mm", "lower_tol_mm",
+         "tolerance_type", "fit_code", "op", "journal_id"],
+        out_rows,
+        widths=[6, 18, 10, 12, 12, 16, 10, 8, 22],
+        freeze_header=group_by != "op",
+        bold_rows=bold_rows,
+    )
 
     n_fit = sum(1 for r in rows if r.get("fit_code"))
     head = ("exported %d of %d dimension(s)" % (len(rows), total)
@@ -1112,6 +1220,10 @@ CERTIFIED_TOOL_NAMES = {
     # zipfile 手写 OOXML，零表格依赖）+ group_by=op 按工序分组——
     # 配 nx_set_attribute dim= 批量打工序标签）
     "nx_export_dimension_csv",
+    # 图纸侧检验表（32 班纯 Python 组合：nx_list_dimensions + 三十班关键尺寸
+    # 过滤 + 三十一班 op 分组 → 一枚 nx_create_table 出 ASCII 检验卡格；
+    # CJK 名占位/净化透明计数，50 行上限宁报错不截断）
+    "nx_create_inspection_table",
     # 毛坯生成（box/cyl 包络+余量+材料利用率，UF_MODL_create_block1/cylinder 路线；
     # 工艺材料定额/毛坯图第一步）
     "nx_create_stock",
@@ -3514,13 +3626,16 @@ def create_certified_server(
         ``cells`` is rows separated by ``|`` and columns by ``,`` - e.g.
         "NO,DIA,DEPTH|1,8,15|2,10,20"; cell text may contain spaces but NOT
         newlines or leading cw=/rh=/font=/header= (they would be eaten as
-        options). All rows must have the same column count (1..30 cols,
-        1..50 rows). Sheet coordinates in mm; defaults col_width=20,
-        row_height=6 when 0. ``header`` marks the first row as header row;
-        it renders at the BOTTOM of the table (NX default). head_loc="top"/
-        "none" are rejected by the loader - tables with HeaderLocation
-        Above/None do NOT render in NX12 drafting (probed 2026-11-07; see
-        受阻项调研档案).
+        options). All rows must have the same column count (1..50 rows,
+        **1..5 cols** - NX12 UF_TABNOT fatal-errors the whole NX session
+        (e0434352) on >=6 column grids: probed 2026-11-15 shift 32, any
+        width/position/header; the loader rejects 6+ columns, split wide
+        data into two tables). Sheet coordinates in mm; defaults
+        col_width=20, row_height=6 when 0. ``header`` marks the first row as
+        header row; it renders at the BOTTOM of the table (NX default).
+        head_loc="top"/"none" are rejected by the loader - tables with
+        HeaderLocation Above/None do NOT render in NX12 drafting (probed
+        2026-11-07; see 受阻项调研档案).
 
         LIMITATION (NX12, probed 2026-11-06): only ASCII cell text renders -
         CJK cells are stored byte-correctly but render as boxes because no
@@ -3570,18 +3685,32 @@ def create_certified_server(
         return TableResult(**await call("nx_create_table", params))
 
     @mcp.tool()
-    async def nx_export_bom_csv(path: str) -> ExportResult:
-        """Export the active part's assembly as a CSV bill of materials.
+    async def nx_export_bom_csv(
+        path: str,
+        fmt: Literal["csv", "xlsx"] = "csv",
+    ) -> ExportResult:
+        """Export the active part's assembly as a bill of materials (CSV or
+        Excel).
 
         Writes one row per component instance (level, name, display_name,
         part_path, children, qty, material, drawing_no) into the workspace
-        file ``path`` (UTF-8 BOM, so Excel opens Chinese names correctly).
-        material/drawing_no come from the prototype part's user attributes
-        (MATERIAL/材料, DB_PART_NO/图号) when those parts are loaded; empty
-        otherwise. The part must be an assembly; plain parts export an empty
-        table and error out - check with nx_list_assembly first.
+        file ``path`` (UTF-8 BOM for the CSV, so Excel opens Chinese part
+        names correctly). material/drawing_no come from the prototype part's
+        user attributes (MATERIAL/材料, DB_PART_NO/图号) when those parts are
+        loaded; empty otherwise. The part must be an assembly; plain parts
+        export an empty table and error out - check with nx_list_assembly
+        first.
+
+        fmt="xlsx" (2026-11-15 shift 32) writes a real .xlsx via the shared
+        stdlib-zipfile writer (no spreadsheet dependency): bold frozen
+        header, sized columns, worksheet 明细表. The path is normalized for
+        xlsx - a .csv suffix is swapped to .xlsx, a missing suffix gets
+        .xlsx appended, so the message's path is where the file actually
+        went.
         """
         resolved = resolve_path(path)
+        if fmt == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
         resp = await call("nx_list_assembly", {})
         rows = resp.get("rows") or []
         if not rows:
@@ -3594,7 +3723,8 @@ def create_certified_server(
                     ensure_ascii=False,
                 )
             )
-        message = await asyncio.to_thread(_write_bom_csv, resolved, rows)
+        writer = _write_bom_xlsx if fmt == "xlsx" else _write_bom_csv
+        message = await asyncio.to_thread(writer, resolved, rows)
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
@@ -3621,19 +3751,31 @@ def create_certified_server(
         return HoleListResult(**await call("nx_list_holes", params))
 
     @mcp.tool()
-    async def nx_export_hole_table_csv(path: str, body_id: str = "") -> ExportResult:
-        """Export the model's hole table (孔表) as CSV for process sheets.
+    async def nx_export_hole_table_csv(
+        path: str,
+        body_id: str = "",
+        fmt: Literal["csv", "xlsx"] = "csv",
+    ) -> ExportResult:
+        """Export the model's hole table (孔表) as CSV or Excel for process
+        sheets.
 
         Runs nx_list_holes, keeps the kind=hole rows and writes
         hole_no,dia_mm,x_mm,y_mm,z_mm,depth_mm,face_index into the workspace
-        file ``path`` (UTF-8 BOM, so Excel opens it correctly). z is the wall
-        mid-height, so a blind hole reads z = hole start + depth/2. The
-        message summarizes per-diameter totals (e.g. d8x4 d10x1) and counts
-        partial-wall rows that need manual verification. Errors out when no
-        hole wall exists - run nx_list_holes first to see what the scan
-        classified (bosses are excluded).
+        file ``path`` (UTF-8 BOM for the CSV, so Excel opens it correctly).
+        z is the wall mid-height, so a blind hole reads z = hole start +
+        depth/2. The message summarizes per-diameter totals (e.g. d8x4
+        d10x1) and counts partial-wall rows that need manual verification.
+        Errors out when no hole wall exists - run nx_list_holes first to see
+        what the scan classified (bosses are excluded).
+
+        fmt="xlsx" (2026-11-15 shift 32) writes a real .xlsx via the shared
+        stdlib-zipfile writer: bold frozen header, sized columns, worksheet
+        孔表. The path is normalized for xlsx - a .csv suffix is swapped to
+        .xlsx, a missing suffix gets .xlsx appended.
         """
         resolved = resolve_path(path)
+        if fmt == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
         resp = await call("nx_list_holes", {"body_id": body_id} if body_id else {})
         holes = resp.get("holes") or []
         rows = [h for h in holes if h.get("kind") == "hole"]
@@ -3649,7 +3791,8 @@ def create_certified_server(
                     ensure_ascii=False,
                 )
             )
-        message = await asyncio.to_thread(_write_hole_csv, resolved, rows)
+        writer = _write_hole_xlsx if fmt == "xlsx" else _write_hole_csv
+        message = await asyncio.to_thread(writer, resolved, rows)
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
@@ -3712,11 +3855,7 @@ def create_certified_server(
             # Normalize the extension: a byte-stream xlsx named .csv would
             # look corrupt to the clerk's Excel; keep the message path
             # truthful about where the workbook landed.
-            low = resolved.lower()
-            if low.endswith(".csv"):
-                resolved = resolved[:-4] + ".xlsx"
-            elif not low.endswith(".xlsx"):
-                resolved = resolved + ".xlsx"
+            resolved = _normalize_xlsx_path(resolved)
         resp = await call("nx_list_dimensions", {})
         items = resp.get("dimensions") or []
         rows = [r for r in (_parse_dimension_item(i) for i in items) if r]
@@ -3764,6 +3903,196 @@ def create_certified_server(
         message = await asyncio.to_thread(
             writer, resolved, rows, total, str(group_by))
         return ExportResult(status="success", path=resolved, message=message)
+
+    @mcp.tool()
+    async def nx_create_inspection_table(
+        pos_x: float,
+        pos_y: float,
+        fit_only: bool = False,
+        fit_code: str = "",
+        max_tol_band_mm: float | None = None,
+        name_contains: str = "",
+        group_by: Literal["", "op"] = "",
+        include_name: bool = True,
+        col_width: float = 0.0,
+        row_height: float = 0.0,
+        allow_cjk: bool = False,
+    ) -> InspectionTableResult:
+        """Put a drawing-side inspection table (检验表) on the current sheet.
+
+        Pure-Python composition: nx_list_dimensions -> the shift-30
+        key-dimension filters -> the shift-31 op ordering -> one
+        nx_create_table call with ASCII cells, so the检验 clerk reads the
+        gauging list straight off the drawing instead of a separate
+        spreadsheet. Columns NO,NAME,SIZE_TOL,FIT,OP where SIZE_TOL merges
+        nominal and signed deviations into one cell the way the drawing
+        annotates it ("25 +0.021/0", zero prints "0"); include_name=False
+        drops the NAME column for a 4-column table. Empty fit/op stay blank
+        cells. Five columns is the HARD ceiling: NX12 UF_TABNOT
+        fatal-errors the whole NX session (e0434352) on >=6 column grids -
+        probed 2026-11-15 (shift 32), any width/position/header; the loader
+        now rejects 6+ columns outright.
+
+        Filters and grouping mean the same as nx_export_dimension_csv:
+        fit_only / fit_code / max_tol_band_mm / name_contains narrow to the
+        key dimensions, group_by="op" orders the rows by the op tag stamped
+        with nx_set_attribute OP <n> dim=<addr> (tagged ops ascending,
+        untagged last - the op column carries the group).
+
+        NX12 cell rules (see nx_create_table): cell text is split on ',' and
+        '|', so names containing them are rewritten (',' -> ';') and counted
+        in names_sanitized. NX12 renders only ASCII cell text - a CJK name
+        is replaced by a DIM<n> placeholder and counted in names_replaced
+        unless allow_cjk=True forwards the raw text (stored byte-correctly,
+        rendered as boxes; overlay nx_create_note instead). The header row
+        renders at the BOTTOM of the table (NX12 HeaderLocationBelow is the
+        only working location - probed 2026-11-06).
+
+        Grid caps at 50 rows total (header + data) per the loader - more
+        matches error out with NX_TABLE_TOO_MANY_ROWS instead of silently
+        truncating an inspection list; narrow with the filters or split by
+        op. Errors with NX_NO_DIMENSIONS / NX_NO_DIMENSIONS_MATCH on empty
+        or fully-filtered-out dimension sets (same semantics as the CSV
+        export).
+        """
+        resp = await call("nx_list_dimensions", {})
+        items = resp.get("dimensions") or []
+        rows = [r for r in (_parse_dimension_item(i) for i in items) if r]
+        if not rows:
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_NO_DIMENSIONS",
+                        "the active part has no dimensions to place; create "
+                        "dimensions first (nx_create_dimension / "
+                        "nx_create_diameter_dimension / ...)",
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
+            )
+        filtered = (bool(fit_only) or str(fit_code).strip()
+                    or max_tol_band_mm is not None
+                    or str(name_contains).strip())
+        total = None
+        if filtered:
+            total = len(rows)
+            rows = _filter_dimension_rows(
+                rows,
+                fit_only=bool(fit_only),
+                fit_code=str(fit_code),
+                max_tol_band_mm=max_tol_band_mm,
+                name_contains=str(name_contains),
+            )
+            if not rows:
+                raise MCPToolError(
+                    json.dumps(
+                        NXToolError(
+                            "NX_NO_DIMENSIONS_MATCH",
+                            "no dimension matches the key-dimension filter "
+                            "(fit_only=%s fit_code='%s' max_tol_band_mm=%s "
+                            "name_contains='%s'); the drawing has %d "
+                            "dimension(s) - relax the filter."
+                            % (bool(fit_only), str(fit_code),
+                               max_tol_band_mm, str(name_contains), total),
+                        ).as_dict(),
+                        ensure_ascii=False,
+                    )
+                )
+        op_groups: list[tuple[str, list[dict[str, Any]]]] = [("", rows)]
+        if group_by == "op":
+            op_groups = _group_dimension_rows(rows, "op")
+            rows = [r for _, grp in op_groups for r in grp]
+
+        if 1 + len(rows) > 50:
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_TABLE_TOO_MANY_ROWS",
+                        "%d data row(s) + header exceed the 50-row tabular "
+                        "note cap - an inspection list must never be "
+                        "truncated to fit. Narrow with fit_only / fit_code / "
+                        "max_tol_band_mm / name_contains, or place one table "
+                        "per op group." % len(rows),
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
+            )
+
+        header_cells = ["NO"] + (["NAME"] if include_name else []) + [
+            "SIZE_TOL", "FIT", "OP"]
+        data_rows: list[list[str]] = []
+        names_replaced = 0
+        names_sanitized = 0
+        for i, r in enumerate(rows, start=1):
+            name = str(r.get("name", ""))
+            if any(ord(ch) > 127 for ch in name) and not allow_cjk:
+                name = "DIM%d" % i
+                names_replaced += 1
+            if "," in name or "|" in name:
+                name = name.replace(",", ";").replace("|", "/")
+                names_sanitized += 1
+            size_tol = "%s %s/%s" % (
+                "%g" % float(r.get("value_mm", 0.0)),
+                _fmt_tol_cell(float(r.get("upper_tol_mm", 0.0))),
+                _fmt_tol_cell(float(r.get("lower_tol_mm", 0.0))),
+            )
+            vals = [str(i)]
+            if include_name:
+                vals.append(name)
+            vals += [
+                size_tol,
+                str(r.get("fit_code", "")),
+                str(r.get("op", "")),
+            ]
+            data_rows.append(vals)
+
+        cells = "|".join(
+            ",".join(row_cells) for row_cells in [header_cells] + data_rows)
+        params: dict[str, Any] = {
+            "pos_x": pos_x,
+            "pos_y": pos_y,
+            "cells": cells,
+            "header": True,
+        }
+        if allow_cjk:
+            params["allow_cjk"] = True
+        if col_width > 0.0:
+            params["col_width"] = col_width
+        if row_height > 0.0:
+            params["row_height"] = row_height
+        table = TableResult(**await call("nx_create_table", params))
+
+        n_op = sum(1 for r in rows if r.get("op"))
+        head = ("placed %d of %d dimension(s)" % (len(rows), total)
+                if total is not None else "placed %d dimension(s)" % len(rows))
+        message = head + " as a %d-row inspection table" % (1 + len(rows))
+        if names_replaced:
+            message += ("; %d CJK name(s) shown as DIM<no> placeholders "
+                        "(pass allow_cjk=True to keep the original text; "
+                        "NX12 renders CJK cells as boxes)"
+                        % names_replaced)
+        if names_sanitized:
+            message += ("; %d name(s) sanitized (',' -> ';' and '|' -> '/')"
+                        % names_sanitized)
+        if group_by == "op":
+            message += "; ordered by op: %d tagged in %d group(s)" % (
+                n_op, len(op_groups) - (1 if n_op < len(rows) else 0))
+            if n_op == 0:
+                message += (" (no dimension carries an op attribute yet - "
+                            "tag with nx_set_attribute OP <n> dim=<addr>)")
+        return InspectionTableResult(
+            status="success",
+            dims_total=total if total is not None else len(rows),
+            rows_exported=len(rows),
+            cols=len(header_cells),
+            op_groups=len(op_groups) if group_by == "op" else 0,
+            names_replaced=names_replaced,
+            names_sanitized=names_sanitized,
+            note_tag=table.note_tag,
+            tables_after=table.tables_after,
+            cell_echo=table.cell_echo,
+            message=message,
+        )
 
     @mcp.tool()
     async def nx_export_process_card(

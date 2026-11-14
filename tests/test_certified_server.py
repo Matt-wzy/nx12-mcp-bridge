@@ -2774,6 +2774,271 @@ async def test_export_dimension_xlsx_appends_suffix(tmp_path: Path):
     assert (tmp_path / "insp.xlsx").exists()
 
 
+# ---- shift 32: shared xlsx writer + BOM/hole xlsx + inspection table -------
+
+def test_normalize_xlsx_path_variants():
+    from nx_mcp.certified import _normalize_xlsx_path
+
+    # .csv swapped, bare path appended, .xlsx kept case-insensitively
+    assert _normalize_xlsx_path("out/bom.csv").endswith("bom.xlsx")
+    assert _normalize_xlsx_path("out/bom") == "out/bom.xlsx"
+    assert _normalize_xlsx_path("out/bom.xlsx") == "out/bom.xlsx"
+    assert _normalize_xlsx_path("out/bom.CSV").endswith("bom.xlsx")
+
+
+@pytest.mark.asyncio
+async def test_export_bom_csv_xlsx(tmp_path: Path):
+    class BomBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_assembly"
+            return {"status": "success", "message": "found 2 row(s)", "rows": [
+                {"level": 1, "name": "SHAFT_ASSY", "display_name": "SHAFT_ASSY",
+                 "part_path": "u:/a.prt", "children": 1, "qty": 1,
+                 "attributes": {"材料": "45钢", "图号": "JX-01"}},
+                {"level": 2, "name": "CLAMP_A", "display_name": "CLAMP_A",
+                 "part_path": "u:/b.prt", "children": 0, "qty": 2,
+                 "attributes": {"MATERIAL": "Q235", "DB_PART_NO": "JX-02"}},
+            ]}
+
+    server = create_server(BomBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_bom_csv", {"path": "bom.csv", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["path"].endswith("bom.xlsx")  # .csv swapped, message truthful
+    assert "exported 2 BOM row(s)" in sc["message"] and "(xlsx)" in sc["message"]
+    out = tmp_path / "bom.xlsx"
+    assert out.exists()
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "明细表" in wb
+    assert "drawing_no" in sheet  # bold frozen header
+    assert "JX-02" in sheet and "45钢" in sheet  # attr lookups still work
+    assert "frozen" in sheet
+    # numbers are numeric cells: qty 2 in F3 (row 2 = first data row)
+    assert '<c r="F3" s="0"><v>2</v></c>' in sheet
+
+
+@pytest.mark.asyncio
+async def test_export_hole_table_csv_xlsx(tmp_path: Path):
+    class HoleBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_holes"
+            return {"status": "success", "message": "found 2", "holes": [
+                {"kind": "hole", "diameter": 8.0, "x": 10.0, "y": 20.0,
+                 "z": 5.0, "depth": 15.0, "face_index": 3, "full_wall": True},
+                {"kind": "hole", "diameter": 10.5, "x": 30.0, "y": 20.0,
+                 "z": 5.0, "depth": 12.0, "face_index": 4,
+                 "full_wall": False},
+                {"kind": "boss", "diameter": 20.0, "x": 0.0, "y": 0.0,
+                 "z": 0.0, "depth": 10.0, "face_index": 9, "full_wall": True},
+            ]}
+
+    server = create_server(HoleBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_hole_table_csv", {"path": "holes", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["path"].endswith("holes.xlsx")  # bare path got the suffix
+    msg = sc["message"]
+    assert "exported 2 hole(s)" in msg and "(xlsx)" in msg
+    assert "by dia: d8x1 d10.5x1" in msg  # bosses excluded from the totals
+    assert "1 partial wall row(s)" in msg
+    out = tmp_path / "holes.xlsx"
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "孔表" in wb
+    assert "dia_mm" in sheet
+    # dia 8.0 is a numeric cell in B2, hole_no 1 numeric in A2
+    assert '<c r="A2" s="0"><v>1</v></c>' in sheet
+    assert '<c r="B2" s="0"><v>8.0</v></c>' in sheet
+
+
+def _insp_bridge(dims: list[str]) -> "DimTableBridge":
+    return DimTableBridge(dims)
+
+
+class DimTableBridge:
+    """Two-method bridge: dimension list + one fixed table response."""
+
+    def __init__(self, dims: list[str]):
+        self.dims = dims
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, method: str, params: dict):
+        self.calls.append((method, params))
+        if method == "nx_list_dimensions":
+            return {"status": "success", "message": "found %d dimension(s)"
+                    % len(self.dims), "dimensions": self.dims}
+        assert method == "nx_create_table"
+        return {"status": "success", "rows": 5, "cols": 5, "note_tag": 42,
+                "tables_after": 3, "cell_echo": "NO", "font": "font=none",
+                "message": "table 5x7 created"}
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_basic_cells():
+    bridge = DimTableBridge(_dim_rows())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table", {"pos_x": 120.0, "pos_y": 30.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["rows_exported"] == 4 and sc["cols"] == 5  # 5-col NX12 ceiling
+    assert sc["dims_total"] == 4
+    assert sc["names_replaced"] == 0 and sc["names_sanitized"] == 0
+    assert sc["cell_echo"] == "NO"
+    assert sc["note_tag"] == 42
+
+    method, params = bridge.calls[1]
+    assert method == "nx_create_table"
+    rows = params["cells"].split("|")
+    assert rows[0] == "NO,NAME,SIZE_TOL,FIT,OP"
+    # drawing order preserved without group_by, nominal+deviations merged
+    # into SIZE_TOL the way the drawing annotates it
+    assert rows[1] == "1,AXLE_H7,25 +0.021/0,H7,"
+    assert rows[2] == "2,axle_g6,25 -0.007/-0.02,g6,"
+    assert rows[3].startswith("3,LEN_120,120 +0.1/-0.1,")
+    assert params["header"] is True
+    assert "allow_cjk" not in params  # ASCII-only sheet, no flag needed
+    assert "placed 4 dimension(s) as a 5-row inspection table" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_group_by_op_order():
+    bridge = DimTableBridge(_op_dim_rows())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table",
+            {"pos_x": 120.0, "pos_y": 30.0, "group_by": "op"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["op_groups"] == 3  # OP10 / OP20 / unassigned
+    method, params = bridge.calls[1]
+    rows = params["cells"].split("|")
+    # tagged ops ascending (OP10 rows first), untagged LEN_120 last
+    assert rows[1] == "1,DIA_10,10 +0.02/-0.02,,10"
+    assert rows[2].startswith("2,FACE_DA,40 +0.03/0,,10")
+    assert rows[3].startswith("3,AXLE_H7,25 +0.021/0,H7,20")
+    assert rows[4].startswith("4,LEN_120,120 +0.1/-0.1,,")  # no op tag
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_cjk_name_placeholder():
+    # note: '|' cannot appear in a dimension name - the loader wire format
+    # itself is pipe-separated (_parse_dimension_item), so only ',' needs
+    # the rewrite in practice; the '|' case stays defensive.
+    bridge = DimTableBridge([
+        "ENTITY 26 1 1|MCP_DIMENSION|size=25|tol=0.021/0|BilateralTwoLines",
+        "ENTITY 26 2 1|直径10|size=10|tol=0.02/-0.02|BilateralTwoLines",
+        "ENTITY 26 3 1|A,B|size=8|tol=0.1/-0.1|BilateralTwoLines",
+    ])
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table", {"pos_x": 10.0, "pos_y": 10.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    # CJK name -> DIM<no> placeholder; ',' rewritten - both counted loudly
+    assert sc["names_replaced"] == 1
+    assert sc["names_sanitized"] == 1
+    method, params = bridge.calls[1]
+    rows = params["cells"].split("|")
+    assert rows[2] == "2,DIM2,10 +0.02/-0.02,,"
+    assert rows[3] == "3,A;B,8 +0.1/-0.1,,"
+    assert "allow_cjk=True" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_allow_cjk_passthrough():
+    bridge = DimTableBridge([
+        "ENTITY 26 1 1|孔径10|size=10|tol=0.02/-0.02|BilateralTwoLines",
+    ])
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table",
+            {"pos_x": 10.0, "pos_y": 10.0, "allow_cjk": True})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["names_replaced"] == 0
+    method, params = bridge.calls[1]
+    assert params["allow_cjk"] is True  # forwarded so the loader stores CJK
+    assert "孔径10" in params["cells"]
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_include_name_false():
+    bridge = DimTableBridge(_dim_rows()[:1])
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table",
+            {"pos_x": 10.0, "pos_y": 10.0, "include_name": False})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["cols"] == 4
+    method, params = bridge.calls[1]
+    rows = params["cells"].split("|")
+    assert rows[0] == "NO,SIZE_TOL,FIT,OP"
+    assert rows[1] == "1,25 +0.021/0,H7,"
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_row_cap_errors():
+    # 51 data rows + header exceed the 50-row tabular note cap - the list
+    # must never be truncated to fit; no table call goes out.
+    dims = ["ENTITY 26 %d 1|DIM_%d|size=%d|tol=0.1/-0.1|BilateralTwoLines"
+            % (i, i, i) for i in range(51)]
+    bridge = DimTableBridge(dims)
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table", {"pos_x": 10.0, "pos_y": 10.0})
+
+    assert result.is_error is True
+    assert "NX_TABLE_TOO_MANY_ROWS" in result.content[0].text
+    assert [m for m, _ in bridge.calls] == ["nx_list_dimensions"]
+
+
+@pytest.mark.asyncio
+async def test_inspection_table_filter_no_match_errors():
+    bridge = DimTableBridge(_dim_rows())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_inspection_table",
+            {"pos_x": 10.0, "pos_y": 10.0, "fit_code": "Z9"})
+
+    assert result.is_error is True
+    assert "NX_NO_DIMENSIONS_MATCH" in result.content[0].text
+    assert "4" in result.content[0].text  # pre-filter count in the message
+    assert [m for m, _ in bridge.calls] == ["nx_list_dimensions"]
+
+
 @pytest.mark.asyncio
 async def test_set_attribute_dimension_route_passthrough():
     # the dim batch token crosses to the bridge verbatim as dimension_id;

@@ -1024,6 +1024,30 @@ class TableResult(BaseModel):
     message: str = ""
 
 
+class InspectionTableResult(BaseModel):
+    """Result of nx_create_inspection_table: a drawing-side 检验表 (shift 32).
+
+    Wraps the TableResult fields (note_tag / tables_after / cell_echo from
+    the underlying nx_create_table call) with the inspection-sheet counts:
+    dims_total is the pre-filter dimension count, rows_exported the data
+    rows placed (never truncated - the 50-row cap errors out instead),
+    names_replaced / names_sanitized the transparent cell rewrites."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    dims_total: int = 0
+    rows_exported: int = 0
+    cols: int = 0
+    op_groups: int = 0
+    names_replaced: int = 0
+    names_sanitized: int = 0
+    note_tag: int = 0
+    tables_after: int = 0
+    cell_echo: str = ""
+    message: str = ""
+
+
 class FeatureSuppressResult(BaseModel):
     """Result of nx_set_feature_suppressed: read-back of one feature's state.
 

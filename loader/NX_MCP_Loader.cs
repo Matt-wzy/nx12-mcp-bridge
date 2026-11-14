@@ -14851,6 +14851,8 @@ public static class NX_MCP_Loader
     // ',' (e.g. "孔号,直径,深度|1,8,15|2,10,20"). NO line breaks inside a cell
     // ('|' is the row separator) and no cell text starting with cw=/rh=/font=/
     // header= (they would be eaten as options - put text with '=' elsewhere).
+    // HARD LIMITS: 1..50 rows, 1..5 COLUMNS (>=6 cols = NX12 UF_TABNOT
+    // fatal e0434352 kills NX - shift-32 probe matrix at the guard below).
     // Route (2026-11-06 probe rounds 1-3, every step verified live):
     //   font=: part-level annotation defaults via SettingsManager
     //   .CreatePreferencesBuilder().AnnotationStyle.LetteringStyle
@@ -14926,8 +14928,25 @@ public static class NX_MCP_Loader
                     return ErrJson("ragged cells spec: row " + (r + 1) + " has "
                         + grid[r].Length + " cols, row 1 has " + nCols);
             }
-            if (nCols < 1 || nCols > 30)
-                return ErrJson("table needs 1..30 columns, got " + nCols);
+            if (nCols < 1 || nCols > 5)
+                // SHIFT 32 (2026-11-15) PROBE MATRIX - NX12 UF_TABNOT column
+                // wall: >=6 columns kill NX with a modal "Fatal error /
+                // Unhandled operating system exception: e0434352" (.NET CLR
+                // exception) - the queued command never returns and the
+                // session dies on OK. Bisection (work/ probe32*.prt rounds):
+                // 5 cols OK incl. cw=30 (150mm) and realistic content,
+                // 6 AND 7 cols crash at cw=15 (90mm) / cw=20, header=1 and
+                // no-header, positions (10,10) and (210,200), simple and
+                // real content. Rows are NOT the axis: 6 and 10 rows fine.
+                // Width is NOT the axis. Pure column count >= 6. The old
+                // 1..30 range was inherited dead code - no historical call
+                // ever exceeded 3 columns, the wall was invisible until the
+                // drawing-side inspection table needed 7.
+                return ErrJson("table needs 1..5 columns, got " + nCols
+                    + " - NX12 UF_TABNOT fatal-errors NX (e0434352) on >=6 "
+                    + "column grids (probed 2026-11-15, any width/position/"
+                    + "header); split the data into two tables, merge columns "
+                    + "(e.g. value+tolerance in one cell) or keep <=5");
 
             DrawingSheet sheet = GetSheetToUse();
             int tablesBefore = 0;
