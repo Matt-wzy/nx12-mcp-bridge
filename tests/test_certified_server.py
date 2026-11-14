@@ -3040,6 +3040,26 @@ async def test_inspection_table_filter_no_match_errors():
 
 
 @pytest.mark.asyncio
+async def test_export_pdf_resolves_workspace_path(tmp_path: Path):
+    # shift 32: nx_export_pdf was the one export passing the raw string
+    # through - a relative path landed in the NX process's working
+    # directory (success message, file elsewhere). It must resolve against
+    # the workspace like step/iges/image/dwg do.
+    bridge = RecordingBridge({"status": "success", "message": "exported 1 page(s)"})
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_pdf", {"path": "pkg.pdf"})
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_export_pdf"
+    resolved = params["path"].replace("\\", "/").lower()
+    assert resolved.endswith("pkg.pdf") and str(tmp_path).lower().replace("\\", "/") in resolved
+
+
+@pytest.mark.asyncio
 async def test_set_attribute_dimension_route_passthrough():
     # the dim batch token crosses to the bridge verbatim as dimension_id;
     # the expansion / all-or-nothing resolution happens loader-side.

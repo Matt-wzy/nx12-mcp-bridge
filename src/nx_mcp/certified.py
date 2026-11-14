@@ -2492,9 +2492,16 @@ def create_certified_server(
         sheet of the part into ONE multi-page PDF (a full drawing package in a
         single call); leave empty for the current sheet. Use
         nx_list_drawing_sheets to see available sheet names.
+
+        The path resolves against the workspace like every other export
+        (2026-11-15 shift 32: it previously passed the raw string through,
+        so a relative path landed in the NX process's working directory
+        instead of the workspace - the message said success, the file was
+        elsewhere).
         """
         return OperationResult(
-            **await call("nx_export_pdf", {"path": path, "sheet_name": sheet_name})
+            **await call("nx_export_pdf",
+                         {"path": resolve_path(path), "sheet_name": sheet_name})
         )
 
     @mcp.tool()
