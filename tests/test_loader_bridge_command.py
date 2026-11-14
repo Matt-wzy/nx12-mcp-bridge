@@ -2648,6 +2648,48 @@ def test_set_dimension_fit_wire_clear_drops_fitshow():
     assert cmd == "nx_set_dimension_fit DIM1 clear"
 
 
+# ---- nx_set_dimension_fit batch addressing (2026-11-15 shift 30) ------------
+# The token may be a comma-separated address list / dim:a-b range; it is
+# space-free, so the wire layer passes it through verbatim - the all-or-
+# nothing expansion happens loader-side.
+
+def test_set_dimension_fit_wire_batch_rows():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "dim:0,2,5", "fit_code": "H7"})
+    assert cmd == "nx_set_dimension_fit dim:0,2,5 H7"
+
+
+def test_set_dimension_fit_wire_batch_range_and_clear():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "dim:0-3", "fit_code": "clear",
+                    "upper_tol": 0.05, "lower_tol": -0.05})
+    assert cmd == "nx_set_dimension_fit dim:0-3 clear upper=0.05 lower=-0.05"
+
+
+def test_set_dimension_fit_wire_batch_mixed_names():
+    cmd = _command("nx_set_dimension_fit",
+                   {"dimension_id": "dim:0,CHAMFER_10,AXLE_H7", "fit_code": "clear"})
+    assert cmd == "nx_set_dimension_fit dim:0,CHAMFER_10,AXLE_H7 clear"
+
+
+def test_adapt_set_dimension_fit_batch_echo():
+    # the batch response echoes the caller's token (not a jid) in
+    # "dimension"; the adapt layer passes it through untouched.
+    from nx_mcp.loader_bridge import _adapt
+    from nx_mcp.contracts import DimensionResult
+
+    adapted = _adapt(
+        "nx_set_dimension_fit",
+        {},
+        {"ok": True, "dimension": "dim:0,2,5",
+         "result": "fit cleared on 3 dimension(s): dim:0: tol=+0.021/0 "
+                   "type=BilateralTwoLines [addr=dim:0,2,5]"},
+    )
+    assert adapted["status"] == "success"
+    assert adapted["dimension"] == "dim:0,2,5"
+    DimensionResult(**adapted)
+
+
 def test_adapt_list_dimensions_keeps_structured_rows():
     # shift 29: nx_export_dimension_csv needs the raw pipe rows; the adapt
     # layer must keep them under "dimensions" while the message stays

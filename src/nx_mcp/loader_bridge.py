@@ -1018,10 +1018,12 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     if method == "nx_set_dimension_fit":
         # Loader 语法: nx_set_dimension_fit <dim_id> <fit_code> [fitshow=..]
         #                                  | nx_set_dimension_fit <dim_id> clear [upper=..] [lower=..]
-        # 既有尺寸配合代号改型（27 班 create 侧 fit= 的编辑侧；jid 寻址，
-        # 不破关联性）。fitshow 仅在非默认 symbols 时发送，与 create 侧一致。
-        # fit_code="clear"（29 班）走清除路线：回退双向公差，upper=/lower=
-        # 可选覆盖（缺省保留 NX 为该配合算出的偏差）。
+        # 既有尺寸配合代号改型（27 班 create 侧 fit= 的编辑侧；dim:<行号>/
+        # 名称寻址，不破关联性）。fitshow 仅在非默认 symbols 时发送，与
+        # create 侧一致。fit_code="clear"（29 班）走清除路线：回退双向公差，
+        # upper=/lower= 可选覆盖（缺省保留 NX 为该配合算出的偏差）。
+        # 30 班：dim_id 可以是逗号分隔批量地址（"dim:0,2,5" / "dim:0-3" 区间
+        # / 混名称），全解析成功才应用、单一 undo mark；token 无空格原样过管道。
         fit_code = str(params["fit_code"]).strip()
         is_clear = fit_code.lower() == "clear"
         cmd = "nx_set_dimension_fit %s %s" % (

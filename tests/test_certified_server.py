@@ -2490,3 +2490,116 @@ async def test_export_dimension_csv_empty_errors(tmp_path: Path):
 
     assert result.is_error is True
     assert "NX_NO_DIMENSIONS" in result.content[0].text
+
+
+# ---- nx_export_dimension_csv key-dimension filters (2026-11-15 shift 30) ----
+
+def _dim_rows() -> list[str]:
+    return [
+        # fit dimension, tight band (0.021)
+        "ENTITY 26 1 1|AXLE_H7|size=25|tol=0.021/0|LimitsAndFits|fit=H7",
+        # shaft-basis fit, wide band (0.018)
+        "ENTITY 26 2 1|axle_g6|size=25|tol=-0.007/-0.02|LimitsAndFits|fit=g6",
+        # plain bilateral, wide band (0.2)
+        "ENTITY 26 3 1|LEN_120|size=120|tol=0.1/-0.1|BilateralTwoLines",
+        # plain bilateral, tight band (0.04)
+        "ENTITY 26 4 1|DIA_10|size=10|tol=0.02/-0.02|BilateralTwoLines",
+    ]
+
+
+def test_filter_dimension_rows_variants():
+    from nx_mcp.certified import _filter_dimension_rows
+    from nx_mcp.certified import _parse_dimension_item as _parse_row
+
+    rows = [r for r in (_parse_row(i) for i in _dim_rows())]
+
+    # fit_only keeps the two limits-and-fits rows
+    assert [r["name"] for r in _filter_dimension_rows(rows, fit_only=True)] == [
+        "AXLE_H7", "axle_g6"]
+    # fit_code substring is case-sensitive (GB hole/shaft basis distinction)
+    assert [r["name"] for r in _filter_dimension_rows(rows, fit_code="H7")] == [
+        "AXLE_H7"]
+    assert _filter_dimension_rows(rows, fit_code="h7") == []
+    # pair code rows match on the hole side substring
+    pair = dict(rows[0], fit_code="H7/g6")
+    assert [r["name"] for r in _filter_dimension_rows([pair], fit_code="H7")] == [
+        "AXLE_H7"]
+    # tolerance band: rows whose (upper - lower) fits within the value
+    assert [r["name"] for r in
+            _filter_dimension_rows(rows, max_tol_band_mm=0.05)] == [
+        "AXLE_H7", "axle_g6", "DIA_10"]
+    # name substring is case-insensitive
+    assert [r["name"] for r in _filter_dimension_rows(rows, name_contains="AXLE")] == [
+        "AXLE_H7", "axle_g6"]
+    # combinable: fit + tight band
+    assert [r["name"] for r in _filter_dimension_rows(
+        rows, fit_only=True, max_tol_band_mm=0.01)] == []
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_csv_fit_filter(tmp_path: Path):
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_dimensions"
+            return {"status": "success", "message": "found 4 dimension(s)",
+                    "dimensions": _dim_rows()}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv",
+            {"path": "key_dims.csv", "fit_only": True})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert "exported 2 of 4 dimension(s)" in sc["message"]
+    out = tmp_path / "key_dims.csv"
+    text = out.read_text(encoding="utf-8-sig")
+    lines = text.strip().splitlines()
+    assert len(lines) == 3  # header + 2 fit rows
+    assert "AXLE_H7" in lines[1] and "H7" in lines[1]
+    assert "axle_g6" in lines[2]
+    assert "LEN_120" not in text
+
+
+@pytest.mark.asyncio
+async def test_export_dimension_csv_filter_no_match_errors(tmp_path: Path):
+    # an empty sheet would look like a finished checklist - zero matches
+    # must error instead of writing an empty CSV.
+    class DimBridge:
+        async def call(self, method: str, params: dict):
+            return {"status": "success", "message": "found 4 dimension(s)",
+                    "dimensions": _dim_rows()}
+
+    server = create_server(DimBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_dimension_csv",
+            {"path": "key_dims.csv", "fit_code": "Z9"})
+
+    assert result.is_error is True
+    assert "NX_NO_DIMENSIONS_MATCH" in result.content[0].text
+    assert "4" in result.content[0].text  # pre-filter row count in the message
+    assert not (tmp_path / "key_dims.csv").exists()
+
+
+@pytest.mark.asyncio
+async def test_set_dimension_fit_batch_passthrough():
+    # batch addressing: the comma token crosses to the bridge verbatim;
+    # the expansion / all-or-nothing resolution happens loader-side.
+    bridge = RecordingBridge({"status": "success", "message": "fit set",
+                              "dimension": "dim:0,2,5"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_set_dimension_fit",
+            {"dimension_id": "dim:0,2,5", "fit_code": "H7"})
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_set_dimension_fit"
+    assert params["dimension_id"] == "dim:0,2,5"
+    assert params["fit_code"] == "H7"

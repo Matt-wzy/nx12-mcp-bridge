@@ -349,13 +349,52 @@ def _parse_dimension_item(item: str) -> dict[str, Any] | None:
     return out
 
 
-def _write_dimension_csv(path: str, rows: list[dict[str, Any]]) -> str:
+def _filter_dimension_rows(
+    rows: list[dict[str, Any]],
+    fit_only: bool = False,
+    fit_code: str = "",
+    max_tol_band_mm: float | None = None,
+    name_contains: str = "",
+) -> list[dict[str, Any]]:
+    """Keep only the key dimensions of an inspection sheet (2026-11-15 shift 30).
+
+    The quality clerk rarely gauges every row: the fit dimensions (配合尺寸)
+    and the tight-tolerance rows are the ones that get inspected, the rest of
+    the drawing usually rides on the general tolerance. fit_code matching
+    keeps the GB/T 1800 case (H7 hole-basis vs h7 shaft-basis are different
+    codes, so the match is case-sensitive); name_contains is a case-insensitive
+    substring match on the dimension name; max_tol_band_mm keeps rows whose
+    tolerance band (upper - lower, mm) is within the value - a practical
+    tightness proxy that avoids reimplementing the GB/T 1800 IT tables.
+    """
+    code = str(fit_code).strip()
+    name = str(name_contains).strip().lower()
+    kept: list[dict[str, Any]] = []
+    for r in rows:
+        if fit_only and not r.get("fit_code"):
+            continue
+        if code and code not in str(r.get("fit_code", "")):
+            continue
+        if name and name not in str(r.get("name", "")).lower():
+            continue
+        if max_tol_band_mm is not None:
+            band = (float(r.get("upper_tol_mm", 0.0))
+                    - float(r.get("lower_tol_mm", 0.0)))
+            if band > max_tol_band_mm:
+                continue
+        kept.append(r)
+    return kept
+
+
+def _write_dimension_csv(path: str, rows: list[dict[str, Any]],
+                         total: int | None = None) -> str:
     """Write parsed nx_list_dimensions rows as an inspection-sheet CSV.
 
     utf-8-sig so Excel opens it correctly; one row per dimension with the
     nominal, the signed upper/lower deviations and the limits-and-fits code
     when present - the 检验 (inspection) column set a quality clerk ticks
-    off against the measured part.
+    off against the measured part. ``total`` (shift 30) is the pre-filter
+    row count, so a key-dimension export reads "exported 3 of 12".
     """
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
@@ -381,7 +420,9 @@ def _write_dimension_csv(path: str, rows: list[dict[str, Any]]) -> str:
                 ]
             )
     n_fit = sum(1 for r in rows if r.get("fit_code"))
-    message = "exported %d dimension(s) to %s" % (len(rows), out_abs)
+    head = ("exported %d of %d dimension(s)" % (len(rows), total)
+            if total is not None else "exported %d dimension(s)" % len(rows))
+    message = head + " to %s" % out_abs
     if n_fit:
         message += "; %d with fit code" % n_fit
     return message
@@ -3357,8 +3398,15 @@ def create_certified_server(
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
-    async def nx_export_dimension_csv(path: str) -> ExportResult:
-        """Export every drawing dimension as an inspection-sheet CSV (检验清单).
+    async def nx_export_dimension_csv(
+        path: str,
+        fit_only: bool = False,
+        fit_code: str = "",
+        max_tol_band_mm: float | None = None,
+        name_contains: str = "",
+    ) -> ExportResult:
+        """Export drawing dimensions as an inspection-sheet CSV (检验清单),
+        optionally filtered down to the key dimensions (关键尺寸).
 
         Runs nx_list_dimensions and writes
         no,name,value_mm,upper_tol_mm,lower_tol_mm,tolerance_type,fit_code,journal_id
@@ -3369,7 +3417,21 @@ def create_certified_server(
         GB/T 1800 code when the dimension is in limits-and-fits mode. Pair
         with nx_set_dimension_fit: swap fits on the drawing, re-export, and
         the inspection clerk ticks the new columns. Errors out when the part
-        has no dimensions.
+        has no dimensions at all.
+
+        Key-dimension filters (2026-11-15 shift 30, combinable; the CSV "no"
+        column renumbers the kept rows, journal_id keeps the trace back to
+        the drawing):
+        - fit_only: only dimensions carrying a limits-and-fits code (配合尺寸);
+        - fit_code: case-sensitive substring on the fit code ("H7" keeps H7
+          and H7/g6, and does NOT match h7 - the case IS the hole/shaft basis
+          distinction in GB/T 1800);
+        - max_tol_band_mm: only rows whose tolerance band (upper - lower, mm)
+          is within the value - the tight rows a clerk gauges, e.g. 0.05;
+        - name_contains: case-insensitive substring on the dimension name.
+        When filters are set and nothing matches, the call errors with
+        NX_NO_DIMENSIONS_MATCH (an empty sheet would look like a finished
+        checklist) and the message carries the pre-filter row count.
         """
         resolved = resolve_path(path)
         resp = await call("nx_list_dimensions", {})
@@ -3387,7 +3449,36 @@ def create_certified_server(
                     ensure_ascii=False,
                 )
             )
-        message = await asyncio.to_thread(_write_dimension_csv, resolved, rows)
+        filtered = (bool(fit_only) or str(fit_code).strip()
+                    or max_tol_band_mm is not None
+                    or str(name_contains).strip())
+        total = None
+        if filtered:
+            total = len(rows)
+            rows = _filter_dimension_rows(
+                rows,
+                fit_only=bool(fit_only),
+                fit_code=str(fit_code),
+                max_tol_band_mm=max_tol_band_mm,
+                name_contains=str(name_contains),
+            )
+            if not rows:
+                raise MCPToolError(
+                    json.dumps(
+                        NXToolError(
+                            "NX_NO_DIMENSIONS_MATCH",
+                            "no dimension matches the key-dimension filter "
+                            "(fit_only=%s fit_code='%s' max_tol_band_mm=%s "
+                            "name_contains='%s'); the drawing has %d "
+                            "dimension(s) - relax the filter."
+                            % (bool(fit_only), str(fit_code),
+                               max_tol_band_mm, str(name_contains), total),
+                        ).as_dict(),
+                        ensure_ascii=False,
+                    )
+                )
+        message = await asyncio.to_thread(
+            _write_dimension_csv, resolved, rows, total)
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
@@ -3772,8 +3863,20 @@ def create_certified_server(
           row you picked IS the address (same enumeration order);
         - the dimension name (dim_name= at create time);
         - a space-free jid.
-        The response echoes the address back in "dimension" so it can be
-        chained, with the live jid in the message for reference.
+        BATCH (2026-11-15 shift 30): dimension_id may be a comma-separated
+        list of addresses - "dim:0,2,5" (rows), "dim:0-3" (inclusive range),
+        or mixed with names ("dim:0,CHAMFER_10"). The batch is all-or-nothing:
+        every address must resolve BEFORE anything is applied (a bad address
+        rejects the whole call), the fit/clear applies to every resolved
+        dimension under ONE undo mark (a mid-batch failure rolls everything
+        back), and the response lists per-dimension results keyed by the
+        address as typed. fit_show / upper_tol / lower_tol apply to every
+        dimension in the batch; on the clear route the default deviations
+        stay PER DIMENSION (each keeps what NX computed for its own fit).
+        Dimension names containing ',' or shaped like "dim:a-b" are not
+        batch-addressable. The response echoes the address back in
+        "dimension" so it can be chained, with the live jid in the message
+        for reference.
 
         fit_code: "H7" (uppercase = hole-basis; the response carries the
         deviations NX computed from its ISO tables, e.g. calc=+0.021/0),
