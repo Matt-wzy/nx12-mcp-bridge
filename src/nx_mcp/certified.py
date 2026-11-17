@@ -1080,38 +1080,76 @@ _OP_FACE_CHUNK = 256
 # same) - a palette of small indices paints pale pastel tints that vanish
 # into a white background. Each response row echoes the read-back name, so
 # the choice stays auditable rather than trusted.
-_DEFAULT_OP_PALETTE = "186,36,211,6,31,78"
+_DEFAULT_OP_PALETTE_COLORS = [186, 36, 211, 6, 31, 78]
+_DEFAULT_OP_PALETTE = ",".join(str(c) for c in _DEFAULT_OP_PALETTE_COLORS)
 
 
-def _parse_op_palette(palette: str) -> list[int]:
-    """Parse the nx_export_op_images palette: a comma list of NX color
-    indices 1..216. Raises MCPToolError (NX_BAD_TOOL_PARAMS envelope) before
-    any NX traffic so a typo cannot paint half the model."""
-    colors: list[int] = []
+def _parse_op_palette(palette: str) -> tuple[dict[str, int], list[int]]:
+    """Parse the nx_export_op_images palette: a comma list whose tokens are
+    either plain NX color indices 1..216 (the counter pool, order kept) or
+    <op>=<idx> fixed assignments (shift 38: op number -> color direct
+    lookup - a fixed op paints exactly its mapped color on every body, so
+    the 工序简图 legend stays stable across calls and part revisions instead
+    of drifting with the (op, body) counter whenever ops are added). Raises
+    MCPToolError (NX_BAD_TOOL_PARAMS envelope) before any NX traffic so a
+    typo cannot paint half the model. Pure plain tokens (the shift-35 form)
+    return ({}, colors) - byte-identical legacy behavior."""
+    fixed: dict[str, int] = {}
+    pool: list[int] = []
     for tok in str(palette).split(","):
         tok = tok.strip()
         if not tok:
             continue
-        try:
-            v = int(tok)
-        except ValueError:
-            v = -1
-        if v < 1 or v > 216:
-            err = NXToolError(
-                "NX_BAD_TOOL_PARAMS",
-                "palette entries must be NX color indices 1..216, got "
-                f"{tok!r} in palette {palette!r}",
-            )
-            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
-        colors.append(v)
-    if not colors:
+        if "=" in tok:
+            key, _, val = tok.partition("=")
+            key = key.strip()
+            if not key:
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    "fixed palette entry needs an op value before '=', got "
+                    f"{tok!r} in palette {palette!r}",
+                )
+                raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+            try:
+                v = int(val.strip())
+            except ValueError:
+                v = -1
+            if v < 1 or v > 216:
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    f"fixed palette entry {key!r} must map to an NX color "
+                    f"index 1..216, got {val.strip()!r} in palette {palette!r}",
+                )
+                raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+            if key in fixed:
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    f"op {key!r} assigned twice in palette {palette!r} - "
+                    "one op one color, drop the duplicate entry",
+                )
+                raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+            fixed[key] = v
+        else:
+            try:
+                v = int(tok)
+            except ValueError:
+                v = -1
+            if v < 1 or v > 216:
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    "palette entries must be NX color indices 1..216 or "
+                    f"<op>=<idx> pairs, got {tok!r} in palette {palette!r}",
+                )
+                raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+            pool.append(v)
+    if not fixed and not pool:
         err = NXToolError(
             "NX_BAD_TOOL_PARAMS",
-            "palette must name at least one NX color index 1..216, got "
-            f"{palette!r}",
+            "palette must name at least one NX color index 1..216 or "
+            f"<op>=<idx> pair, got {palette!r}",
         )
         raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
-    return colors
+    return fixed, pool
 
 
 def _chunk_ints(values: list[int], size: int) -> list[list[int]]:
@@ -4396,17 +4434,27 @@ def create_certified_server(
         not change extents). White background drops straight into the process
         card next to the nx_export_process_card rows.
 
-        palette is a comma list of NX color indices 1..216, default
-        "186,36,211,6,31,78" (NX table: red, green, blue, yellow, cyan,
-        orange - the small indices are pale pastels that vanish into a
-        white background, live-目检 2026-11-18); colors are handed out by
-        a running counter over (op, body) pairs, cycling at the palette
-        length. Single-body runs keep the shift-35 view exactly - one
-        color per op. An op tagged on several bodies paints each body its
-        own color so the one image tells the bodies apart (shift 37); the
-        response row's body_colors echoes the per-body paint, while
-        color/color_name stay the first body's paint for backward
-        compatibility - restrict with body_id for the uniform
+        palette is a comma list whose tokens are plain NX color indices
+        1..216 or <op>=<idx> fixed assignments, default "186,36,211,6,31,78"
+        (NX table: red, green, blue, yellow, cyan, orange - the small
+        indices are pale pastels that vanish into a white background,
+        live-目检 2026-11-18). Plain tokens form the counter pool: colors
+        are handed out by a running counter over (op, body) pairs, cycling
+        at the pool length. <op>=<idx> pins that op to exactly that color
+        on EVERY body (shift 38) - the 工序简图 legend stays stable across
+        calls and part revisions instead of drifting when ops are added;
+        ops named in the mapping skip the counter entirely, unmapped ops
+        auto-fill from the default palette minus the claimed colors (never
+        stealing a fixed op's color), and if the pool runs dry with an
+        unmapped op left it is an explicit NX_BAD_TOOL_PARAMS naming the
+        op. A fixed multi-body op shares the one color across its bodies
+        (direct-lookup semantics; per-body distinction is the counter
+        mode's job). Single-body counter runs keep the shift-35 view
+        exactly - one color per op. An op tagged on several bodies paints
+        each body its own color so the one image tells the bodies apart
+        (shift 37); the response row's body_colors echoes the per-body
+        paint, while color/color_name stay the first body's paint for
+        backward compatibility - restrict with body_id for the uniform
         one-op-one-color view. Each response row echoes the NX
         color-table name read back from NX, so the color choice is auditable.
         prefix must stay filename-safe (anything outside [A-Za-z0-9._-] is
@@ -4430,7 +4478,7 @@ def create_certified_server(
         in the message.
         """
         resolved_dir = resolve_path(dir_path)
-        colors = _parse_op_palette(palette)
+        fixed, pool = _parse_op_palette(palette)
         prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(prefix))
 
         rows_resp = await call("nx_list_op_faces", {"body_id": str(body_id or "")})
@@ -4453,17 +4501,39 @@ def create_certified_server(
                 int(r.get("face_index", 0))
             )
         ops_sorted = sorted(groups, key=_op_sort_key)
-        # paint order: a running counter over (op, body) pairs hands each
-        # pair the next palette color. Single-body runs (the common case)
-        # are byte-identical to the shift-35 behavior - one color per op,
-        # cycled; a multi-body op gets each body its own color so the one
-        # image tells the bodies apart (shift 37). Bodies sort numerically
-        # (BODY_2 before BODY_10) so the assignment is deterministic.
+        # With fixed assignments present, unmapped ops auto-fill from the
+        # default palette minus the colors already claimed - a new op never
+        # steals a fixed op's color. Pure plain-token runs (fixed empty)
+        # keep the bare pool, byte-identical to the shift-35/37 counter.
+        if fixed:
+            claimed = set(fixed.values())
+            pool = list(pool) + [
+                c for c in _DEFAULT_OP_PALETTE_COLORS if c not in claimed
+            ]
+        # paint order: <op>=<idx> entries paint exactly their mapped color
+        # on every body (direct lookup, counter untouched); the remaining
+        # (op, body) pairs run a counter over the pool. Single-body runs
+        # without fixed entries are byte-identical to the shift-35 behavior
+        # - one color per op, cycled; a multi-body op gets each body its own
+        # color so the one image tells the bodies apart (shift 37). Bodies
+        # sort numerically (BODY_2 before BODY_10) so the assignment is
+        # deterministic.
         pair_colors: dict[tuple[str, str], int] = {}
         pair_i = 0
         for op in ops_sorted:
             for bid in sorted(groups[op], key=_body_id_sort_key):
-                pair_colors[(op, bid)] = colors[pair_i % len(colors)]
+                if op in fixed:
+                    pair_colors[(op, bid)] = fixed[op]
+                    continue
+                if not pool:
+                    err = NXToolError(
+                        "NX_BAD_TOOL_PARAMS",
+                        f"palette does not cover op {op!r}: add {op}=<color> "
+                        "to the palette, or drop a fixed/default color so "
+                        "the auto-fill pool is not empty",
+                    )
+                    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+                pair_colors[(op, bid)] = pool[pair_i % len(pool)]
                 pair_i += 1
 
         used_names: set[str] = set()
@@ -4634,9 +4704,22 @@ def create_certified_server(
             + f" (color {img.color} {img.color_name}, {img.face_count} face(s))"
             for img in images
         )
+        palette_note = ""
+        if fixed:
+            fixed_ops = ",".join(sorted(fixed, key=_op_sort_key))
+            auto_ops = [op for op in ops_sorted if op not in fixed]
+            palette_note = (
+                f"; palette fixed for op(s) {fixed_ops}"
+                + (
+                    " (counter: " + ",".join(auto_ops) + ")"
+                    if auto_ops
+                    else ""
+                )
+            )
         message = (
             f"exported {total} op image(s) to {resolved_dir} "
             f"(prefix={prefix}, ext={ext}, bg={bg})"
+            + palette_note
             + (": " + parts if parts else "")
         )
         return OpImagesResult(

@@ -3635,6 +3635,142 @@ async def test_export_op_images_body_numeric_sort():
     assert [b["color"] for b in img["body_colors"]] == [186, 36]
 
 
+# ---- 工序简图调色板定色映射 (<op>=<idx> 直查, shift 38) ----------------------
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_fixed_op_mapping(tmp_path: Path):
+    # <op>=<idx> tokens pin each op to exactly its mapped color regardless
+    # of the (op, body) counter - the legend stays stable across calls and
+    # part revisions, and the message notes which ops were fixed.
+    rows = [
+        {"body_id": "BODY_1", "face_index": 3, "tag": 101, "op": "10"},
+        {"body_id": "BODY_1", "face_index": 5, "tag": 103, "op": "20"},
+    ]
+    bridge = OpImagesBridge(rows)
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images",
+            {"dir_path": "imgs", "palette": "10=186,20=36"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert [(i["op"], i["color"]) for i in sc["images"]] == \
+        [("10", 186), ("20", 36)]
+    assert "fixed for op(s) 10,20" in sc["message"]
+    paints = [p for m, p in bridge.calls
+              if m == "nx_set_color"
+              and str(p.get("color")) != str(_BODY_COLOR)]
+    assert [(p["body_id"], p["color"], p["faces"]) for p in paints] == \
+        [("BODY_1", "186", "3"), ("BODY_1", "36", "5")]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_fixed_multibody_one_color(tmp_path: Path):
+    # a fixed op paints ALL its bodies the one mapped color (直查表语义:
+    # 工序号->色号) - per-body distinction stays the counter mode's job,
+    # and body_colors echoes the shared color on every body row.
+    bridge = OpImagesBridge(_MULTIBODY_ROWS)  # op 10 on BODY_1 + BODY_2
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images",
+            {"dir_path": "imgs", "palette": "10=78"})
+
+    assert result.is_error is False
+    img = result.structured_content["images"][0]
+    assert img["color"] == 78
+    assert [(b["body_id"], b["color"]) for b in img["body_colors"]] == \
+        [("BODY_1", 78), ("BODY_2", 78)]
+    paints = [p for m, p in bridge.calls
+              if m == "nx_set_color"
+              and str(p.get("color")) != str(_BODY_COLOR)]
+    assert sorted((p["body_id"], p["color"]) for p in paints) == \
+        [("BODY_1", "78"), ("BODY_2", "78")]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_fixed_partial_autofill(tmp_path: Path):
+    # unmapped ops auto-fill from the default palette minus the claimed
+    # colors (op 10 fixed to 186 -> op 20 takes 36, never the fixed red);
+    # plain tokens keep forming the pool ahead of the auto-fill colors.
+    rows = [
+        {"body_id": "BODY_1", "face_index": 3, "tag": 101, "op": "10"},
+        {"body_id": "BODY_1", "face_index": 5, "tag": 103, "op": "20"},
+    ]
+    bridge = OpImagesBridge(rows)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images",
+            {"dir_path": "imgs", "palette": "10=186"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert [(i["op"], i["color"]) for i in sc["images"]] == \
+        [("10", 186), ("20", 36)]
+    assert "fixed for op(s) 10 (counter: 20)" in sc["message"]
+
+    bridge2 = OpImagesBridge(rows)
+    server2 = create_server(bridge2, Workspace(Path(".")))
+    async with Client(server2) as client:
+        result2 = await client.call_tool(
+            "nx_export_op_images",
+            {"dir_path": "imgs", "palette": "186,20=36"})
+
+    assert result2.is_error is False
+    sc2 = result2.structured_content
+    # op 10 unmapped takes the plain pool (186); op 20 keeps its fixed 36
+    assert [(i["op"], i["color"]) for i in sc2["images"]] == \
+        [("10", 186), ("20", 36)]
+    assert "fixed for op(s) 20 (counter: 10)" in sc2["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_fixed_bad_params_rejected():
+    # duplicate op, empty key, empty/malformed/out-of-range color - all
+    # rejected with NX_BAD_TOOL_PARAMS before any NX traffic
+    bridge = OpImagesBridge(_OP_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        for bad in ("10=186,10=36", "=186", "10=", "10=999", "10=0",
+                    "10=red"):
+            result = await client.call_tool(
+                "nx_export_op_images",
+                {"dir_path": "imgs", "palette": bad})
+            assert result.is_error is True, bad
+            assert "NX_BAD_TOOL_PARAMS" in result.content[0].text, bad
+    assert bridge.calls == []  # rejected before any NX traffic
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_fixed_uncovered_op_rejected(tmp_path: Path):
+    # every default color claimed by fixed entries, no plain tokens, and
+    # the model still carries an unmapped op -> explicit NX_BAD_TOOL_PARAMS
+    # naming the op, raised before any paint traffic (scan is read-only)
+    rows = [
+        {"body_id": "BODY_1", "face_index": 3, "tag": 101, "op": "10"},
+        {"body_id": "BODY_1", "face_index": 5, "tag": 103, "op": "70"},
+    ]
+    bridge = OpImagesBridge(rows)
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images",
+            {"dir_path": "imgs",
+             "palette": "10=186,20=36,30=211,40=6,50=31,60=78"})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text and "70" in text
+    assert [m for m, _ in bridge.calls] == ["nx_list_op_faces"]
+
+
 # ---- 孔壁自动 OP 打标 (nx_mark_holes_op, shift 36) --------------------------
 
 _HOLE_ROWS = [
