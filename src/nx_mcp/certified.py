@@ -70,6 +70,7 @@ from nx_mcp.contracts import (
     StatusResult,
     StockResult,
     TableResult,
+    OpBodyColorRow,
     OpFaceInfo,
     OpFaceListResult,
     OpImageRow,
@@ -508,6 +509,17 @@ def _op_sort_key(k: str) -> tuple[int, float, str]:
         return (0, float(k), k)  # numeric ops ascending
     except ValueError:
         return (0, float("inf"), k)  # non-numeric tags after numeric
+
+
+def _body_id_sort_key(bid: str) -> tuple[int, int, str]:
+    """Registered body ids are BODY_<n>: order them numerically so BODY_2
+    paints before BODY_10 (lexicographic would put BODY_10 first). The
+    fallback bucket sorts non-conforming ids first, lexically, keeping the
+    paint order deterministic whatever the registry returns."""
+    m = re.fullmatch(r"BODY_(\d+)", str(bid))
+    if m:
+        return (1, int(m.group(1)), "")
+    return (0, -1, str(bid))
 
 
 def _group_dimension_rows(
@@ -4387,8 +4399,15 @@ def create_certified_server(
         palette is a comma list of NX color indices 1..216, default
         "186,36,211,6,31,78" (NX table: red, green, blue, yellow, cyan,
         orange - the small indices are pale pastels that vanish into a
-        white background, live-目检 2026-11-18); ops beyond the palette
-        length cycle it. Each response row echoes the NX
+        white background, live-目检 2026-11-18); colors are handed out by
+        a running counter over (op, body) pairs, cycling at the palette
+        length. Single-body runs keep the shift-35 view exactly - one
+        color per op. An op tagged on several bodies paints each body its
+        own color so the one image tells the bodies apart (shift 37); the
+        response row's body_colors echoes the per-body paint, while
+        color/color_name stay the first body's paint for backward
+        compatibility - restrict with body_id for the uniform
+        one-op-one-color view. Each response row echoes the NX
         color-table name read back from NX, so the color choice is auditable.
         prefix must stay filename-safe (anything outside [A-Za-z0-9._-] is
         replaced; an op value that sanitizes to nothing falls back to its
@@ -4434,6 +4453,18 @@ def create_certified_server(
                 int(r.get("face_index", 0))
             )
         ops_sorted = sorted(groups, key=_op_sort_key)
+        # paint order: a running counter over (op, body) pairs hands each
+        # pair the next palette color. Single-body runs (the common case)
+        # are byte-identical to the shift-35 behavior - one color per op,
+        # cycled; a multi-body op gets each body its own color so the one
+        # image tells the bodies apart (shift 37). Bodies sort numerically
+        # (BODY_2 before BODY_10) so the assignment is deterministic.
+        pair_colors: dict[tuple[str, str], int] = {}
+        pair_i = 0
+        for op in ops_sorted:
+            for bid in sorted(groups[op], key=_body_id_sort_key):
+                pair_colors[(op, bid)] = colors[pair_i % len(colors)]
+                pair_i += 1
 
         used_names: set[str] = set()
         images: list[OpImageRow] = []
@@ -4505,21 +4536,31 @@ def create_certified_server(
         try:
             for ordinal, op in enumerate(ops_sorted, start=1):
                 current_op = op
-                color = colors[(ordinal - 1) % len(colors)]
                 bodies = groups[op]
                 color_name = ""
+                first_color = 0
                 face_total = 0
-                for bid in bodies:
+                body_colors_rows: list[OpBodyColorRow] = []
+                for b_i, bid in enumerate(
+                    sorted(bodies, key=_body_id_sort_key)
+                ):
+                    color = pair_colors[(op, bid)]
+                    if b_i == 0:
+                        # row.color stays the first body's paint even when
+                        # a later body carries a different palette color
+                        first_color = color
                     faces = sorted(bodies[bid])
                     face_total += len(faces)
+                    body_color_name = ""
                     for chunk in _chunk_ints(faces, _OP_FACE_CHUNK):
                         csv = ",".join(str(f) for f in chunk)
                         resp = await call(
                             "nx_set_color",
                             {"color": str(color), "body_id": bid, "faces": csv},
                         )
-                        color_name = (
-                            str(resp.get("color_name", "") or "") or color_name
+                        body_color_name = (
+                            str(resp.get("color_name", "") or "")
+                            or body_color_name
                         )
                         for t in resp.get("targets") or []:
                             if (
@@ -4529,6 +4570,15 @@ def create_certified_server(
                                 painted[(bid, int(t.get("index", -1)))] = int(
                                     t.get("before", 0)
                                 )
+                    color_name = color_name or body_color_name
+                    body_colors_rows.append(
+                        OpBodyColorRow(
+                            body_id=bid,
+                            color=color,
+                            color_name=body_color_name,
+                            face_count=len(faces),
+                        )
+                    )
                 slug = re.sub(r"[^A-Za-z0-9._-]+", "_", op).strip("_")
                 if not slug:
                     # CJK op value: the prefix already carries the "op_" cue,
@@ -4551,10 +4601,11 @@ def create_certified_server(
                 images.append(
                     OpImageRow(
                         op=op,
-                        color=color,
+                        color=first_color,
                         color_name=color_name,
                         face_count=face_total,
-                        bodies=sorted(bodies),
+                        bodies=sorted(bodies, key=_body_id_sort_key),
+                        body_colors=body_colors_rows,
                         path=path,
                         bytes=nbytes,
                     )

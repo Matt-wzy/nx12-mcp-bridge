@@ -1171,12 +1171,31 @@ class OpFaceListResult(BaseModel):
     message: str = ""
 
 
+class OpBodyColorRow(BaseModel):
+    """Per-body paint detail for one op image of nx_export_op_images.
+
+    A multi-body op hands each body its own palette color so the single
+    工序简图 tells the bodies apart (shift 37); single-body ops carry
+    exactly one row that matches the parent color/color_name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body_id: str
+    color: int = 0
+    color_name: str = ""
+    face_count: int = 0
+
+
 class OpImageRow(BaseModel):
     """One 工序简图 image exported by nx_export_op_images.
 
     color is the NX color index the op group was painted with (from the
     palette, cycled when there are more ops than palette entries); color_name
-    is the NX color table read-back so the palette choice is auditable."""
+    is the NX color table read-back so the palette choice is auditable.
+    body_colors carries the per-body detail: for a single-body op it is one
+    row equal to color/color_name, for a multi-body op it is one row per
+    body with that body's own palette color (color/color_name stay the
+    first body's paint for backward compatibility)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1185,6 +1204,7 @@ class OpImageRow(BaseModel):
     color_name: str = ""
     face_count: int = 0
     bodies: list[str] = Field(default_factory=list)
+    body_colors: list[OpBodyColorRow] = Field(default_factory=list)
     path: str = ""
     bytes: int = 0
 
@@ -1195,7 +1215,9 @@ class OpImagesResult(BaseModel):
     One image per op value found on the model faces: every face tagged
     nx_set_attribute OP <n> face=... is painted a palette color, the fitted
     graphics window is captured, and the faces are reset - the 工序卡 gets a
-    per-operation 简图 without a single manual recolor."""
+    per-operation 简图 without a single manual recolor. An op tagged on
+    several bodies paints each body its own palette color (body_colors
+    echo); restrict with body_id for the uniform one-op-one-color view."""
 
     model_config = ConfigDict(extra="forbid")
 

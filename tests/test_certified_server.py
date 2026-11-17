@@ -3539,6 +3539,102 @@ async def test_export_op_images_body_filter_passthrough():
     assert method == "nx_list_op_faces" and params["body_id"] == "BODY_2"
 
 
+# ---- 工序简图多体分色 (shift 37) --------------------------------------------
+
+_MULTIBODY_ROWS = [
+    {"body_id": "BODY_1", "face_index": 3, "tag": 101, "op": "10"},
+    {"body_id": "BODY_2", "face_index": 1, "tag": 102, "op": "10"},
+]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_multibody_per_body_colors(tmp_path: Path):
+    # one op on two bodies: each body gets its own palette color inside the
+    # single image; body_colors echoes the per-body paint, color/color_name
+    # stay the first body's paint, and the restore covers both bodies.
+    bridge = OpImagesBridge(_MULTIBODY_ROWS)
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["total"] == 1
+    img = sc["images"][0]
+    assert img["op"] == "10"
+    assert img["color"] == 186  # first body's paint (BODY_1 sorts first)
+    assert img["bodies"] == ["BODY_1", "BODY_2"]
+    assert [(b["body_id"], b["color"], b["face_count"])
+            for b in img["body_colors"]] == \
+        [("BODY_1", 186, 1), ("BODY_2", 36, 1)]
+    assert all(b["color_name"] == "Red" for b in img["body_colors"])
+
+    paints = [p for m, p in bridge.calls
+              if m == "nx_set_color"
+              and str(p.get("color")) != str(_BODY_COLOR)]
+    assert [(p["body_id"], p["color"], p["faces"]) for p in paints] == \
+        [("BODY_1", "186", "3"), ("BODY_2", "36", "1")]
+    # exact restore: both bodies repaint their echoed original color
+    restores = [p for m, p in bridge.calls
+                if m == "nx_set_color"
+                and str(p.get("color")) == str(_BODY_COLOR)]
+    assert sorted((p["body_id"], p["faces"]) for p in restores) == \
+        [("BODY_1", "3"), ("BODY_2", "1")]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_runs_across_op_body_pairs():
+    # the palette counter runs over (op, body) pairs, not just ops: a
+    # single-body op following a two-body op picks up where the counter
+    # stopped (186, 36 consumed -> 211), while a single-body-only run is
+    # unchanged from shift 35 (one color per op).
+    rows = [
+        {"body_id": "BODY_1", "face_index": 3, "tag": 101, "op": "10"},
+        {"body_id": "BODY_2", "face_index": 1, "tag": 102, "op": "10"},
+        {"body_id": "BODY_1", "face_index": 5, "tag": 103, "op": "20"},
+    ]
+    bridge = OpImagesBridge(rows)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is False
+    paints = [p for m, p in bridge.calls
+              if m == "nx_set_color"
+              and str(p.get("color")) != str(_BODY_COLOR)]
+    assert [(p["body_id"], p["color"]) for p in paints] == \
+        [("BODY_1", "186"), ("BODY_2", "36"), ("BODY_1", "211")]
+    sc = result.structured_content
+    assert [img["color"] for img in sc["images"]] == [186, 211]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_body_numeric_sort():
+    # BODY_2 paints before BODY_10 (numeric order; lexicographic would put
+    # BODY_10 first) and the bodies echo follows the same order.
+    rows = [
+        {"body_id": "BODY_10", "face_index": 2, "tag": 101, "op": "10"},
+        {"body_id": "BODY_2", "face_index": 7, "tag": 102, "op": "10"},
+    ]
+    bridge = OpImagesBridge(rows)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is False
+    img = result.structured_content["images"][0]
+    assert img["bodies"] == ["BODY_2", "BODY_10"]
+    assert [b["body_id"] for b in img["body_colors"]] == \
+        ["BODY_2", "BODY_10"]
+    assert [b["color"] for b in img["body_colors"]] == [186, 36]
+
+
 # ---- 孔壁自动 OP 打标 (nx_mark_holes_op, shift 36) --------------------------
 
 _HOLE_ROWS = [
