@@ -3223,3 +3223,317 @@ async def test_set_dimension_fit_batch_passthrough():
     assert method == "nx_set_dimension_fit"
     assert params["dimension_id"] == "dim:0,2,5"
     assert params["fit_code"] == "H7"
+
+
+
+# ---- 工序简图批量出图 (nx_list_op_faces + nx_export_op_images, shift 35) ----
+
+_BODY_COLOR = 93  # the fake part's body default the paint echoes read back
+
+
+class OpImagesBridge:
+    """Scripted bridge: nx_list_op_faces rows, set_color/export echoes with
+    per-face before/after read-backs (the real loader echoes every target).
+
+    fail_export_path makes the image export raise on the matching path;
+    bad_restore makes the restore repaint echo a WRONG after color - used
+    to prove a restore failure never masquerades as success."""
+
+    def __init__(self, rows: list[dict], fail_export_path: str | None = None,
+                 bad_restore: bool = False):
+        self.rows = rows
+        self.fail_export_path = fail_export_path
+        self.bad_restore = bad_restore
+        self.calls: list[tuple[str, dict]] = []
+
+    def _face_targets(self, faces_csv: str, before: int, after: int):
+        targets = [{"kind": "body", "index": -1, "tag": 1,
+                    "before": _BODY_COLOR, "after": _BODY_COLOR,
+                    "changed": False}]
+        for f in str(faces_csv).split(","):
+            targets.append({"kind": "face", "index": int(f), "tag": 100,
+                            "before": before, "after": after,
+                            "changed": before != after})
+        return targets
+
+    async def call(self, method: str, params: dict):
+        self.calls.append((method, params))
+        if method == "nx_list_op_faces":
+            return {
+                "status": "success",
+                "count": len(self.rows),
+                "bodies_scanned": 1,
+                "unregistered": 0,
+                "op_values": sorted({r["op"] for r in self.rows}),
+                "rows": self.rows,
+                "message": "found %d op face(s)" % len(self.rows),
+            }
+        if method == "nx_set_color":
+            bid = params["body_id"]
+            faces_csv = str(params.get("faces", "") or "")
+            if params.get("reset"):
+                # inherit route: the resolved body color is echoed, faces
+                # read back at it (single face_index form)
+                fi = int(params.get("face_index", -1))
+                return {"status": "success", "color": _BODY_COLOR,
+                        "color_name": "Gray", "rgb": [0.5, 0.5, 0.5],
+                        "body_id": bid, "mode": "reset",
+                        "count": 1 if fi >= 0 else 0,
+                        "targets": self._face_targets(str(fi), 0, _BODY_COLOR),
+                        "message": "reset"}
+            after = int(str(params["color"]))
+            # a restore call paints back to the body default with faces= set
+            is_restore = (faces_csv
+                          and str(params["color"]) == str(_BODY_COLOR))
+            if self.bad_restore and is_restore:
+                after = _BODY_COLOR + 6  # wrong read-back -> restore failure
+            return {"status": "success", "color": after,
+                    "color_name": "Red", "rgb": [1.0, 0.0, 0.0],
+                    "body_id": bid, "mode": "faces",
+                    "count": len(faces_csv.split(",")) if faces_csv else 1,
+                    "targets": self._face_targets(
+                        faces_csv, _BODY_COLOR,
+                        after if faces_csv else _BODY_COLOR),
+                    "message": "painted"}
+        if method == "nx_export_image":
+            if self.fail_export_path and params["path"].endswith(
+                    self.fail_export_path):
+                raise RuntimeError("export boom")
+            return {"status": "success", "path": params["path"],
+                    "message": "exported 1234 bytes"}
+        raise AssertionError("unexpected method " + method)
+
+
+_OP_ROWS = [
+    {"body_id": "BODY_1", "face_index": 3, "tag": 101, "op": "10"},
+    {"body_id": "BODY_1", "face_index": 4, "tag": 102, "op": "5"},
+    {"body_id": "BODY_1", "face_index": 7, "tag": 103, "op": "钻"},
+]
+
+
+@pytest.mark.asyncio
+async def test_list_op_faces_contract_passthrough():
+    calls: list[tuple[str, dict]] = []
+
+    class Bridge:
+        async def call(self, method: str, params: dict):
+            calls.append((method, params))
+            return {"status": "success", "count": 2, "bodies_scanned": 1,
+                    "unregistered": 3,
+                    "op_values": ["10", "5"],
+                    "rows": [
+                        {"body_id": "BODY_1", "face_index": 3, "tag": 9,
+                         "op": "10"},
+                        {"body_id": "BODY_2", "face_index": 1, "tag": 10,
+                         "op": "5"},
+                    ],
+                    "message": "found 2 op-tagged face(s)"}
+
+    server = create_server(Bridge(), Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_list_op_faces", {"body_id": "BODY_1"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["count"] == 2 and sc["unregistered"] == 3
+    assert [r["op"] for r in sc["rows"]] == ["10", "5"]
+    assert sc["rows"][0]["body_id"] == "BODY_1"
+    method, params = calls[0]
+    assert method == "nx_list_op_faces" and params == {"body_id": "BODY_1"}
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_happy_path(tmp_path: Path):
+    # ops sort numerically (5 < 10) with non-numeric tags after; each op is
+    # paint -> export -> exact-restore (original colors from the paint
+    # echo), and the CJK op value falls back to an ordinal filename.
+    bridge = OpImagesBridge(_OP_ROWS)
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["total"] == 3
+    assert [img["op"] for img in sc["images"]] == ["5", "10", "钻"]
+    assert [img["color"] for img in sc["images"]] == [186, 36, 211]
+    assert all(img["color_name"] == "Red" for img in sc["images"])
+    assert [Path(img["path"]).name for img in sc["images"]] == \
+        ["op_5.png", "op_10.png", "op_3.png"]
+    assert all(img["bytes"] == 1234 for img in sc["images"])
+
+    seq = [c[0] for c in bridge.calls]
+    assert seq == ["nx_list_op_faces"] + ["nx_set_color", "nx_export_image",
+                                          "nx_set_color"] * 3
+    # paint call for op 5 (first group): palette color 186 (NX red), face 4
+    paint0 = bridge.calls[1][1]
+    assert paint0["color"] == "186" and paint0["body_id"] == "BODY_1"
+    assert paint0["faces"] == "4"
+    # the restore repaints the ORIGINAL color the paint echo carried
+    restore0 = bridge.calls[3][1]
+    assert restore0["color"] == str(_BODY_COLOR)
+    assert restore0["faces"] == "4"
+    assert not restore0.get("reset")
+    # second group is op 10 with palette color 36
+    paint1 = bridge.calls[4][1]
+    assert paint1["color"] == "36" and paint1["faces"] == "3"
+    # the message names every image
+    assert "op_5.png" in sc["message"] and "op_3.png" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_face_chunking():
+    # 300 faces on one op -> the loader 256-face cap forces two paint calls
+    # (256 + 44); the restore groups by original color and chunks again.
+    rows = [{"body_id": "BODY_1", "face_index": i, "tag": i, "op": "10"}
+            for i in range(300)]
+    bridge = OpImagesBridge(rows)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["images"][0]["face_count"] == 300
+
+    paints = [p for m, p in bridge.calls
+              if m == "nx_set_color" and p["color"] == "186"]
+    restores = [p for m, p in bridge.calls
+                if m == "nx_set_color" and p["color"] == str(_BODY_COLOR)]
+    assert len(paints) == 2 and len(restores) == 2
+    assert len(paints[0]["faces"].split(",")) == 256
+    assert len(paints[1]["faces"].split(",")) == 44
+    assert paints[1]["faces"].split(",")[0] == "256"
+    # the union of the chunks covers all 300 faces exactly once
+    covered = [int(f) for p in paints for f in p["faces"].split(",")]
+    assert sorted(covered) == list(range(300))
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_no_ops_envelope():
+    bridge = OpImagesBridge([])
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is True
+    assert "NX_NO_OP_FACES" in result.content[0].text
+    # no paint traffic happened
+    assert all(m != "nx_set_color" for m, _ in bridge.calls)
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_restore_on_failure(tmp_path: Path):
+    # the export of op 10 blows up: the run stops, and the still-colored
+    # group is restored (original colors) inside the NX_OP_IMAGE_FAILED
+    # envelope.
+    bridge = OpImagesBridge(_OP_ROWS, fail_export_path="op_10.png")
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_OP_IMAGE_FAILED" in text
+    assert "op '10'" in text and "export boom" in text
+    # op 5 completed (paint+export+restore) before the failure; op 10's
+    # paint was followed by a restore, and no third group was touched
+    seq = [c[0] for c in bridge.calls]
+    assert seq == ["nx_list_op_faces",
+                   "nx_set_color", "nx_export_image", "nx_set_color",
+                   "nx_set_color", "nx_export_image", "nx_set_color"]
+    assert bridge.calls[4][1]["color"] == "36"  # op 10 paint attempt
+    assert bridge.calls[6][1]["color"] == str(_BODY_COLOR)
+    assert bridge.calls[6][1]["faces"] == "3"
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_restore_failure_surfaces(tmp_path: Path):
+    # a restore read-back mismatch must NOT pass as success - the dirty
+    # palette would leak into the next screenshot (live-caught class).
+    bridge = OpImagesBridge(_OP_ROWS[:2], bad_restore=True)
+    server = create_server(bridge, Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_OP_IMAGE_FAILED" in text
+    assert "face restore did not fully take" in text
+    assert "want 93" in text
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_inherit_route_for_zero_before():
+    # a face whose paint echo read before=0 (no usable original) falls back
+    # to the body-inherit reset route on restore.
+    rows = [{"body_id": "BODY_1", "face_index": 2, "tag": 5, "op": "10"}]
+    bridge = OpImagesBridge(rows)
+
+    orig_face_targets = bridge._face_targets
+
+    def zero_before(faces_csv, before, after):
+        t = orig_face_targets(faces_csv, before, after)
+        for x in t:
+            if x["kind"] == "face":
+                x["before"] = 0
+        return t
+
+    bridge._face_targets = zero_before
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs"})
+
+    assert result.is_error is False
+    restores = [p for m, p in bridge.calls
+                if m == "nx_set_color" and p.get("reset")]
+    assert len(restores) == 1 and restores[0]["face_index"] == 2
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_palette_rejected_before_traffic():
+    bridge = OpImagesBridge(_OP_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs", "palette": "0,999"})
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert bridge.calls == []  # rejected before any NX traffic
+
+    async with Client(server) as client:
+        result2 = await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs", "palette": "red"})
+
+    assert result2.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result2.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_export_op_images_body_filter_passthrough():
+    bridge = OpImagesBridge(_OP_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        await client.call_tool(
+            "nx_export_op_images", {"dir_path": "imgs", "body_id": "BODY_2"})
+
+    method, params = bridge.calls[0]
+    assert method == "nx_list_op_faces" and params["body_id"] == "BODY_2"

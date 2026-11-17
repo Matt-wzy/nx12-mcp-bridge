@@ -2848,3 +2848,40 @@ def test_adapt_list_dimensions_keeps_structured_rows():
     assert adapted["status"] == "success"
     assert adapted["dimensions"] == [row]
     assert "MCP_DIMENSION" in adapted["message"]
+
+
+def test_list_op_faces_command_body_filter():
+    # shift 35: op-face inventory - optional body filter, no other tokens
+    assert _command("nx_list_op_faces", {}) == "nx_list_op_faces"
+    assert (
+        _command("nx_list_op_faces", {"body_id": "BODY_2"})
+        == "nx_list_op_faces BODY_2"
+    )
+
+
+def test_list_op_faces_adapt_rows():
+    from nx_mcp.loader_bridge import _adapt
+
+    resp = _adapt(
+        "nx_list_op_faces",
+        {"body_id": ""},
+        {
+            "ok": True,
+            "count": 2,
+            "bodies_scanned": 2,
+            "unregistered": 1,
+            "op_values": ["5", "10"],
+            "rows": [
+                {"body_id": "BODY_1", "face_index": 3, "tag": 11, "op": "5"},
+                {"body_id": "BODY_2", "face_index": 0, "tag": 12, "op": "10"},
+            ],
+            "result": "found 2 op-tagged face(s)",
+        },
+    )
+    assert resp["status"] == "success"
+    assert resp["count"] == 2
+    assert resp["bodies_scanned"] == 2 and resp["unregistered"] == 1
+    assert resp["op_values"] == ["5", "10"]
+    assert resp["rows"][0] == {
+        "body_id": "BODY_1", "face_index": 3, "tag": 11, "op": "5"}
+    assert resp["message"] == "found 2 op-tagged face(s)"

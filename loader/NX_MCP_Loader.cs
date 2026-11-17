@@ -49,6 +49,10 @@
 //                              参数化拉伸壁(20)统一识别，分类孔/凸台+直径/深度/轴心位置；
 //                              孔表 CSV 数据源，绕开 HoleTableBuilder 视图孔对象墙；
 //                              锥/倒圆/球自动排除，交叉孔 full_wall=false)
+//   nx_list_op_faces [body_id]  (工序面标签扫描：扫注册体所有面的 canonical "OP"
+//                              属性（nx_set_attribute OP <n> face=BODY_n:f<i> 打标），
+//                              工序简图批量出图 nx_export_op_images 的数据源；
+//                              未注册实体体计数提示先跑 nx_list_bodies)
 //   nx_probe_face <body_id> <face_index>  (UF 面语义诊断：uvminmax/采样原始输出，
 //                              未暴露 MCP，排查 nx_list_holes 拟合问题时用)
 //   nx_measure_angle <body_id> <edge1> <edge2>      (两直线边夹角，装夹/工序定位常用)
@@ -668,6 +672,8 @@ public static class NX_MCP_Loader
                 return ListFaces(parts);
             case "nx_list_holes":
                 return ListHoles(parts);
+            case "nx_list_op_faces":
+                return ListOpFaces(parts);
             case "nx_probe_face":
                 return ProbeFace(parts);
             case "nx_get_selection":
@@ -6638,6 +6644,122 @@ public static class NX_MCP_Loader
           .Append(",\"skipped\":{").Append(sk.ToString()).Append("}")
           .Append(",\"result\":\"").Append(Esc(msg)).Append("\"}");
         return sb.ToString();
+    }
+
+    // nx_list_op_faces [body_id]
+    // 工序简图数据源 (shift 35, 2026-11-18): scan registered bodies' faces for
+    // the canonical "OP" attribute (stamped with
+    // nx_set_attribute OP <n> face=BODY_n:f<i>, shift 33) and list the tagged
+    // faces per body - the group key nx_export_op_images paints one palette
+    // color per op and screenshots to a 工序简图 image; alone it answers
+    // "which faces carry which operation" for review. Same attr scan as the
+    // ListHoles op column (GetUserAttributes; the typed GetStringUserAttribute
+    // throws when the title is absent; '|' sanitized away). Registered body
+    // ids only (BODY_n from this session) - the paint route nx_set_color is
+    // registered-ids-only too, so unregistered solid bodies with faces are
+    // counted into the message as a hint to run nx_list_bodies first.
+    // Read-only.
+    private static string ListOpFaces(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        string want = parts.Length > 1 ? parts[1].Trim() : "";
+        var ids = new List<string>(_bodies.Keys);
+        ids.Sort((a, b) =>
+        {
+            // BODY_<n> registration order - keep the list stable across scans
+            int na = int.MaxValue, nb = int.MaxValue;
+            string sa = a.StartsWith("BODY_", StringComparison.Ordinal) ? a.Substring(5) : a;
+            string sbk = b.StartsWith("BODY_", StringComparison.Ordinal) ? b.Substring(5) : b;
+            int.TryParse(sa, NumberStyles.Integer, CultureInfo.InvariantCulture, out na);
+            int.TryParse(sbk, NumberStyles.Integer, CultureInfo.InvariantCulture, out nb);
+            return na.CompareTo(nb);
+        });
+        var rows = new StringBuilder();
+        var ops = new List<string>();
+        var regTags = new HashSet<string>();
+        foreach (Body b in _bodies.Values)
+        {
+            try { regTags.Add(b.Tag.ToString()); } catch { }
+        }
+        int count = 0, bodiesScanned = 0, unregistered = 0;
+        bool wantFound = false;
+        foreach (string bid in ids)
+        {
+            if (want.Length > 0 && bid != want) continue;
+            wantFound = true;
+            Body b = _bodies[bid];
+            Face[] faces = null;
+            try
+            {
+                if (!b.IsSolidBody) continue;
+                faces = b.GetFaces();
+            }
+            catch { continue; }
+            if (faces == null || faces.Length == 0) continue;
+            bodiesScanned++;
+            for (int i = 0; i < faces.Length; i++)
+            {
+                string opTxt = "";
+                try
+                {
+                    foreach (NXOpen.NXObject.AttributeInformation a in faces[i].GetUserAttributes())
+                    {
+                        string at = "";
+                        try { at = a.Title ?? ""; } catch { }
+                        if (string.Equals(at, "OP", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { opTxt = a.StringValue ?? ""; } catch { }
+                            break;
+                        }
+                    }
+                }
+                catch { }
+                opTxt = (opTxt ?? "").Trim().Replace('|', ' ');
+                if (opTxt.Length == 0) continue;
+                if (!ops.Contains(opTxt)) ops.Add(opTxt);
+                if (rows.Length > 0) rows.Append(",");
+                rows.Append("{\"body_id\":\"").Append(Esc(bid))
+                  .Append("\",\"face_index\":").Append(i)
+                  .Append(",\"tag\":").Append(faces[i].Tag)
+                  .Append(",\"op\":\"").Append(Esc(opTxt))
+                  .Append("\"}");
+                count++;
+            }
+        }
+        if (want.Length > 0 && !wantFound)
+            return ErrJson("unknown body id: " + want
+                + " (not registered; run nx_list_bodies first)");
+        // unregistered solid bodies with faces cannot be painted (the
+        // nx_set_color route is registered-ids-only) - count them as a hint
+        try
+        {
+            foreach (Body b in _part.Bodies.ToArray())
+            {
+                if (!b.IsSolidBody) continue;
+                if (regTags.Contains(b.Tag.ToString())) continue;
+                try { if (b.GetFaces().Length == 0) continue; } catch { continue; }
+                unregistered++;
+            }
+        }
+        catch { }
+        string msg = "found " + count + " op-tagged face(s) on " + bodiesScanned
+            + " registered body(ies), " + ops.Count + " distinct op value(s)";
+        if (unregistered > 0)
+            msg += "; " + unregistered
+                + " solid body(ies) NOT registered (run nx_list_bodies to include them)";
+        var head = new StringBuilder();
+        head.Append("{\"ok\":true,\"count\":").Append(count)
+          .Append(",\"bodies_scanned\":").Append(bodiesScanned)
+          .Append(",\"unregistered\":").Append(unregistered)
+          .Append(",\"op_values\":[");
+        for (int i = 0; i < ops.Count; i++)
+        {
+            if (i > 0) head.Append(",");
+            head.Append("\"").Append(Esc(ops[i])).Append("\"");
+        }
+        head.Append("],\"rows\":[").Append(rows.ToString()).Append("]")
+          .Append(",\"result\":\"").Append(Esc(msg)).Append("\"}");
+        return head.ToString();
     }
 
     // nx_refset_add_bodies [name=MODEL]

@@ -1105,3 +1105,71 @@ class SaveAsResult(BaseModel):
     status: Literal["success"] = "success"
     saved_path: str = ""
     message: str = ""
+
+
+class OpFaceInfo(BaseModel):
+    """One OP-tagged model face found by nx_list_op_faces.
+
+    body_id + face_index feed the nx_set_color faces= route directly (same
+    GetFaces() indexing as nx_list_faces); op is the canonical "OP" attribute
+    value stamped with nx_set_attribute OP <n> face=BODY_n:f<i> (2026-11-17
+    shift 33) - the same tag nx_export_hole_table_csv group_by=op sorts by."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body_id: str
+    face_index: int
+    tag: int = 0
+    op: str = ""
+
+
+class OpFaceListResult(BaseModel):
+    """Result of nx_list_op_faces: the OP-tagged face inventory.
+
+    unregistered counts solid bodies with faces that carry no registered
+    BODY_n id - they cannot be painted by nx_set_color (registered-ids-only
+    discipline); run nx_list_bodies first to include them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    count: int = 0
+    bodies_scanned: int = 0
+    unregistered: int = 0
+    op_values: list[str] = Field(default_factory=list)
+    rows: list[OpFaceInfo] = Field(default_factory=list)
+    message: str = ""
+
+
+class OpImageRow(BaseModel):
+    """One 工序简图 image exported by nx_export_op_images.
+
+    color is the NX color index the op group was painted with (from the
+    palette, cycled when there are more ops than palette entries); color_name
+    is the NX color table read-back so the palette choice is auditable."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: str
+    color: int = 0
+    color_name: str = ""
+    face_count: int = 0
+    bodies: list[str] = Field(default_factory=list)
+    path: str = ""
+    bytes: int = 0
+
+
+class OpImagesResult(BaseModel):
+    """Result of nx_export_op_images: per-OP highlighted screenshots.
+
+    One image per op value found on the model faces: every face tagged
+    nx_set_attribute OP <n> face=... is painted a palette color, the fitted
+    graphics window is captured, and the faces are reset - the 工序卡 gets a
+    per-operation 简图 without a single manual recolor."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    images: list[OpImageRow] = Field(default_factory=list)
+    total: int = 0
+    message: str = ""

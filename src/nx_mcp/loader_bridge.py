@@ -141,6 +141,10 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     if method == "nx_list_holes":
         body_id = str(params.get("body_id", "") or "")
         return ("nx_list_holes " + body_id) if body_id else "nx_list_holes"
+    # ---- op-face inventory (工序简图数据源，shift 35) ------------------------
+    if method == "nx_list_op_faces":
+        body_id = str(params.get("body_id", "") or "")
+        return ("nx_list_op_faces " + body_id) if body_id else "nx_list_op_faces"
     # ---- selection reflux + face provenance (made_by) -----------------------
     if method == "nx_get_selection":
         return "nx_get_selection"
@@ -1411,6 +1415,28 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "cylinders": int(resp.get("cylinder_count", len(holes))),
             "face_count": int(resp.get("face_count", 0)),
             "holes": holes,
+            "message": msg,
+        }
+    # ---- op-face inventory (工序简图数据源，shift 35) ------------------------
+    if method == "nx_list_op_faces":
+        rows = []
+        for r in resp.get("rows") or []:
+            if isinstance(r, dict):
+                rows.append(
+                    {
+                        "body_id": str(r.get("body_id", "")),
+                        "face_index": int(r.get("face_index", 0)),
+                        "tag": int(r.get("tag", 0)),
+                        "op": str(r.get("op", "")),
+                    }
+                )
+        return {
+            "status": "success",
+            "count": int(resp.get("count", len(rows))),
+            "bodies_scanned": int(resp.get("bodies_scanned", 0)),
+            "unregistered": int(resp.get("unregistered", 0)),
+            "op_values": [str(v) for v in resp.get("op_values") or []],
+            "rows": rows,
             "message": msg,
         }
     # ---- selection reflux + face provenance (made_by) -----------------------

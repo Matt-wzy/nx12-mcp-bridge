@@ -69,6 +69,10 @@ from nx_mcp.contracts import (
     StatusResult,
     StockResult,
     TableResult,
+    OpFaceInfo,
+    OpFaceListResult,
+    OpImageRow,
+    OpImagesResult,
     WcsFrameResult,
 )
 from nx_mcp.workspace import Workspace, WorkspaceViolation
@@ -491,6 +495,20 @@ def _filter_dimension_rows(
     return kept
 
 
+def _op_sort_key(k: str) -> tuple[int, float, str]:
+    """Op-tag sort order shared by the sheet groupers and nx_export_op_images
+    (2026-11-18 shift 35, extracted from _group_dimension_rows): numeric ops
+    ascending (5 < 10 < 100), non-numeric tags after the numeric ones, empty
+    (untagged) last."""
+
+    if not k:
+        return (1, 0.0, "")  # untagged last
+    try:
+        return (0, float(k), k)  # numeric ops ascending
+    except ValueError:
+        return (0, float("inf"), k)  # non-numeric tags after numeric
+
+
 def _group_dimension_rows(
     rows: list[dict[str, Any]], group_by: str
 ) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -514,14 +532,6 @@ def _group_dimension_rows(
             groups[key] = []
             order.append(key)
         groups[key].append(r)
-
-    def _op_sort_key(k: str) -> tuple[int, float, str]:
-        if not k:
-            return (1, 0.0, "")  # untagged last
-        try:
-            return (0, float(k), k)  # numeric ops ascending
-        except ValueError:
-            return (0, float("inf"), k)  # non-numeric tags after numeric
 
     return [(k, groups[k]) for k in sorted(order, key=_op_sort_key)]
 
@@ -1043,6 +1053,66 @@ def _resolve_trim_tool(tool: str) -> str:
     return key
 
 
+# ---- 工序简图批量出图 (nx_export_op_images, 2026-11-18 shift 35) -----------
+
+# Loader nx_set_color per-call face cap ("too many faces ... cap is 256") -
+# the op-image painter chunks each body's face list so one big op group
+# cannot dead-end the batch.
+_OP_FACE_CHUNK = 256
+
+# Default paint order: red first (加工面), then the other saturated core
+# colors. WARNING probed by live 目检 (shift 35): NX's color table is NOT
+# the 1..7 RGB primaries - 1=White, 6=Yellow, 31=Cyan, 36=Green, 78=Orange,
+# 186=Red, 211=Blue (the bilingual alias table in this file records the
+# same) - a palette of small indices paints pale pastel tints that vanish
+# into a white background. Each response row echoes the read-back name, so
+# the choice stays auditable rather than trusted.
+_DEFAULT_OP_PALETTE = "186,36,211,6,31,78"
+
+
+def _parse_op_palette(palette: str) -> list[int]:
+    """Parse the nx_export_op_images palette: a comma list of NX color
+    indices 1..216. Raises MCPToolError (NX_BAD_TOOL_PARAMS envelope) before
+    any NX traffic so a typo cannot paint half the model."""
+    colors: list[int] = []
+    for tok in str(palette).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            v = int(tok)
+        except ValueError:
+            v = -1
+        if v < 1 or v > 216:
+            err = NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "palette entries must be NX color indices 1..216, got "
+                f"{tok!r} in palette {palette!r}",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+        colors.append(v)
+    if not colors:
+        err = NXToolError(
+            "NX_BAD_TOOL_PARAMS",
+            "palette must name at least one NX color index 1..216, got "
+            f"{palette!r}",
+        )
+        raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+    return colors
+
+
+def _chunk_ints(values: list[int], size: int) -> list[list[int]]:
+    return [values[i : i + size] for i in range(0, len(values), size)]
+
+
+def _bytes_from_export_message(message: str) -> int:
+    """Pull the byte count the loader's nx_export_image message carries
+    ("exported N bytes"); 0 when the wording ever changes (the row still
+    carries the path - the live check opens the file)."""
+    m = re.search(r"exported (\d+) bytes", message)
+    return int(m.group(1)) if m else 0
+
+
 def _resolve_plane(plane: str) -> str:
     """Normalize a plane argument to upper case and validate its shape.
 
@@ -1380,6 +1450,9 @@ CERTIFIED_TOOL_NAMES = {
     # 寻址 + 不破关联性，区别于 nx_set_dimension_value 的按值寻址+断联改值；
     # 复用 ApplyFitTolerance 双层字段，代码先验失败不动原尺寸）
     "nx_set_dimension_fit",
+    # ---- 工序简图批量出图 (2026-11-18 shift 35) ----------------------------
+    "nx_list_op_faces",
+    "nx_export_op_images",
     # NOTE: nx_create_sheet_border is implemented but NOT exposed. Commit() always
     # fails with "宽度必须大于零或小于水平或竖直区域大小..." (invalid zone width).
     # Likely cause: NXOpen.Diagramming is NX's *diagramming* (schematic) app, not
@@ -4259,6 +4332,258 @@ def create_certified_server(
                 json.dumps(error.as_dict(), ensure_ascii=False)
             ) from error
         return ExportResult(status="success", path=resolved, message=message)
+
+    @mcp.tool()
+    async def nx_list_op_faces(body_id: str | None = None) -> OpFaceListResult:
+        """List the model faces carrying a canonical "OP" attribute (工序面盘点).
+
+        The read-only inventory behind nx_export_op_images: every face tagged
+        with nx_set_attribute(name="OP", value=..., face_id="BODY_n:f<i>")
+        (shift 33) is reported as one row - body_id + face_index feed the
+        nx_set_color faces= route directly, and op is the same group key
+        nx_export_hole_table_csv group_by=op sorts the drill sheet by.
+        body_id restricts the scan to one registered body; without it every
+        registered body is scanned in BODY_<n> order. Unregistered solid
+        bodies cannot be painted by nx_set_color (registered-ids-only
+        discipline) - they are counted into unregistered with a hint to run
+        nx_list_bodies first. Alone it answers "which faces carry which
+        operation" for review; pair with nx_export_op_images for the
+        per-OP screenshots, and with nx_export_process_card for the card the
+        images staple to.
+        """
+        return OpFaceListResult(
+            **await call("nx_list_op_faces", {"body_id": str(body_id or "")})
+        )
+
+    @mcp.tool()
+    async def nx_export_op_images(
+        dir_path: str,
+        prefix: str = "op_",
+        ext: Literal["png", "jpg", "tif", "gif", "bmp"] = "png",
+        bg: Literal["white", "original"] = "white",
+        palette: str = _DEFAULT_OP_PALETTE,
+        body_id: str | None = None,
+    ) -> OpImagesResult:
+        """Export one 工序简图 (operation sketch) image per OP tag, faces highlighted.
+
+        Batch screenshot automation for the 工序卡: scans the model faces for
+        the canonical "OP" attribute (nx_set_attribute OP <n> face=...),
+        sorts the ops numerically (5 < 10 < 100, non-numeric tags after), and
+        for each op paints ALL its faces one palette color, captures the
+        fitted graphics window to <dir>/<prefix><op>.<ext>, then resets the
+        faces - the whole loop in one call instead of hand-driving
+        nx_set_color + nx_export_image per operation. Frame the view first
+        (nx_fit_view); one fit at the start covers every op (coloring does
+        not change extents). White background drops straight into the process
+        card next to the nx_export_process_card rows.
+
+        palette is a comma list of NX color indices 1..216, default
+        "186,36,211,6,31,78" (NX table: red, green, blue, yellow, cyan,
+        orange - the small indices are pale pastels that vanish into a
+        white background, live-目检 2026-11-18); ops beyond the palette
+        length cycle it. Each response row echoes the NX
+        color-table name read back from NX, so the color choice is auditable.
+        prefix must stay filename-safe (anything outside [A-Za-z0-9._-] is
+        replaced; an op value that sanitizes to nothing falls back to its
+        ordinal, and name collisions get _2/_3 suffixes) - CJK op values
+        therefore land on ordinal names, keep ops ASCII if the filename
+        should carry them.
+
+        The batch is all-or-nothing on failure: a mid-loop error (color
+        echo mismatch, export failure) stops the run, every still-colored
+        face is restored (best effort) and the NX_OP_IMAGE_FAILED envelope
+        names the failing op. Restoration is EXACT - the paint echoes carry
+        each face's original display color, and the tool repaints those
+        (faces with no usable original fall back to the body-inherit reset
+        route) with a per-face read-back; a restore that did not take is
+        itself an NX_OP_IMAGE_FAILED error, never a silent success (the
+        dirty palette would leak into the next screenshot). Faces per body
+        are chunked at 256 per nx_set_color call (the loader face cap).
+        body_id restricts the whole run to one registered body. No
+        OP-tagged faces at all -> NX_NO_OP_FACES with the stamping recipe
+        in the message.
+        """
+        resolved_dir = resolve_path(dir_path)
+        colors = _parse_op_palette(palette)
+        prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(prefix))
+
+        rows_resp = await call("nx_list_op_faces", {"body_id": str(body_id or "")})
+        rows = rows_resp.get("rows") or []
+        if not rows:
+            err = NXToolError(
+                "NX_NO_OP_FACES",
+                "no face carries a canonical OP attribute; stamp them with "
+                "nx_set_attribute(name='OP', value='10', face_id='BODY_1:f3') "
+                "(nx_list_holes rows carry face_index for hole walls), then "
+                "retry - nx_list_op_faces shows the current inventory",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+        groups: dict[str, dict[str, list[int]]] = {}
+        for r in rows:
+            op = str(r.get("op", ""))
+            bid = str(r.get("body_id", ""))
+            groups.setdefault(op, {}).setdefault(bid, []).append(
+                int(r.get("face_index", 0))
+            )
+        ops_sorted = sorted(groups, key=_op_sort_key)
+
+        used_names: set[str] = set()
+        images: list[OpImageRow] = []
+        # faces colored but not yet restored: (body_id, face_index) -> the
+        # original display color the paint echo read back
+        painted: dict[tuple[str, int], int] = {}
+        restore_failures: list[str] = []
+
+        async def _restore_painted() -> None:
+            # Exact-restore discipline: repaint every still-painted face to
+            # the color the paint echo carried as `before` (grouped by
+            # original color so a body-default majority restores in one
+            # call), verify per-face `after` read-back, and COLLECT failures
+            # - they surface as NX_OP_IMAGE_FAILED, never a silent success
+            # (a dirty palette would leak straight into the next screenshot).
+            by_color: dict[tuple[str, int], list[int]] = {}
+            inherit: list[tuple[str, int]] = []
+            while painted:
+                (bid, fi), orig = painted.popitem()
+                if orig > 0:
+                    by_color.setdefault((bid, orig), []).append(fi)
+                else:
+                    inherit.append((bid, fi))
+            for (bid, orig), faces in by_color.items():
+                for chunk in _chunk_ints(sorted(faces), _OP_FACE_CHUNK):
+                    csv = ",".join(str(f) for f in chunk)
+                    try:
+                        resp = await call(
+                            "nx_set_color",
+                            {"color": str(orig), "body_id": bid, "faces": csv},
+                        )
+                        afters = {
+                            int(t.get("index", -1)): int(t.get("after", -1))
+                            for t in resp.get("targets") or []
+                            if t.get("kind") == "face"
+                        }
+                        for f in chunk:
+                            if afters.get(f) != orig:
+                                restore_failures.append(
+                                    f"{bid}:f{f} want {orig} got {afters.get(f)}"
+                                )
+                    except Exception as exc:
+                        restore_failures.append(
+                            f"{bid} faces[{csv}] -> {orig}: {exc}"
+                        )
+            for bid, fi in inherit:
+                # no usable original color -> body-inherit reset route
+                try:
+                    resp = await call(
+                        "nx_set_color",
+                        {"color": "1", "body_id": bid, "face_index": fi,
+                         "reset": True},
+                    )
+                    t = next(
+                        (x for x in resp.get("targets") or []
+                         if x.get("kind") == "face"
+                         and int(x.get("index", -1)) == fi),
+                        None,
+                    )
+                    want = int(resp.get("color", -1))
+                    if t is None or int(t.get("after", -1)) != want:
+                        restore_failures.append(
+                            f"{bid}:f{fi} inherit-reset want {want} got {t}"
+                        )
+                except Exception as exc:
+                    restore_failures.append(f"{bid}:f{fi} inherit-reset: {exc}")
+
+        current_op = ""
+        try:
+            for ordinal, op in enumerate(ops_sorted, start=1):
+                current_op = op
+                color = colors[(ordinal - 1) % len(colors)]
+                bodies = groups[op]
+                color_name = ""
+                face_total = 0
+                for bid in bodies:
+                    faces = sorted(bodies[bid])
+                    face_total += len(faces)
+                    for chunk in _chunk_ints(faces, _OP_FACE_CHUNK):
+                        csv = ",".join(str(f) for f in chunk)
+                        resp = await call(
+                            "nx_set_color",
+                            {"color": str(color), "body_id": bid, "faces": csv},
+                        )
+                        color_name = (
+                            str(resp.get("color_name", "") or "") or color_name
+                        )
+                        for t in resp.get("targets") or []:
+                            if (
+                                isinstance(t, dict)
+                                and t.get("kind") == "face"
+                            ):
+                                painted[(bid, int(t.get("index", -1)))] = int(
+                                    t.get("before", 0)
+                                )
+                slug = re.sub(r"[^A-Za-z0-9._-]+", "_", op).strip("_")
+                if not slug:
+                    # CJK op value: the prefix already carries the "op_" cue,
+                    # the fallback is just the 1-based ordinal.
+                    slug = str(ordinal)
+                filename = f"{prefix}{slug}.{ext}"
+                n = 2
+                while filename in used_names:
+                    filename = f"{prefix}{slug}_{n}.{ext}"
+                    n += 1
+                used_names.add(filename)
+                path = os.path.join(resolved_dir, filename)
+                export = await call(
+                    "nx_export_image", {"path": path, "background": bg}
+                )
+                nbytes = _bytes_from_export_message(
+                    str(export.get("message", "") or "")
+                )
+                await _restore_painted()
+                images.append(
+                    OpImageRow(
+                        op=op,
+                        color=color,
+                        color_name=color_name,
+                        face_count=face_total,
+                        bodies=sorted(bodies),
+                        path=path,
+                        bytes=nbytes,
+                    )
+                )
+        except Exception as exc:
+            await _restore_painted()
+            detail = f"op '{current_op}' failed: {exc}"
+            if restore_failures:
+                detail += "; face restore failures: " + "; ".join(restore_failures)
+            err = NXToolError("NX_OP_IMAGE_FAILED", detail)
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+
+        if restore_failures:
+            # the images are on disk, but the palette is dirty - surface it
+            # instead of letting the next screenshot inherit the leftovers
+            err = NXToolError(
+                "NX_OP_IMAGE_FAILED",
+                f"{len(images)} image(s) exported but face restore did "
+                f"not fully take: " + "; ".join(restore_failures),
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+
+        total = len(images)
+        parts = "; ".join(
+            f"{img.op} -> {os.path.basename(img.path)}"
+            + f" (color {img.color} {img.color_name}, {img.face_count} face(s))"
+            for img in images
+        )
+        message = (
+            f"exported {total} op image(s) to {resolved_dir} "
+            f"(prefix={prefix}, ext={ext}, bg={bg})"
+            + (": " + parts if parts else "")
+        )
+        return OpImagesResult(
+            status="success", images=images, total=total, message=message
+        )
 
     @mcp.tool()
     async def nx_create_centerline(
