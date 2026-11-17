@@ -2894,6 +2894,161 @@ async def test_export_process_card_no_ops_mcp_envelope(tmp_path: Path):
     assert not (tmp_path / "card.xlsx").exists()
 
 
+# ---- 工序卡嵌入工序简图 (nx_export_process_card images=, shift 39) ----------
+
+def _tiny_png(rgb: tuple[int, int, int] = (255, 0, 0)) -> bytes:
+    """A valid 1x1 RGB PNG built with stdlib zlib - the writer embeds the
+    bytes verbatim, so the assertions compare against this exact payload."""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes([0]) + bytes(rgb))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+
+_CARD_ATTRS = {
+    "名称": "阶梯轴",
+    "图号": "JX-01",
+    "OP5_NAME": "备料",
+    "OP5_CONTENT": "下料 φ50×250",
+    "OP10_NAME": "车",
+    "OP10_CONTENT": "车两端面",
+    "OP10_MACHINE": "CA6140",
+}
+
+
+def _attr_bridge() -> "object":
+    class AttrBridge:
+        def __init__(self):
+            self.calls: list[tuple[str, dict]] = []
+
+        async def call(self, method: str, params: dict):
+            self.calls.append((method, params))
+            assert method == "nx_list_attributes"
+            return {"status": "success", "message": "found 7 attribute(s)",
+                    "attributes": dict(_CARD_ATTRS)}
+
+    return AttrBridge()
+
+
+@pytest.mark.asyncio
+async def test_export_process_card_xlsx_embedded_images(tmp_path: Path):
+    # images= embeds the op sketches into the card: a trailing 简图 column,
+    # the image bytes verbatim under xl/media, one oneCellAnchor per op row
+    # (0-based col 8, sheet rows 3/4), the anchor rows raised to sketch
+    # height, and the drawing/content-type plumbing all present.
+    p1 = tmp_path / "op_5.png"
+    p2 = tmp_path / "op_10.png"
+    png1, png2 = _tiny_png((255, 0, 0)), _tiny_png((0, 128, 0))
+    p1.write_bytes(png1)
+    p2.write_bytes(png2)
+
+    server = create_server(_attr_bridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_card",
+            {"path": "card.xlsx", "format": "xlsx",
+             "images": "5=%s,10=%s" % (p1, p2)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert "exported 2 operation(s)" in sc["message"]
+    assert "+2 embedded image(s)" in sc["message"]
+
+    out = tmp_path / "card.xlsx"
+    with zipfile.ZipFile(out) as zf:
+        names = zf.namelist()
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        drawing = zf.read("xl/drawings/drawing1.xml").decode("utf-8")
+        drels = zf.read("xl/drawings/_rels/drawing1.xml.rels").decode("utf-8")
+        srels = zf.read("xl/worksheets/_rels/sheet1.xml.rels").decode("utf-8")
+        ct = zf.read("[Content_Types].xml").decode("utf-8")
+        assert zf.read("xl/media/image1.png") == png1
+        assert zf.read("xl/media/image2.png") == png2
+
+    assert "xl/media/image1.png" in names and "xl/media/image2.png" in names
+    # trailing 简图 column on the header row, ops still numeric at A4/A5
+    assert "简图" in sheet
+    assert '<c r="A4" s="0"><v>5</v></c>' in sheet
+    assert '<c r="A5" s="0"><v>10</v></c>' in sheet
+    # both op rows carry the sketch height; the info/header rows do not
+    assert '<row r="4" ht="114" customHeight="1">' in sheet
+    assert '<row r="5" ht="114" customHeight="1">' in sheet
+    assert 'ht="114"' not in sheet.split('<row r="3"')[0]
+    # worksheet points at the drawing; anchors target col 8, sheet rows 3/4
+    assert '<drawing r:id="rId1"/>' in sheet
+    assert 'Target="../drawings/drawing1.xml"' in srels
+    assert 'Target="../media/image1.png"' in drels
+    assert 'Target="../media/image2.png"' in drels
+    assert drawing.count("<xdr:oneCellAnchor>") == 2
+    assert "<xdr:col>8</xdr:col>" in drawing
+    assert "<xdr:row>3</xdr:row>" in drawing and "<xdr:row>4</xdr:row>" \
+        in drawing
+    assert 'r:embed="rId1"' in drawing and 'r:embed="rId2"' in drawing
+    assert "/xl/drawings/drawing1.xml" in ct and 'Extension="png"' in ct
+
+
+@pytest.mark.asyncio
+async def test_export_process_card_images_bad_params(tmp_path: Path):
+    # format mismatch, missing file, tif extension, non-numeric key,
+    # duplicate key - all NX_BAD_TOOL_PARAMS before any NX traffic
+    p1 = tmp_path / "op_5.png"
+    p1.write_bytes(_tiny_png())
+
+    bridge = _attr_bridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        cases = [
+            {"format": "text", "images": "5=%s" % p1},
+            {"format": "csv", "images": "5=%s" % p1},
+            {"format": "xlsx", "images": "5=%s" % (tmp_path / "nope.png")},
+            {"format": "xlsx", "images": "5=%s" % (tmp_path / "op_5.tif")},
+            {"format": "xlsx", "images": "钻=%s" % p1},
+            {"format": "xlsx", "images": "5=%s,5=%s" % (p1, p1)},
+            {"format": "xlsx", "images": "5="},
+            {"format": "xlsx", "images": "=op_5.png"},
+        ]
+        for params in cases:
+            result = await client.call_tool(
+                "nx_export_process_card",
+                {"path": "card.xlsx", **params})
+            assert result.is_error is True, params
+            assert "NX_BAD_TOOL_PARAMS" in result.content[0].text, params
+    assert not (tmp_path / "card.xlsx").exists()
+    # zero traffic: the parameter gate runs before nx_list_attributes
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_export_process_card_images_unattached_warning(tmp_path: Path):
+    # an image keyed to an op with no card row is a named warning and is
+    # NOT embedded (no media part, no drawing) - export still succeeds
+    p1 = tmp_path / "op_99.png"
+    p1.write_bytes(_tiny_png())
+
+    server = create_server(_attr_bridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_card",
+            {"path": "card.xlsx", "format": "xlsx", "images": "99=%s" % p1})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert "image for op 99 not attached - no OP99 row on the card" \
+        in sc["message"]
+    assert "embedded image(s)" not in sc["message"]
+    with zipfile.ZipFile(tmp_path / "card.xlsx") as zf:
+        assert not [n for n in zf.namelist() if n.startswith("xl/media/")]
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "简图" not in sheet and "<drawing" not in sheet
+
+
 @pytest.mark.asyncio
 async def test_export_hole_table_xlsx_grouped(tmp_path: Path):
     # shift 33: op tags flow from nx_list_holes rows into the grouped xlsx

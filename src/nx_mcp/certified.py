@@ -8,6 +8,7 @@ import json
 import os
 import re
 import zipfile
+from pathlib import Path, PureWindowsPath
 from typing import Annotated, Any, Literal, Protocol
 
 from mcp.server.mcpserver import MCPServer
@@ -628,6 +629,17 @@ def _xlsx_col_ref(idx: int) -> str:
     return out
 
 
+# Image extent for xlsx-embedded sketches (shift 39): 6cm x 4cm in EMU
+# (1 cm = 360000 EMU), with the anchor row raised to 114 pt so the card
+# prints with the 简图 fully inside its operation row.
+_XLSX_IMG_CX = 2160000
+_XLSX_IMG_CY = 1440000
+_XLSX_IMG_ROW_PT = 114
+_XLSX_IMG_TYPES = {"png": "image/png", "jpg": "image/jpeg",
+                   "jpeg": "image/jpeg", "gif": "image/gif",
+                   "bmp": "image/bmp"}
+
+
 def _write_table_xlsx(
     path: str,
     sheet_name: str,
@@ -636,6 +648,8 @@ def _write_table_xlsx(
     widths: list[int],
     freeze_header: bool = True,
     bold_rows: set[int] | None = None,
+    images: dict[int, tuple[str, bytes]] | None = None,
+    image_col: int = -1,
 ) -> str:
     """Emit a one-worksheet .xlsx with the stdlib zipfile (2026-11-15 shift 32).
 
@@ -648,7 +662,14 @@ def _write_table_xlsx(
     value lists - numbers become numeric cells, everything else an inline
     string; a row whose index is in ``bold_rows`` is written with the bold
     style (and may carry fewer cells, e.g. just the section label in col A).
-    Returns the absolute path the workbook landed at.
+
+    ``images`` (shift 39, process-card 简图 embedding) maps a 0-based index
+    into ``rows`` to (media filename with extension, image bytes); each
+    image is stored under xl/media/ and anchored one-cell over
+    ``image_col`` (0-based) on its row, which is raised to
+    _XLSX_IMG_ROW_PT so the sketch prints inside the operation row. No
+    images -> no drawing parts, byte-identical output to the shift-32
+    writer. Returns the absolute path the workbook landed at.
     """
     from xml.sax.saxutils import escape
 
@@ -658,7 +679,9 @@ def _write_table_xlsx(
         os.makedirs(outdir, exist_ok=True)
 
     ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     bold_rows = bold_rows or set()
+    image_rows = set(images or {})
 
     sheet_rows: list[str] = [
         '<row r="1">'
@@ -670,6 +693,8 @@ def _write_table_xlsx(
     for i, vals in enumerate(rows):
         ref_row = i + 2
         bold = i in bold_rows
+        ht = (' ht="%d" customHeight="1"' % _XLSX_IMG_ROW_PT
+              if i in image_rows else "")
         xml_cells = []
         for c, v in enumerate(vals):
             ref = "%s%d" % (_xlsx_col_ref(c + 1), ref_row)
@@ -680,11 +705,13 @@ def _write_table_xlsx(
                 xml_cells.append(
                     '<c r="%s" t="inlineStr" s="%d"><is><t>%s</t></is></c>'
                     % (ref, 1 if bold else 0, escape(str(v))))
-        sheet_rows.append('<row r="%d">%s</row>' % (ref_row, "".join(xml_cells)))
+        sheet_rows.append('<row r="%d"%s>%s</row>'
+                          % (ref_row, ht, "".join(xml_cells)))
 
     # The title-row layouts (process card) carry the column headers inside
     # ``rows``, so the true sheet width is the widest row, not len(header).
-    max_cols = max([len(header)] + [len(r) for r in rows])
+    max_cols = max([len(header)] + [len(r) for r in rows]
+                   + ([image_col + 1] if images else []))
     last_ref = "%s%d" % (_xlsx_col_ref(max_cols), len(rows) + 1)
     cols_xml = "".join(
         '<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i, i, w)
@@ -698,11 +725,14 @@ def _write_table_xlsx(
     else:
         sheet_view = ('<sheetViews><sheetView workbookViewId="0"/>'
                       '</sheetViews>')
+    drawing_tag = '<drawing r:id="rId1"/>' if images else ""
+    ws_r_ns = (' xmlns:r="%s"' % r_ns) if images else ""
     sheet_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="%s"><dimension ref="A1:%s"/>%s<cols>%s</cols>'
-        '<sheetData>%s</sheetData></worksheet>'
-        % (ns, last_ref, sheet_view, cols_xml, "".join(sheet_rows)))
+        '<worksheet xmlns="%s"%s><dimension ref="A1:%s"/>%s<cols>%s</cols>'
+        '<sheetData>%s</sheetData>%s</worksheet>'
+        % (ns, ws_r_ns, last_ref, sheet_view, cols_xml, "".join(sheet_rows),
+           drawing_tag))
 
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -718,7 +748,15 @@ def _write_table_xlsx(
         'worksheet+xml"/>'
         '<Override PartName="/xl/styles.xml" ContentType="application/'
         'vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
-        '</Types>')
+        + ('<Override PartName="/xl/drawings/drawing1.xml" ContentType='
+           '"application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+           if images else "")
+        + "".join('<Default Extension="%s" ContentType="%s"/>'
+                  % (ext, _XLSX_IMG_TYPES[ext])
+                  for ext in sorted({(f.rsplit(".", 1)[-1].lower())
+                                     for f, _ in (images or {}).values()})
+                  if ext in _XLSX_IMG_TYPES)
+        + '</Types>')
     rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
@@ -753,6 +791,62 @@ def _write_table_xlsx(
         '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" '
         'applyFont="1"/></cellXfs></styleSheet>' % ns)
 
+    # Drawing parts exist only when images are embedded (shift 39): the
+    # worksheet gains a sheet-level rels pointing at drawing1, the drawing
+    # carries one oneCellAnchor per image over its operation row, and the
+    # picture fills reference the media parts through the drawing rels.
+    drawing_parts: list[tuple[str, str]] = []
+    if images:
+        anchors: list[str] = []
+        pic_rels: list[str] = []
+        for n, (row_i, (fname, _data)) in enumerate(
+                sorted(images.items()), start=1):
+            ext = fname.rsplit(".", 1)[-1].lower()
+            pic_rels.append(
+                '<Relationship Id="rId%d" Type="http://schemas.'
+                'openxmlformats.org/officeDocument/2006/relationships/'
+                'image" Target="../media/%s"/>' % (n, fname))
+            anchors.append(
+                '<xdr:oneCellAnchor><xdr:from>'
+                '<xdr:col>%d</xdr:col><xdr:colOff>50800</xdr:colOff>'
+                '<xdr:row>%d</xdr:row><xdr:rowOff>19050</xdr:rowOff>'
+                '</xdr:from><xdr:ext cx="%d" cy="%d"/>'
+                '<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="%d" name="%s"/>'
+                '<xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr>'
+                '</xdr:nvPicPr><xdr:blipFill>'
+                '<a:blip xmlns:r="%s" r:embed="rId%d"/>'
+                '<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>'
+                '<xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
+                '<a:ext cx="%d" cy="%d"/></a:xfrm>'
+                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>'
+                '</xdr:pic><xdr:clientData/></xdr:oneCellAnchor>'
+                % (image_col, row_i + 1, _XLSX_IMG_CX, _XLSX_IMG_CY, n,
+                   escape(fname), r_ns, n, _XLSX_IMG_CX, _XLSX_IMG_CY))
+        drawing_parts.append((
+            "xl/drawings/drawing1.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/'
+            'drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.'
+            'openxmlformats.org/drawingml/2006/main">%s</xdr:wsDr>'
+            % "".join(anchors)))
+        drawing_parts.append((
+            "xl/drawings/_rels/drawing1.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/'
+            'package/2006/relationships">%s</Relationships>'
+            % "".join(pic_rels)))
+        drawing_parts.append((
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/'
+            'package/2006/relationships"><Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            'relationships/drawing" Target="../drawings/drawing1.xml"/>'
+            '</Relationships>'))
+        for n, (row_i, (fname, data)) in enumerate(
+                sorted(images.items()), start=1):
+            drawing_parts.append(("xl/media/%s" % fname, data))
+
     with zipfile.ZipFile(out_abs, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", content_types)
         zf.writestr("_rels/.rels", rels)
@@ -760,6 +854,8 @@ def _write_table_xlsx(
         zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
         zf.writestr("xl/styles.xml", styles)
         zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        for part, data in drawing_parts:
+            zf.writestr(part, data)
     return out_abs
 
 
@@ -955,6 +1051,7 @@ def _write_process_card_xlsx(
     path: str,
     header: dict[str, str],
     ops: list[tuple[int, dict[str, str]]],
+    images: dict[int, tuple[str, bytes]] | None = None,
 ) -> str:
     """Write the process card as a real .xlsx via the shared OOXML writer.
 
@@ -962,28 +1059,56 @@ def _write_process_card_xlsx(
     row (same line the text card renders), then the CSV-identical column
     header and one row per operation. Shared layout with _write_table_xlsx;
     the column headers live inside ``rows`` here, hence bold_rows={0,1}.
+    ``images`` (shift 39) maps an op number to (media filename, bytes): a
+    trailing 简图 column is added and each image floats over its operation
+    row, the row raised to the sketch height - the card ships self-contained
+    instead of stapling the nx_export_op_images PNGs by hand.
     """
-    col_header = ["工序号"] + [_OP_FIELD_LABELS[f] for f in _OP_FIELDS_ORDER]
+    with_images = bool(images)
+    col_header = (["工序号"] + [_OP_FIELD_LABELS[f] for f in _OP_FIELDS_ORDER]
+                  + (["简图"] if with_images else []))
     out_rows: list[list[object]] = [
         [_process_card_info_line(header)],
         col_header,
     ]
-    out_rows.extend(_process_card_row_values(num, fields) for num, fields in ops)
+    for num, fields in ops:
+        vals = _process_card_row_values(num, fields)
+        if with_images:
+            vals = vals + [""]
+        out_rows.append(vals)
+    writer_images: dict[int, tuple[str, bytes]] | None = None
+    if with_images:
+        # ops live at out_rows index 2+i (0 = part-info, 1 = column header)
+        writer_images = {
+            2 + i: images[num]
+            for i, (num, _fields) in enumerate(ops)
+            if num in images
+        }
     return _write_table_xlsx(
         path,
         "工序卡",
         ["机械加工工艺卡片"],
         out_rows,
-        widths=[8, 14, 36, 12, 14, 16, 20, 10],
+        widths=[8, 14, 36, 12, 14, 16, 20, 10] + ([26] if with_images else []),
         freeze_header=False,
         bold_rows={0, 1},
+        images=writer_images,
+        # 简图 is the trailing column: 工序号 (0) + the field columns
+        image_col=len(_OP_FIELDS_ORDER) + 1 if with_images else -1,
     )
 
 
 def _write_process_card(
-    path: str, attributes: dict[str, str], fmt: str
+    path: str,
+    attributes: dict[str, str],
+    fmt: str,
+    images: dict[str, tuple[str, bytes]] | None = None,
 ) -> tuple[str, list[str]]:
-    """Write the process card as text, CSV or xlsx; return (message, warnings)."""
+    """Write the process card as text, CSV or xlsx; return (message, warnings).
+
+    ``images`` (shift 39) keys sketch images by op number string - a key
+    with no OP<n> row on the card is reported as a warning, never silently
+    dropped."""
     import re
 
     header = {
@@ -1012,6 +1137,19 @@ def _write_process_card(
     ]
     warnings.extend(missing)
 
+    writer_images: dict[int, tuple[str, bytes]] = {}
+    if images:
+        writer_images = {
+            num: images[str(num)]
+            for num, _fields in ops
+            if str(num) in images
+        }
+        attached_keys = {str(num) for num, _fields in ops}
+        warnings.extend(
+            "image for op %s not attached - no OP%s row on the card" % (k, k)
+            for k in sorted(set(images) - attached_keys)
+        )
+
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
     if outdir:
@@ -1025,11 +1163,14 @@ def _write_process_card(
             for num, fields in ops:
                 writer.writerow(_process_card_row_values(num, fields))
     elif fmt == "xlsx":
-        out_abs = _write_process_card_xlsx(out_abs, header, ops)
+        out_abs = _write_process_card_xlsx(out_abs, header, ops,
+                                           writer_images or None)
     else:
         with open(out_abs, "w", encoding="utf-8") as fh:
             fh.write(_render_process_card_text(header, ops))
     message = "exported %d operation(s) to %s (%s)" % (len(ops), out_abs, fmt)
+    if writer_images:
+        message += " +%d embedded image(s)" % len(writer_images)
     if warnings:
         message += "; " + "; ".join(warnings)
     return message, warnings
@@ -4349,6 +4490,7 @@ def create_certified_server(
     async def nx_export_process_card(
         path: str,
         format: Literal["text", "csv", "xlsx"] = "text",
+        images: str = "",
     ) -> ExportResult:
         """Export a structured process card (工序卡/工艺卡片) from part attributes.
 
@@ -4368,15 +4510,114 @@ def create_certified_server(
         (工序号 + the field columns), worksheet 工序卡. The path is normalized
         for xlsx - a .csv suffix is swapped to .xlsx, a missing suffix gets
         .xlsx appended, so the message's path is where the file actually went.
+
+        images= (shift 39, xlsx only) embeds the 工序简图 PNGs from
+        nx_export_op_images straight into the card: a comma list of
+        <op number>=<image path> pairs (exactly the paths the
+        nx_export_op_images rows echoed). The card grows a trailing 简图
+        column and each image floats over its operation row (row raised to
+        sketch height) - self-contained card, correct op-to-image pairing
+        even when the CJK op value degraded the PNG filename to an ordinal.
+        Keys must be the numeric OP numbers of the card rows; a key with no
+        OP<n> row is a named warning (image skipped, export continues).
+        png/jpg/jpeg/gif/bmp only (tif re-export as png), missing/empty
+        files and duplicate keys are NX_BAD_TOOL_PARAMS before any NX
+        traffic; images= with format!=xlsx is rejected. Byte-identical
+        output when images= is empty.
         """
         resolved = resolve_path(path)
         if format == "xlsx":
             resolved = _normalize_xlsx_path(resolved)
+        image_files: dict[str, tuple[str, bytes]] = {}
+        if images:
+            if format != "xlsx":
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    "images= embeds sketches into the .xlsx card only - "
+                    f"re-run with format='xlsx' (got format={format!r})",
+                )
+                raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+            for tok in str(images).split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                key, sep, val = tok.partition("=")
+                key = key.strip()
+                img_path = val.strip()
+                if not sep or not key or not img_path:
+                    err = NXToolError(
+                        "NX_BAD_TOOL_PARAMS",
+                        "images entries must be <op number>=<image path>, "
+                        f"got {tok!r} in images {images!r}",
+                    )
+                    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+                if not key.isdigit():
+                    err = NXToolError(
+                        "NX_BAD_TOOL_PARAMS",
+                        f"images key must be the numeric OP number of a card "
+                        f"row, got {key!r}",
+                    )
+                    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+                if key in image_files:
+                    err = NXToolError(
+                        "NX_BAD_TOOL_PARAMS",
+                        f"op {key} given twice in images {images!r} - one "
+                        "op one sketch, drop the duplicate entry",
+                    )
+                    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+                # nx_export_op_images echoes ABSOLUTE paths; resolve_path
+                # rejects absolutes outright (relative-only discipline), so
+                # the echoed form takes the ensure_inside containment check
+                # while workspace-relative entries keep the resolve_path join
+                requested = Path(img_path)
+                if (
+                    requested.is_absolute()
+                    or PureWindowsPath(img_path).anchor
+                ):
+                    try:
+                        img_resolved = str(workspace.ensure_inside(requested))
+                    except WorkspaceViolation as error:
+                        tool_error = NXToolError(
+                            "NX_PATH_OUTSIDE_WORKSPACE", str(error))
+                        raise MCPToolError(
+                            json.dumps(tool_error.as_dict(), ensure_ascii=False)
+                        ) from error
+                else:
+                    img_resolved = resolve_path(img_path)
+                ext = os.path.splitext(img_resolved)[1].lower().lstrip(".")
+                if ext not in _XLSX_IMG_TYPES:
+                    err = NXToolError(
+                        "NX_BAD_TOOL_PARAMS",
+                        f"embedded sketches must be png/jpg/jpeg/gif/bmp, "
+                        f"got {ext or '(no extension)'!r} ({img_resolved}) - "
+                        "re-export the op image with ext=png",
+                    )
+                    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+                if (
+                    not os.path.isfile(img_resolved)
+                    or os.path.getsize(img_resolved) <= 0
+                ):
+                    err = NXToolError(
+                        "NX_BAD_TOOL_PARAMS",
+                        f"op {key} sketch not found or empty: {img_resolved} "
+                        "(nx_export_op_images echoes the paths its rows "
+                        "landed at)",
+                    )
+                    raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False)) from err
+                with open(img_resolved, "rb") as fh:
+                    data = fh.read()
+                # media part name: normalized (jpeg -> jpg), occurrence-ordered
+                image_files[key] = (
+                    "image%d.%s" % (len(image_files) + 1,
+                                    "jpg" if ext == "jpeg" else ext),
+                    data,
+                )
         resp = await call("nx_list_attributes", {})
         attributes: dict[str, str] = resp.get("attributes") or {}
 
         def _write() -> str:
-            message, _ = _write_process_card(resolved, attributes, format)
+            message, _ = _write_process_card(
+                resolved, attributes, format, image_files or None)
             return message
 
         try:
