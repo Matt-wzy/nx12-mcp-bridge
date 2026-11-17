@@ -1411,6 +1411,9 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             )
         return {
             "status": "success",
+            # 36 班：body_id 缺省时 Loader 回显实际扫描体的注册 id
+            # （nx_mark_holes_op 用它构造 BODY_n:f<i> 地址）。
+            "body_id": str(resp.get("body_id", "")),
             "count": sum(1 for h in holes if h["kind"] == "hole"),
             "cylinders": int(resp.get("cylinder_count", len(holes))),
             "face_count": int(resp.get("face_count", 0)),

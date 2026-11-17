@@ -6500,6 +6500,23 @@ public static class NX_MCP_Loader
             }
             if (body == null) return ErrJson("no body with faces in work part");
         }
+        // Echo the body that was ACTUALLY scanned (shift 36): with no
+        // body_id argument the fallback above picks a body silently and the
+        // response used to carry the empty input back - the caller could not
+        // build BODY_n:f<i> face addresses from the rows (nx_mark_holes_op
+        // needs them). Resolve the registered id by tag first; an
+        // unregistered body falls back to its name so the caller can tell.
+        if (bidUsed.Length == 0)
+        {
+            foreach (KeyValuePair<string, Body> kv in _bodies)
+            {
+                if (kv.Value.Tag.Equals(body.Tag)) { bidUsed = kv.Key; break; }
+            }
+            if (bidUsed.Length == 0)
+            {
+                try { bidUsed = body.Name ?? ""; } catch { }
+            }
+        }
         NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
         Face[] faces = body.GetFaces();
         var rows = new StringBuilder();
@@ -6637,7 +6654,7 @@ public static class NX_MCP_Loader
         if (sk.Length > 0)
             msg += "; skipped non-cylinder by UF type: {" + sk.ToString() + "}";
         var sb = new StringBuilder();
-        sb.Append("{\"ok\":true,\"body_id\":\"").Append(Esc(parts.Length > 1 ? parts[1] : ""))
+        sb.Append("{\"ok\":true,\"body_id\":\"").Append(Esc(bidUsed))
           .Append("\",\"face_count\":").Append(faces.Length)
           .Append(",\"cylinder_count\":").Append(nCyl)
           .Append(",\"holes\":[").Append(rows.ToString()).Append("]")

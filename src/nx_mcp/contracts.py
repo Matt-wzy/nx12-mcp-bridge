@@ -24,6 +24,7 @@ __all__ = [
     "HoleListResult",
     "InterferenceResult",
     "MassPropertiesResult",
+    "MarkHolesOpResult",
     "MeasureAngleResult",
     "NXToolError",
     "ObjectKind",
@@ -177,10 +178,39 @@ class HoleListResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["success"] = "success"
+    # The body ACTUALLY scanned (shift 36): when nx_list_holes runs without
+    # body_id the loader falls back to the first solid body with faces and
+    # now echoes its registered BODY_n id back, so callers can build
+    # BODY_n:f<i> addresses from the rows (nx_mark_holes_op). Empty means an
+    # unregistered body was scanned (name fallback kept the echo truthful).
+    body_id: str = ""
     count: int = 0
     cylinders: int = 0
     face_count: int = 0
     holes: list[HoleInfo] = Field(default_factory=list)
+    message: str = ""
+
+
+class MarkHolesOpResult(BaseModel):
+    """Result of nx_mark_holes_op: the hole-wall OP batch stamp.
+
+    marked counts the hole walls the OP tag landed on; outside_band counts
+    scanned holes that the diameter band excluded (untouched); previously_
+    tagged counts rows that already carried an OP value before the stamp
+    (overwritten). dia_min_mm/dia_max_mm describe the marked rows only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    op: str = ""
+    body_id: str = ""
+    face_id: str = ""
+    marked: int = 0
+    total_holes: int = 0
+    outside_band: int = 0
+    previously_tagged: int = 0
+    dia_min_mm: float = 0.0
+    dia_max_mm: float = 0.0
     message: str = ""
 
 

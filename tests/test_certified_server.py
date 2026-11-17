@@ -3537,3 +3537,157 @@ async def test_export_op_images_body_filter_passthrough():
 
     method, params = bridge.calls[0]
     assert method == "nx_list_op_faces" and params["body_id"] == "BODY_2"
+
+
+# ---- 孔壁自动 OP 打标 (nx_mark_holes_op, shift 36) --------------------------
+
+_HOLE_ROWS = [
+    {"index": 0, "kind": "hole", "diameter": 8.0, "depth": 15.0,
+     "face_index": 3, "full_wall": True, "op": ""},
+    {"index": 1, "kind": "hole", "diameter": 8.0, "depth": 15.0,
+     "face_index": 4, "full_wall": True, "op": "10"},
+    {"index": 2, "kind": "hole", "diameter": 10.5, "depth": 12.0,
+     "face_index": 6, "full_wall": False, "op": ""},
+    {"index": 3, "kind": "boss", "diameter": 20.0, "depth": 30.0,
+     "face_index": 9, "full_wall": True, "op": ""},
+]
+
+
+class MarkHolesBridge:
+    """Scripted bridge: nx_list_holes scan + nx_set_attribute stamp echo."""
+
+    def __init__(self, holes: list[dict], body_id: str = "BODY_1"):
+        self.holes = holes
+        self.body_id = body_id
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, method: str, params: dict):
+        self.calls.append((method, params))
+        if method == "nx_list_holes":
+            return {"status": "success", "body_id": self.body_id,
+                    "count": sum(1 for h in self.holes if h["kind"] == "hole"),
+                    "holes": self.holes, "message": "scan"}
+        assert method == "nx_set_attribute"
+        return {"status": "success", "attribute": "OP",
+                "message": "set OP on batch"}
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_happy_path_band():
+    # dia band keeps the two 8.0 walls, drops the 10.5 hole; boss never
+    # counts; the stamp rides nx_set_attribute face= verbatim
+    bridge = MarkHolesBridge(_HOLE_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_mark_holes_op",
+            {"op": "20", "min_dia_mm": 7.5, "max_dia_mm": 8.5})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["marked"] == 2 and sc["outside_band"] == 1
+    assert sc["total_holes"] == 3  # boss row excluded from the scan tally
+    assert sc["previously_tagged"] == 1  # the op="10" row gets overwritten
+    assert sc["dia_min_mm"] == 8.0 and sc["dia_max_mm"] == 8.0
+    assert sc["body_id"] == "BODY_1"
+    assert "group_by='op'" in sc["message"]
+    assert bridge.calls[0][0] == "nx_list_holes" and bridge.calls[0][1] == {}
+    method, params = bridge.calls[1]
+    assert method == "nx_set_attribute"
+    assert params["name"] == "OP" and params["value"] == "20"
+    assert params["face_id"] == "BODY_1:f3,BODY_1:f4"
+    assert params["dimension_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_all_holes_no_band():
+    bridge = MarkHolesBridge(_HOLE_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_mark_holes_op", {"op": "30"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["marked"] == 3 and sc["outside_band"] == 0
+    _, params = bridge.calls[1]
+    assert params["face_id"] == "BODY_1:f3,BODY_1:f4,BODY_1:f6"
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_body_id_passthrough():
+    bridge = MarkHolesBridge(_HOLE_ROWS, body_id="BODY_2")
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        await client.call_tool(
+            "nx_mark_holes_op", {"op": "20", "body_id": "BODY_2"})
+
+    assert bridge.calls[0] == ("nx_list_holes", {"body_id": "BODY_2"})
+    _, params = bridge.calls[1]
+    # addresses come from the ECHO, not from the caller's guess
+    assert params["face_id"] == "BODY_2:f3,BODY_2:f4,BODY_2:f6"
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_no_target_zero_traffic():
+    # band excludes every hole -> NX_NO_HOLE_TARGET and NO write traffic
+    bridge = MarkHolesBridge(_HOLE_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_mark_holes_op", {"op": "40", "min_dia_mm": 50.0})
+
+    assert result.is_error is True
+    assert "NX_NO_HOLE_TARGET" in result.content[0].text
+    assert [m for m, _ in bridge.calls] == ["nx_list_holes"]
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_empty_scan_no_target():
+    bridge = MarkHolesBridge([])
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_mark_holes_op", {"op": "10"})
+
+    assert result.is_error is True
+    assert "NX_NO_HOLE_TARGET" in result.content[0].text
+    assert [m for m, _ in bridge.calls] == ["nx_list_holes"]
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_bad_params_zero_traffic():
+    bridge = MarkHolesBridge(_HOLE_ROWS)
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_mark_holes_op", {"op": ""})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result2 = await client.call_tool(
+            "nx_mark_holes_op", {"op": "20", "min_dia_mm": 9.0,
+                                 "max_dia_mm": 8.0})
+    assert result2.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result2.content[0].text
+    assert bridge.calls == []  # both rejected before any NX traffic
+
+
+@pytest.mark.asyncio
+async def test_mark_holes_op_unregistered_body_rejected():
+    # the echo is not a BODY_n id -> the faces cannot be addressed; refuse
+    # BEFORE the write (the C# face route would reject the batch anyway,
+    # but the tool says why instead of forwarding a resolve error)
+    bridge = MarkHolesBridge(_HOLE_ROWS, body_id="BLOCK(3)")
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_mark_holes_op", {"op": "20"})
+
+    assert result.is_error is True
+    assert "NX_BODY_NOT_REGISTERED" in result.content[0].text
+    assert [m for m, _ in bridge.calls] == ["nx_list_holes"]

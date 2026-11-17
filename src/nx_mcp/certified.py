@@ -46,6 +46,7 @@ from nx_mcp.contracts import (
     InterferenceResult,
     ListLayersResult,
     MapPointResult,
+    MarkHolesOpResult,
     MassPropertiesResult,
     MeasureAngleResult,
     NXToolError,
@@ -1453,6 +1454,9 @@ CERTIFIED_TOOL_NAMES = {
     # ---- 工序简图批量出图 (2026-11-18 shift 35) ----------------------------
     "nx_list_op_faces",
     "nx_export_op_images",
+    # 孔壁自动 OP 打标（36 班：工序简图打标从手工 face= 地址进化为一条
+    # 命令——扫孔→直径带过滤→复用 nx_set_attribute face 路由全有或全无）
+    "nx_mark_holes_op",
     # NOTE: nx_create_sheet_border is implemented but NOT exposed. Commit() always
     # fails with "宽度必须大于零或小于水平或竖直区域大小..." (invalid zone width).
     # Likely cause: NXOpen.Diagramming is NX's *diagramming* (schematic) app, not
@@ -3923,9 +3927,12 @@ def create_certified_server(
         containment probe at the axis mid-point. full_wall=False flags
         partial walls (cross-drilled or milled flats) - geometry is still
         exact, but verify those positions before use. body_id defaults to
-        the first solid body. Read-only companion of nx_export_hole_table_csv;
-        the drafting-side HoleTableBuilder route stays blocked (see
-        交接清单档案).
+        the first solid body, and the response body_id echoes the body
+        that was ACTUALLY scanned (registered BODY_n id, shift 36 - so the
+        rows' face_index converts to BODY_n:f<i> addresses without
+        guessing; nx_mark_holes_op rides this). Read-only companion of
+        nx_export_hole_table_csv; the drafting-side HoleTableBuilder route
+        stays blocked (see 交接清单档案).
         """
         params: dict[str, Any] = {}
         if body_id:
@@ -4583,6 +4590,144 @@ def create_certified_server(
         )
         return OpImagesResult(
             status="success", images=images, total=total, message=message
+        )
+
+    @mcp.tool()
+    async def nx_mark_holes_op(
+        op: str,
+        body_id: str = "",
+        min_dia_mm: float | None = None,
+        max_dia_mm: float | None = None,
+    ) -> MarkHolesOpResult:
+        """Stamp an OP operation tag on hole walls in one call (孔壁自动打标).
+
+        The batch shortcut the shift-35 候选 asked for: instead of hand-
+        building BODY_n:f<i> addresses from nx_list_holes rows into
+        nx_set_attribute face=, this scans the holes, filters them by
+        diameter band and stamps the canonical "OP" attribute on EVERY
+        matching hole wall - the same tag nx_export_hole_table_csv
+        group_by="op" sorts the drill sheet by and nx_list_op_faces /
+        nx_export_op_images paint the 工序简图 from. Typical per-process
+        routing: nx_mark_holes_op("20", dia_mm=6.7) for the M8 底孔 drill,
+        then nx_mark_holes_op("30", min_dia_mm=8, max_dia_mm=8.5) for the
+        reaming, then export the grouped sheet and the images.
+
+        The stamp rides the nx_set_attribute face route unchanged, so the
+        discipline is the same: every address resolves before anything is
+        applied, one undo mark covers the batch, and a per-face read-back
+        rolls everything back on a silent miss. kind="boss" walls are never
+        touched (drilling ops cut holes); the response reports them as
+        outside_band along with diameter-band rejects, and rows that
+        already carried an OP value are reported as previously_tagged (the
+        stamp overwrites them - re-routing a hole from OP10 to OP20 is
+        just re-running the tool with the new tag).
+
+        body_id scans one body; without it the loader falls back to the
+        first solid body with faces and ECHOES the body it actually
+        scanned (body_id in the response) - the face addresses are built
+        from that echo. min_dia_mm/max_dia_mm are inclusive bounds; give
+        both and min > max is refused. No matching hole wall at all ->
+        NX_NO_HOLE_TARGET and zero write traffic.
+        """
+        op_val = str(op or "").strip()
+        if not op_val:
+            err = NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "op tag must be a non-empty value, e.g. nx_mark_holes_op(op='20')",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        if (min_dia_mm is not None and max_dia_mm is not None
+                and min_dia_mm > max_dia_mm):
+            err = NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                f"min_dia_mm {min_dia_mm} > max_dia_mm {max_dia_mm}",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+
+        scan_params: dict[str, Any] = {}
+        if body_id:
+            scan_params["body_id"] = str(body_id)
+        scan = HoleListResult(**await call("nx_list_holes", scan_params))
+        holes = [h for h in scan.holes if h.kind == "hole"]
+        total = len(holes)
+
+        def _in_band(dia: float) -> bool:
+            if min_dia_mm is not None and dia < min_dia_mm:
+                return False
+            if max_dia_mm is not None and dia > max_dia_mm:
+                return False
+            return True
+
+        targets = [h for h in holes if _in_band(h.diameter)]
+        outside_band = total - len(targets)
+        if not targets:
+            band_txt = ""
+            if min_dia_mm is not None or max_dia_mm is not None:
+                band_txt = (f" within the dia band "
+                            f"[{min_dia_mm if min_dia_mm is not None else '-inf'}"
+                            f", {max_dia_mm if max_dia_mm is not None else 'inf'}] mm")
+            err = NXToolError(
+                "NX_NO_HOLE_TARGET",
+                f"no hole wall matches{band_txt} on the scanned body "
+                f"(scan found {total} hole(s), {outside_band} outside the "
+                "band); run nx_list_holes to see what the scan classified",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+
+        # The loader echoes the body it ACTUALLY scanned (shift 36) - the
+        # addresses must come from that echo, not from the caller's guess.
+        scanned_body = str(scan.body_id or "")
+        if not scanned_body.startswith("BODY_"):
+            err = NXToolError(
+                "NX_BODY_NOT_REGISTERED",
+                f"the scanned body '{scanned_body}' is not a registered "
+                "BODY_n id, so its faces cannot be addressed; run "
+                "nx_list_bodies and pass an explicit registered body_id",
+            )
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+
+        # One wall per hole row in one scan -> indices are unique already,
+        # but dedupe keeps the batch legal no matter what a future scan
+        # change does to the row order.
+        face_ids: list[str] = []
+        seen: set[int] = set()
+        for h in targets:
+            fi = int(h.face_index)
+            if fi in seen:
+                continue
+            seen.add(fi)
+            face_ids.append(f"{scanned_body}:f{fi}")
+        face_id_csv = ",".join(face_ids)
+        previously_tagged = sum(1 for h in targets if str(h.op or "").strip())
+
+        await call("nx_set_attribute", {
+            "name": "OP",
+            "value": op_val,
+            "dimension_id": "",
+            "face_id": face_id_csv,
+        })
+
+        dias = [h.diameter for h in targets]
+        message = (
+            f"stamped OP={op_val} on {len(face_ids)} hole wall(s) of "
+            f"{scanned_body} (dia {min(dias):g}-{max(dias):g} mm; "
+            f"{total} hole(s) scanned, {outside_band} outside the band "
+            f"untouched, {previously_tagged} previously tagged overwritten). "
+            "Review with nx_list_op_faces / nx_export_hole_table_csv "
+            "group_by='op', or screenshot with nx_export_op_images."
+        )
+        return MarkHolesOpResult(
+            status="success",
+            op=op_val,
+            body_id=scanned_body,
+            face_id=face_id_csv,
+            marked=len(face_ids),
+            total_holes=total,
+            outside_band=outside_band,
+            previously_tagged=previously_tagged,
+            dia_min_mm=min(dias),
+            dia_max_mm=max(dias),
+            message=message,
         )
 
     @mcp.tool()

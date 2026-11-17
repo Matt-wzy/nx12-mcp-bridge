@@ -821,6 +821,32 @@ def test_adapt_list_holes_counts_holes_only():
     # legacy/partial rows still map with defaults
     assert adapted["holes"][1]["axis_uf"] == []
     assert adapted["holes"][2]["err"] == "containment: boom"
+    # legacy fixture without the echo field still adapts (default "")
+    assert adapted["body_id"] == ""
+
+
+def test_adapt_list_holes_body_echo_passthrough():
+    # shift 36: the loader echoes the body it ACTUALLY scanned when no
+    # body_id was passed - nx_mark_holes_op builds its BODY_n:f<i>
+    # addresses from this echo
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_list_holes",
+        {},
+        {
+            "ok": True,
+            "body_id": "BODY_1",
+            "face_count": 2,
+            "cylinder_count": 1,
+            "holes": [
+                {"index": 0, "face_index": 2, "kind": "hole",
+                 "diameter": 8.0, "depth": 10.0, "full_wall": True},
+            ],
+            "result": "scan",
+        },
+    )
+    assert adapted["body_id"] == "BODY_1"
 
 
 def test_hole_csv_writes_rows_and_dia_summary(tmp_path):
