@@ -773,6 +773,10 @@ public static class NX_MCP_Loader
                 return CreateTableCmd(parts);
             case "nx_set_feature_suppressed":
                 return SetFeatureSuppressed(parts);
+            case "nx_delete_feature":
+                return DeleteFeatureCmd(parts);
+            case "nx_probe_feat_children":
+                return ProbeFeatChildren(parts);
             case "nx_check_interference":
                 return CheckInterference(parts);
             case "nx_save_part_as":
@@ -16170,6 +16174,235 @@ public static class NX_MCP_Loader
             ",\"suppressed_after\":" + (after ? "true" : "false") +
             ",\"suppressed_count\":" + suppressedCount +
             ",\"result\":\"" + Esc(res) + "\"}";
+    }
+
+    // nx_delete_feature <feature_spec> [cascade=1]  (2026-11-18 shift 40) —
+    // delete ONE feature from the work part (the AI self-repair loop: a wrong
+    // slot/chamfer must not need an nx_undo that rolls back unrelated work,
+    // and suppress only hides the geometry). Addressing mirrors
+    // nx_set_feature_suppressed: an int is the 1-based nx_list_features
+    // index; otherwise the feature JournalIdentifier / localized name
+    // (exact first, then unique case-insensitive substring, ambiguous ->
+    // explicit error). Deletion goes through the house route proven by
+    // nx_delete_annotation (Session.UpdateManager.AddObjectsToDeleteList -
+    // AddToDeleteList is deprecated in NX12.0.0 - + DoUpdate on a visible
+    // undo mark).
+    // LIVE FINDING (shift 40): a headless UpdateManager delete CASCADES
+    // through dependent features silently (the GUI asks "delete
+    // dependents?", the pipe route takes the default) - deleting the base
+    // extrude wiped every dependent boolean and the whole body. The default
+    // therefore REFUSES a feature that reports children (GetChildren) and
+    // names them; cascade=1 opts in, and the response echoes the actual
+    // before/after counts so a multi-feature cascade is visible.
+    // Verified by counting - a "successful" update that left the feature in
+    // the tree is the classic NX trap and is an explicit error, never a
+    // silent success.
+    private static string DeleteFeatureCmd(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_delete_feature <feature_spec> [cascade=1] "
+                + "(1-based nx_list_features index | feature name/JournalIdentifier)");
+        if (_session == null) _session = Session.GetSession();
+        string want = parts[1].Trim();
+        bool cascade = (parts.Length >= 3 && parts[2].Trim() == "cascade=1");
+        NXOpen.Features.Feature[] all = _part.Features.ToArray();
+        if (all.Length == 0) return ErrJson("no features in work part");
+        NXOpen.Features.Feature target = null;
+        int index = 0, hits = 0;
+        int asInt;
+        if (int.TryParse(want, out asInt))
+        {
+            if (asInt < 1 || asInt > all.Length)
+                return ErrJson("feature index out of range 1.." + all.Length +
+                    " (nx_list_features order)");
+            target = all[asInt - 1];
+            index = asInt;
+        }
+        else
+        {
+            for (int i = 0; i < all.Length; i++)
+            {
+                string jid = "", nm = "";
+                try { jid = all[i].JournalIdentifier; } catch { }
+                try { nm = all[i].GetFeatureName(); } catch { }
+                bool exact = (jid == want) || (nm == want);
+                bool sub = !exact &&
+                    ((jid.Length > 0 && jid.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                     (nm.Length > 0 && nm.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0));
+                if (exact) { target = all[i]; index = i + 1; hits = 1; break; }
+                if (sub) { hits++; if (target == null) { target = all[i]; index = i + 1; } }
+            }
+            if (target == null)
+                return ErrJson("feature not found: " + want + " (see nx_list_features)");
+            if (hits > 1)
+                return ErrJson("ambiguous feature name '" + want + "' matches " + hits +
+                    " features; pass the 1-based index from nx_list_features instead");
+        }
+        string fname = "";
+        try { fname = target.GetFeatureName(); } catch { }
+        string fjid = "";
+        try { fjid = target.JournalIdentifier; } catch { }
+        // Dependent-feature guard (live findings above): NX's headless delete
+        // cascades through dependent features without the GUI confirmation,
+        // and feature-tree GetChildren() does NOT carry the body-ownership
+        // chain (probe shift 40: base extrude reports children=[] and an
+        // empty reverse scan until a subtract lands on its body; the
+        // subtract's GetParents() then names the base extrude). The reliable
+        // direction is the REVERSE SCAN: any feature that lists the target
+        // among ITS GetParents() is a dependent and would be cascaded away.
+        var dependents = new List<string>();
+        foreach (NXOpen.Features.Feature f in all)
+        {
+            if (f.Tag == target.Tag) continue;
+            try
+            {
+                foreach (NXOpen.Features.Feature p in f.GetParents())
+                {
+                    if (p.Tag == target.Tag)
+                    {
+                        string dn = "";
+                        try { dn = f.GetFeatureName(); } catch { }
+                        dependents.Add(string.IsNullOrEmpty(dn) ? "?" : dn);
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+        if (!cascade && dependents.Count > 0)
+        {
+            return ErrJson("feature '" + fname + "' has " + dependents.Count +
+                " dependent feature(s): " + string.Join(", ", dependents) +
+                " - deleting it would cascade-remove them and their geometry;"
+                + " delete the children first, pass cascade=1 to accept the"
+                + " cascade, or suppress it with nx_set_feature_suppressed");
+        }
+        int beforeCount = all.Length;
+        NXOpen.Session.UndoMarkId mark =
+            _session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible, "MCP Delete Feature");
+        try
+        {
+            _session.UpdateManager.AddObjectsToDeleteList(
+                new NXOpen.TaggedObject[] { target });
+            _session.UpdateManager.DoUpdate(mark);
+        }
+        catch (Exception ex)
+        {
+            return ErrJson("delete feature '" + fname + "' failed: " + ex.Message +
+                " (NX refused the update; the feature may be referenced by"
+                + " another one - delete the children first, or suppress it"
+                + " with nx_set_feature_suppressed)");
+        }
+        int afterCount = 0;
+        try { afterCount = _part.Features.ToArray().Length; } catch { }
+        if (afterCount >= beforeCount)
+            return ErrJson("delete feature '" + fname + "' did not take: feature count "
+                + beforeCount + " -> " + afterCount + " (update failed or was refused)");
+        int removed = beforeCount - afterCount;
+        string res = "feature[" + index + "] '" + fname + "' deleted; features "
+            + beforeCount + " -> " + afterCount
+            + (removed > 1 ? (" (cascade removed " + removed + ")") : "");
+        return "{\"ok\":true,\"feature_index\":" + index +
+            ",\"feature_name\":\"" + Esc(fname) + "\"" +
+            ",\"feature_jid\":\"" + Esc(fjid) + "\"" +
+            ",\"features_before\":" + beforeCount +
+            ",\"features_after\":" + afterCount +
+            ",\"cascade\":" + (removed > 1 ? "true" : "false") +
+            ",\"result\":\"" + Esc(res) + "\"}";
+    }
+
+    // nx_probe_feat_children <feature_spec>  (2026-11-18 shift 40, retained
+    // unexposed) — dependency-graph probe: echoes GetParents()/GetChildren()
+    // names both ways for one feature, plus the reverse scan (which other
+    // features list this one in THEIR GetParents()). Purpose: pin which
+    // direction actually carries the body-ownership chain that makes the
+    // headless delete cascade (the GUI asks, the pipe does not). Feeds the
+    // nx_delete_feature dependent-feature guard.
+    private static string QJoin(List<string> xs)
+    {
+        var sb2 = new StringBuilder();
+        for (int i = 0; i < xs.Count; i++)
+        {
+            if (i > 0) sb2.Append(',');
+            sb2.Append('"').Append(Esc(xs[i])).Append('"');
+        }
+        return sb2.ToString();
+    }
+
+    private static string ProbeFeatChildren(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_probe_feat_children <feature_spec>");
+        string want = parts[1].Trim();
+        NXOpen.Features.Feature[] all = _part.Features.ToArray();
+        NXOpen.Features.Feature target = null;
+        int asInt;
+        if (int.TryParse(want, out asInt) && asInt >= 1 && asInt <= all.Length)
+            target = all[asInt - 1];
+        else
+        {
+            for (int i = 0; i < all.Length; i++)
+            {
+                string nm = "";
+                try { nm = all[i].GetFeatureName(); } catch { }
+                if (nm == want || nm.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0)
+                { target = all[i]; break; }
+            }
+        }
+        if (target == null) return ErrJson("feature not found: " + want);
+        string fname = "";
+        try { fname = target.GetFeatureName(); } catch { }
+        var parents = new List<string>();
+        try
+        {
+            foreach (NXOpen.Features.Feature p in target.GetParents())
+            {
+                string n = "";
+                try { n = p.GetFeatureName(); } catch { }
+                parents.Add(string.IsNullOrEmpty(n) ? "?" : n);
+            }
+        }
+        catch (Exception e) { parents.Add("<GetParents threw: " + e.Message + ">"); }
+        var children = new List<string>();
+        try
+        {
+            foreach (NXOpen.Features.Feature c in target.GetChildren())
+            {
+                string n = "";
+                try { n = c.GetFeatureName(); } catch { }
+                children.Add(string.IsNullOrEmpty(n) ? "?" : n);
+            }
+        }
+        catch (Exception e) { children.Add("<GetChildren threw: " + e.Message + ">"); }
+        // reverse scan: features that list the target among their parents
+        var reverse = new List<string>();
+        foreach (NXOpen.Features.Feature f in all)
+        {
+            if (f.Tag == target.Tag) continue;
+            try
+            {
+                foreach (NXOpen.Features.Feature p in f.GetParents())
+                {
+                    if (p.Tag == target.Tag)
+                    {
+                        string n = "";
+                        try { n = f.GetFeatureName(); } catch { }
+                        reverse.Add(string.IsNullOrEmpty(n) ? "?" : n);
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+        var sb = new StringBuilder();
+        sb.Append("{\"ok\":true,\"feature_name\":\"").Append(Esc(fname)).Append('"')
+          .Append(",\"parents\":[").Append(QJoin(parents)).Append(']')
+          .Append(",\"children\":[").Append(QJoin(children)).Append(']')
+          .Append(",\"reverse_parents\":[").Append(QJoin(reverse)).Append(']')
+          .Append(",\"total\":").Append(all.Length).Append('}');
+        return sb.ToString();
     }
 
     // nx_check_interference [asm=1] [c1=<ids>] [c2=<ids>] [zone=<mm>] [keep_set=1]

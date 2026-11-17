@@ -379,6 +379,15 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             str(params.get("feature", "") or ""),
             1 if params.get("suppress") else 0,
         )
+    # ---- feature deletion (AI 自修复循环: 删错特征重做，不动无关工作) --------
+    if method == "nx_delete_feature":
+        # Loader 语法: nx_delete_feature <feature_spec> [cascade=1]
+        # <feature> 同抑制：1 基 nx_list_features 索引，或特征名/JournalIdentifier；
+        # cascade=1 显式接受对依赖特征的级联删除（headless 默认级联，40 班实测）
+        tokens = ["nx_delete_feature", str(params.get("feature", "") or "")]
+        if params.get("cascade"):
+            tokens.append("cascade=1")
+        return " ".join(tokens)
     # ---- interference / clearance check (装配干涉/间隙检查) ------------------
     if method == "nx_check_interference":
         # Loader 语法: nx_check_interference [asm=1] [c1=<ids>] [c2=<ids>]
@@ -2114,6 +2123,17 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "suppressed_before": bool(resp.get("suppressed_before", False)),
             "suppressed_after": bool(resp.get("suppressed_after", False)),
             "suppressed_count": int(resp.get("suppressed_count", 0) or 0),
+            "message": msg,
+        }
+    if method == "nx_delete_feature":
+        return {
+            "status": "success",
+            "feature_index": int(resp.get("feature_index", 0) or 0),
+            "feature_name": str(resp.get("feature_name", "")),
+            "feature_jid": str(resp.get("feature_jid", "")),
+            "features_before": int(resp.get("features_before", 0) or 0),
+            "features_after": int(resp.get("features_after", 0) or 0),
+            "cascade": bool(resp.get("cascade", False)),
             "message": msg,
         }
     if method == "nx_check_interference":

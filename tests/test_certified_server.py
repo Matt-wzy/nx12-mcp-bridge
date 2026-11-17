@@ -486,6 +486,105 @@ async def test_set_feature_suppressed_roundtrip():
 
 
 @pytest.mark.asyncio
+async def test_delete_feature_roundtrip():
+    bridge = RecordingBridge(
+        {
+            "status": "success",
+            "feature_index": 4,
+            "feature_name": "倒斜角(1)",
+            "feature_jid": "CHAMFER(1)::8",
+            "features_before": 5,
+            "features_after": 4,
+            "cascade": False,
+            "message": "feature[4] '倒斜角(1)' deleted; features 5 -> 4",
+        }
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_delete_feature", {"feature": "倒斜角"}
+        )
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_delete_feature"
+    assert params == {"feature": "倒斜角", "cascade": False}
+    content = result.structured_content
+    assert content["feature_name"] == "倒斜角(1)"
+    assert content["feature_jid"] == "CHAMFER(1)::8"
+    assert content["features_before"] == 5
+    assert content["features_after"] == 4
+    assert content["cascade"] is False
+
+
+@pytest.mark.asyncio
+async def test_delete_feature_cascade_optin_passthrough():
+    # cascade=True flows to the loader as the cascade=1 tail token and the
+    # multi-feature cascade echoes back as cascade=True
+    bridge = RecordingBridge(
+        {
+            "status": "success",
+            "feature_index": 3,
+            "feature_name": "拉伸(1)",
+            "feature_jid": "EXTRUDE(1)",
+            "features_before": 8,
+            "features_after": 6,
+            "cascade": True,
+            "message": "feature[3] '拉伸(1)' deleted; features 8 -> 6"
+                       " (cascade removed 2)",
+        }
+    )
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_delete_feature", {"feature": "1", "cascade": True})
+
+    assert result.is_error is False
+    assert bridge.calls[0] == ("nx_delete_feature",
+                               {"feature": "1", "cascade": True})
+    content = result.structured_content
+    assert content["cascade"] is True
+    assert content["features_before"] == 8
+    assert content["features_after"] == 6
+
+
+@pytest.mark.asyncio
+async def test_delete_feature_rejected_envelope():
+    # the loader-side failure (ambiguous spec, child guard, update refused)
+    # surfaces as the standard NX_LOADER_ERROR JSON envelope
+    class RejectBridge:
+        def __init__(self):
+            self.calls: list[tuple[str, dict]] = []
+
+        async def call(self, method: str, params: dict):
+            self.calls.append((method, params))
+            raise NXToolError(
+                "NX_LOADER_ERROR",
+                "feature '拉伸(1)' has 2 dependent feature(s): 拉伸(3), "
+                "拉伸(4) - deleting it would cascade-remove them and their "
+                "geometry; delete the children first, pass cascade=1 to "
+                "accept the cascade, or suppress it with "
+                "nx_set_feature_suppressed",
+            )
+
+    bridge = RejectBridge()
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_delete_feature", {"feature": "1"})
+
+    assert result.is_error is True
+    assert "NX_LOADER_ERROR" in result.content[0].text
+    assert "dependent feature(s)" in result.content[0].text
+    assert "cascade=1" in result.content[0].text
+    assert bridge.calls[0] == ("nx_delete_feature",
+                               {"feature": "1", "cascade": False})
+
+
+@pytest.mark.asyncio
 async def test_check_interference_roundtrip():
     bridge = RecordingBridge(
         {

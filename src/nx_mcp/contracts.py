@@ -1101,6 +1101,30 @@ class FeatureSuppressResult(BaseModel):
     message: str = ""
 
 
+class FeatureDeleteResult(BaseModel):
+    """Result of nx_delete_feature: one feature removed from the work part.
+
+    features_before/after verify the delete by counting - an update that
+    did not take never reaches this model (the loader turns it into an
+    explicit error). A feature that reports dependent children is REFUSED
+    by default (live 2026-11-18: the headless NX delete cascades through
+    children silently and can wipe the whole body) - the error names them;
+    cascade=True opts in, and a multi-feature cascade echoes
+    cascade=True with the real before/after counts. feature_jid lets the
+    caller re-address sibling features after the list shifts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    feature_index: int = 0
+    feature_name: str = ""
+    feature_jid: str = ""
+    features_before: int = 0
+    features_after: int = 0
+    cascade: bool = False
+    message: str = ""
+
+
 class InterferenceResult(BaseModel):
     """Result of nx_check_interference: per-pair interference report.
 

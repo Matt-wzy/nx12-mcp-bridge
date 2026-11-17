@@ -40,6 +40,7 @@ from nx_mcp.contracts import (
     ExportResult,
     ExtrudeResult,
     FaceProvenanceResult,
+    FeatureDeleteResult,
     FeatureSuppressResult,
     HoleListResult,
     ConstraintListResult,
@@ -1585,6 +1586,9 @@ CERTIFIED_TOOL_NAMES = {
     # 特征抑制/取消抑制（工序模型核心操作：抑制后道工序特征得中间工序件；
     # Feature.Suppress()/Unsuppress()，状态回读+计数验证，无效果显式报错）
     "nx_set_feature_suppressed",
+    # 删除单个特征（AI 建模自修复：建错删除重做，不动无关工作；
+    # UpdateManager.AddObjectsToDeleteList + DoUpdate，计数验证不静默）
+    "nx_delete_feature",
     # 装配干涉/间隙检查（Assemblies.ClearanceAnalysisBuilder 路线，
     # Analysis > Assembly Clearance；bodies/组件/双集合三模式 + zone 软干涉）
     "nx_check_interference",
@@ -3356,6 +3360,40 @@ def create_certified_server(
             **await call(
                 "nx_set_feature_suppressed",
                 {"feature": feature, "suppress": suppress},
+            )
+        )
+
+    @mcp.tool()
+    async def nx_delete_feature(
+        feature: str, cascade: bool = False
+    ) -> FeatureDeleteResult:
+        """Delete one feature from the work part (AI self-repair: 删错特征重做).
+
+        The modeling counterpart of nx_undo: undo rolls back a visible mark
+        (often everything since the last checkpoint), delete removes exactly
+        ONE feature and lets the rest of the build stand. ``feature`` is a
+        1-based index in the nx_list_features order, or a feature name /
+        JournalIdentifier (exact match first, then unique case-insensitive
+        substring; ambiguous names are rejected). Deletion goes through the
+        Session.UpdateManager (AddObjectsToDeleteList + DoUpdate) - the same
+        route as nx_delete_annotation.
+
+        LIVE 2026-11-18: a headless NX delete CASCADES through dependent
+        features silently (the GUI asks "delete dependents?", the pipe route
+        takes the default) - deleting the base extrude wiped every dependent
+        boolean and the whole body. So a feature that reports children is
+        REFUSED by default with the children named: delete the children
+        first, pass cascade=True to explicitly accept the cascade (a
+        multi-feature cascade echoes cascade=True plus the real
+        features_before/after so the damage is visible), or
+        nx_set_feature_suppressed to hide geometry without deleting.
+        Verified by counting - a delete that leaves the feature in the tree
+        is an error, never a silent success.
+        """
+        return FeatureDeleteResult(
+            **await call(
+                "nx_delete_feature",
+                {"feature": feature, "cascade": cascade},
             )
         )
 
