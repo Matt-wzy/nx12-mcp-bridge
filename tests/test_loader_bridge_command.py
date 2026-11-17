@@ -843,10 +843,68 @@ def test_hole_csv_writes_rows_and_dia_summary(tmp_path):
     assert "partial wall" in msg
     text = open(out, encoding="utf-8-sig").read()
     lines = text.strip().splitlines()
-    assert lines[0] == "hole_no,dia_mm,x_mm,y_mm,z_mm,depth_mm,face_index"
-    assert lines[1].startswith("1,8.0,30.0,30.0,10.0,20.0,2")
-    assert lines[2].startswith("2,8.0,70.0,30.0,10.0,20.0,4")
-    assert lines[3].startswith("3,10.0,50.0,50.0,5.0,10.0,7")
+    # 33 班：op 列在 depth_mm 与 face_index 之间（无标签 = 空）
+    assert lines[0] == "hole_no,dia_mm,x_mm,y_mm,z_mm,depth_mm,op,face_index"
+    assert lines[1].startswith("1,8.0,30.0,30.0,10.0,20.0,,2")
+    assert lines[2].startswith("2,8.0,70.0,30.0,10.0,20.0,,4")
+    assert lines[3].startswith("3,10.0,50.0,50.0,5.0,10.0,,7")
+
+
+def test_hole_csv_group_by_op_reorders_and_renumbers(tmp_path):
+    # 33 班：group_by=op 平表重排（tagged 数字升序、未标注殿后）+ 组内重编号
+    from nx_mcp.certified import _write_hole_csv
+
+    out = str(tmp_path / "holes.csv")
+    msg = _write_hole_csv(
+        out,
+        [
+            {"diameter": 8.0, "x": 30.0, "y": 30.0, "z": 10.0, "depth": 20.0,
+             "face_index": 2, "full_wall": True},           # untagged
+            {"diameter": 8.0, "x": 70.0, "y": 30.0, "z": 10.0, "depth": 20.0,
+             "face_index": 4, "full_wall": True, "op": "20"},
+            {"diameter": 10.0, "x": 50.0, "y": 50.0, "z": 5.0, "depth": 10.0,
+             "face_index": 7, "full_wall": False, "op": "10"},
+        ],
+        group_by="op",
+    )
+    assert "grouped by op: 2 tagged in 2 group(s)" in msg
+    text = open(out, encoding="utf-8-sig").read()
+    lines = text.strip().splitlines()
+    assert lines[0] == "hole_no,dia_mm,x_mm,y_mm,z_mm,depth_mm,op,face_index"
+    # op10 row first (renumbered 1), op20 second, untagged last
+    assert lines[1] == "1,10.0,50.0,50.0,5.0,10.0,10,7"
+    assert lines[2] == "2,8.0,70.0,30.0,10.0,20.0,20,4"
+    assert lines[3] == "3,8.0,30.0,30.0,10.0,20.0,,2"
+
+
+def test_hole_xlsx_group_by_op_sections(tmp_path):
+    # 33 班：xlsx group_by=op 出分节钻工卡（每工序一条加粗节标题）
+    import zipfile
+
+    from nx_mcp.certified import _write_hole_xlsx
+
+    out = str(tmp_path / "holes.xlsx")
+    msg = _write_hole_xlsx(
+        out,
+        [
+            {"diameter": 8.0, "x": 30.0, "y": 30.0, "z": 10.0, "depth": 20.0,
+             "face_index": 2, "full_wall": True},
+            {"diameter": 8.0, "x": 70.0, "y": 30.0, "z": 10.0, "depth": 20.0,
+             "face_index": 4, "full_wall": True, "op": "10"},
+        ],
+        group_by="op",
+    )
+    assert "1 tagged in 1 group(s)" in msg
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "孔表" in wb
+    assert "op=10 - 1 hole(s)" in sheet
+    assert "op=unassigned - 1 hole(s)" in sheet
+    assert "frozen" not in sheet  # sectioned layout scrolls free
+    # hole_no renumbers inside each group: op10 hole is A3, untagged is A5
+    assert '<c r="A3" s="0"><v>1</v></c>' in sheet
+    assert '<c r="A5" s="0"><v>1</v></c>' in sheet
 
 
 # ---- selection reflux + face provenance (made_by) ---------------------------
@@ -1116,6 +1174,90 @@ def test_process_card_no_ops_errors(tmp_path):
     with pytest.raises(NXToolError) as exc:
         _write_process_card(str(tmp_path / "x.txt"), {"名称": "轴"}, "text")
     assert "NX_NO_PROCESS_OPS" in json.dumps(exc.value.as_dict(), ensure_ascii=False)
+
+
+def test_process_card_xlsx_layout(tmp_path):
+    """fmt=xlsx: printable card layout, CSV-identical columns, warnings kept."""
+    import zipfile
+
+    from nx_mcp.certified import _write_process_card
+
+    out = str(tmp_path / "card.xlsx")
+    attributes = {
+        "名称": "阶梯轴",
+        "OP10_NAME": "车",
+        "OP10_CONTENT": "车两端面",
+        "OP10_MACHINE": "CA6140",
+        "OP20_设备": "X52K",  # no name/content -> missing-field warnings
+    }
+    message, warnings = _write_process_card(out, attributes, "xlsx")
+    assert "exported 2 operation(s)" in message and "(xlsx)" in message
+    assert any("OP20 missing 工序名称" in w for w in warnings)
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "工序卡" in wb
+    assert "零件名称: 阶梯轴" in sheet  # bold info row (text-card parity)
+    assert sheet.count("工序名称") == 1  # column header written once
+    # OP10 is the first data row: row 4 (title / info / column header above)
+    assert '<c r="A4" s="0"><v>10</v></c>' in sheet
+
+
+def test_set_attribute_wire_face_route():
+    # 33 班：face_id 追加 face=<addr>（最后 token；BODY_n:f<i> 逗号批量）
+    assert _command(
+        "nx_set_attribute", {"name": "OP", "value": "20",
+                             "face_id": "BODY_1:f3"}) == \
+        "nx_set_attribute OP 20 face=BODY_1:f3"
+    assert _command(
+        "nx_set_attribute", {"name": "OP", "value": "20",
+                             "face_id": "BODY_1:f3,BODY_1:f5"}) == \
+        "nx_set_attribute OP 20 face=BODY_1:f3,BODY_1:f5"
+    # 零件级回归（无 dim/face 目标不变）
+    assert _command("nx_set_attribute", {"name": "名称", "value": "阶梯轴"}) == \
+        "nx_set_attribute 名称 阶梯轴"
+
+
+def test_set_attribute_wire_face_dim_exclusive():
+    # dim= 与 face= 同时给出在 wire 层就显式报错——Loader 只认最后 token，
+    # 静默丢一个会打错对象；NXToolError 才能走到 certified 的 JSON 信封
+    import pytest
+
+    from nx_mcp.runtime import NXToolError
+
+    with pytest.raises(NXToolError) as exc:
+        _command("nx_set_attribute", {"name": "OP", "value": "20",
+                                      "dimension_id": "dim:0",
+                                      "face_id": "BODY_1:f3"})
+    assert "mutually exclusive" in str(exc.value)
+
+
+def test_adapt_list_holes_carries_op():
+    # 33 班：孔壁行带 op（face 属性读回）；旧 wire 无 op 字段时缺省 ""
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_list_holes",
+        {},
+        {"ok": True, "body_id": "BODY_1", "face_count": 4, "cylinder_count": 2,
+         "result": "cylindrical faces=2 on 4 face(s)",
+         "holes": [
+             {"index": 0, "face_index": 3, "tag": 11, "kind": "hole",
+              "uf_type": 16, "diameter": 8.0, "radius": 4.0, "depth": 15.0,
+              "x": 10.0, "y": 20.0, "z": 5.0, "area": 376.99,
+              "sweep_rad": 6.28, "full_wall": True, "containment": 2,
+              "axis_uf": [0, 0, 1], "point_uf": [10, 20, 0], "err": "",
+              "op": "20"},
+             {"index": 1, "face_index": 5, "tag": 12, "kind": "hole",
+              "uf_type": 20, "diameter": 10.0, "radius": 5.0, "depth": 12.0,
+              "x": 30.0, "y": 20.0, "z": 5.0, "area": 376.99,
+              "sweep_rad": 6.28, "full_wall": True, "containment": 2,
+              "axis_uf": [0, 0, 1], "point_uf": [30, 20, 0], "err": ""},
+         ]},
+    )
+    assert adapted["holes"][0]["op"] == "20"
+    assert adapted["holes"][1]["op"] == ""
+    assert adapted["count"] == 2
 
 
 def test_stock_wire_format_minimal_box():

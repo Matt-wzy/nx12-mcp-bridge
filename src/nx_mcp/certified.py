@@ -285,15 +285,17 @@ def _write_bom_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
 
 
 _HOLE_HEADER = ["hole_no", "dia_mm", "x_mm", "y_mm", "z_mm", "depth_mm",
-                "face_index"]
-_HOLE_WIDTHS = [8, 9, 10, 10, 10, 10, 11]
+                "op", "face_index"]
+_HOLE_WIDTHS = [8, 9, 10, 10, 10, 10, 8, 11]
 
 
 def _hole_row_values(i: int, h: dict[str, Any]) -> list[object]:
     """Flatten one nx_list_holes row into the hole-table column values.
 
     z is the wall mid-height (a blind hole reads z = start + depth/2);
-    shared by the CSV and xlsx writers so both stay column-identical.
+    op is the operation tag stamped on the wall face with
+    nx_set_attribute OP <n> face=... (2026-11-17 shift 33); shared by the
+    CSV and xlsx writers so both stay column-identical.
     """
     return [
         i,
@@ -302,6 +304,7 @@ def _hole_row_values(i: int, h: dict[str, Any]) -> list[object]:
         round(float(h.get("y", 0.0)), 3),
         round(float(h.get("z", 0.0)), 3),
         round(float(h.get("depth", 0.0)), 3),
+        str(h.get("op", "") or ""),
         int(h.get("face_index", 0)),
     ]
 
@@ -324,14 +327,36 @@ def _hole_summary(rows: list[dict[str, Any]]) -> str:
     return message
 
 
-def _write_hole_csv(path: str, rows: list[dict[str, Any]]) -> str:
+def _hole_group_message(rows: list[dict[str, Any]], group_by: str) -> str:
+    """The group_by=op tail for the hole-table messages (dimension-sheet
+    wording mirrored for the drill sheet)."""
+    if group_by != "op":
+        return ""
+    n_op = sum(1 for r in rows if r.get("op"))
+    groups = _group_dimension_rows(rows, "op")
+    msg = "; grouped by op: %d tagged in %d group(s)" % (
+        n_op, len(groups) - (1 if n_op < len(rows) else 0))
+    if n_op == 0:
+        msg += (" (no hole carries an op attribute yet - tag with "
+                "nx_set_attribute OP <n> face=BODY_n:f<i>; all rows under "
+                "unassigned)")
+    return msg
+
+
+def _write_hole_csv(path: str, rows: list[dict[str, Any]],
+                    group_by: str = "") -> str:
     """Write hole rows (nx_list_holes kind=hole) as a CSV hole table.
 
     utf-8-sig so Excel opens it correctly; one row per hole instance with
     the model-space axis position and the area-derived depth. The message
     carries the per-diameter totals a process sheet needs (e.g. d8x4 d10x1)
     and a warning count for partial walls (cross-drilled / milled).
+    ``group_by="op"`` (2026-11-17 shift 33) reorders the rows by the
+    operation tag - the CSV stays one flat filterable table, the op column
+    carries the group and hole_no renumbers inside it.
     """
+    if group_by == "op":
+        rows = [r for _, grp in _group_dimension_rows(rows, "op") for r in grp]
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
     if outdir:
@@ -343,22 +368,43 @@ def _write_hole_csv(path: str, rows: list[dict[str, Any]]) -> str:
             writer.writerow(_hole_row_values(i, h))
     message = "exported %d hole(s) to %s; %s" % (
         len(rows), out_abs, _hole_summary(rows))
+    message += _hole_group_message(rows, group_by)
     return message
 
 
-def _write_hole_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+def _write_hole_xlsx(path: str, rows: list[dict[str, Any]],
+                     group_by: str = "") -> str:
     """Write the hole table as a real .xlsx via the shared writer (shift 32).
 
     One flat frozen-header sheet 孔表 - same columns as the CSV; the drill
-    operator reads coordinates straight off the spreadsheet.
+    operator reads coordinates straight off the spreadsheet. With
+    ``group_by="op"`` (shift 33) one bold section row per operation group
+    instead - the per-op drilling card, unassigned holes last.
     """
-    out_abs = _write_table_xlsx(
-        path, "孔表", _HOLE_HEADER,
-        [_hole_row_values(i, h) for i, h in enumerate(rows, start=1)],
-        widths=_HOLE_WIDTHS,
-    )
-    return "exported %d hole(s) to %s (xlsx); %s" % (
+    if group_by == "op":
+        out_rows: list[list[object]] = []
+        bold_rows: set[int] = set()
+        for key, grp in _group_dimension_rows(rows, "op"):
+            label = "op=%s - %d hole(s)" % (key if key else "unassigned",
+                                            len(grp))
+            bold_rows.add(len(out_rows))
+            out_rows.append([label])
+            out_rows.extend(
+                _hole_row_values(i, h) for i, h in enumerate(grp, start=1))
+        out_abs = _write_table_xlsx(
+            path, "孔表", _HOLE_HEADER, out_rows,
+            widths=_HOLE_WIDTHS, freeze_header=False, bold_rows=bold_rows,
+        )
+    else:
+        out_abs = _write_table_xlsx(
+            path, "孔表", _HOLE_HEADER,
+            [_hole_row_values(i, h) for i, h in enumerate(rows, start=1)],
+            widths=_HOLE_WIDTHS,
+        )
+    message = "exported %d hole(s) to %s (xlsx); %s" % (
         len(rows), out_abs, _hole_summary(rows))
+    message += _hole_group_message(rows, group_by)
+    return message
 
 
 def _parse_dimension_item(item: str) -> dict[str, Any] | None:
@@ -613,7 +659,10 @@ def _write_table_xlsx(
                     % (ref, 1 if bold else 0, escape(str(v))))
         sheet_rows.append('<row r="%d">%s</row>' % (ref_row, "".join(xml_cells)))
 
-    last_ref = "%s%d" % (_xlsx_col_ref(len(header)), len(rows) + 1)
+    # The title-row layouts (process card) carry the column headers inside
+    # ``rows``, so the true sheet width is the widest row, not len(header).
+    max_cols = max([len(header)] + [len(r) for r in rows])
+    last_ref = "%s%d" % (_xlsx_col_ref(max_cols), len(rows) + 1)
     cols_xml = "".join(
         '<col min="%d" max="%d" width="%d" customWidth="1"/>' % (i, i, w)
         for i, w in enumerate(widths, start=1))
@@ -847,12 +896,7 @@ def _render_process_card_text(
     header: dict[str, str], ops: list[tuple[int, dict[str, str]]]
 ) -> str:
     lines = ["机械加工工艺卡片", "=" * 36]
-    pairs = [
-        "%s: %s" % (_HEADER_LABELS[k], header[k])
-        for k in ("name", "drawing_no", "material", "scale")
-        if header.get(k)
-    ]
-    lines.append(" | ".join(pairs) if pairs else "(零件头信息未设)")
+    lines.append(_process_card_info_line(header))
     lines.append("-" * 36)
     for num, fields in ops:
         title = fields.get("name") or fields.get("title") or ("工序 %d" % num)
@@ -867,10 +911,56 @@ def _render_process_card_text(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _process_card_info_line(header: dict[str, str]) -> str:
+    """The part-level title line (零件名称/图号/材料/比例), text + xlsx shared."""
+    pairs = [
+        "%s: %s" % (_HEADER_LABELS[k], header[k])
+        for k in ("name", "drawing_no", "material", "scale")
+        if header.get(k)
+    ]
+    return " | ".join(pairs) if pairs else "(零件头信息未设)"
+
+
+def _process_card_row_values(num: int, fields: dict[str, str]) -> list[object]:
+    """Flatten one operation into the process-card column values (工序号 +
+    the field columns); shared by the CSV and xlsx writers so both stay
+    column-identical."""
+    return [num] + [fields.get(f, "") for f in _OP_FIELDS_ORDER]
+
+
+def _write_process_card_xlsx(
+    path: str,
+    header: dict[str, str],
+    ops: list[tuple[int, dict[str, str]]],
+) -> str:
+    """Write the process card as a real .xlsx via the shared OOXML writer.
+
+    A printable card, not just the op table: bold title row, bold part-info
+    row (same line the text card renders), then the CSV-identical column
+    header and one row per operation. Shared layout with _write_table_xlsx;
+    the column headers live inside ``rows`` here, hence bold_rows={0,1}.
+    """
+    col_header = ["工序号"] + [_OP_FIELD_LABELS[f] for f in _OP_FIELDS_ORDER]
+    out_rows: list[list[object]] = [
+        [_process_card_info_line(header)],
+        col_header,
+    ]
+    out_rows.extend(_process_card_row_values(num, fields) for num, fields in ops)
+    return _write_table_xlsx(
+        path,
+        "工序卡",
+        ["机械加工工艺卡片"],
+        out_rows,
+        widths=[8, 14, 36, 12, 14, 16, 20, 10],
+        freeze_header=False,
+        bold_rows={0, 1},
+    )
+
+
 def _write_process_card(
     path: str, attributes: dict[str, str], fmt: str
 ) -> tuple[str, list[str]]:
-    """Write the process card as text or CSV; return (message, warnings)."""
+    """Write the process card as text, CSV or xlsx; return (message, warnings)."""
     import re
 
     header = {
@@ -910,9 +1000,9 @@ def _write_process_card(
                 ["工序号"] + [_OP_FIELD_LABELS[f] for f in _OP_FIELDS_ORDER]
             )
             for num, fields in ops:
-                writer.writerow(
-                    [num] + [fields.get(f, "") for f in _OP_FIELDS_ORDER]
-                )
+                writer.writerow(_process_card_row_values(num, fields))
+    elif fmt == "xlsx":
+        out_abs = _write_process_card_xlsx(out_abs, header, ops)
     else:
         with open(out_abs, "w", encoding="utf-8") as fh:
             fh.write(_render_process_card_text(header, ops))
@@ -2593,8 +2683,9 @@ def create_certified_server(
         name: str,
         value: str,
         dimension_id: str = "",
+        face_id: str = "",
     ) -> OperationResult:
-        """Set a string attribute on the part - or on drawing dimensions.
+        """Set a string attribute on the part, a drawing dimension, or a face.
 
         This is how a title block gets its CONTENT: title-block cells usually
         reference part attributes. Typical names: 名称 / 图号 / 材料 / 设计 /
@@ -2612,12 +2703,23 @@ def create_certified_server(
         compare rolls everything back on a silent miss. Use the title "OP"
         with a plain number value (10 / 20 / 30) - that is the tag the
         grouped export reads.
+
+        Face route (2026-11-17 shift 33): pass face_id to stamp the attribute
+        on model FACES - the same OP tag for holes
+        (nx_export_hole_table_csv group_by=op sorts the drill sheet by it:
+        nx_set_attribute("OP", "20", face_id="BODY_1:f3,BODY_1:f5")) and the
+        夹持面/加工面 labeling next to nx_set_color. Addresses are
+        BODY_n:f<i> (0-based nx_list_faces order; nx_list_holes rows carry
+        face_index), comma-separated for a batch, same all-or-nothing +
+        undo + read-back discipline as the dimension route. dimension_id and
+        face_id are mutually exclusive (one target per call).
         """
         return OperationResult(
             **await call("nx_set_attribute", {
                 "name": name,
                 "value": value,
                 "dimension_id": str(dimension_id or "").strip(),
+                "face_id": str(face_id or "").strip(),
             })
         )
 
@@ -3761,19 +3863,31 @@ def create_certified_server(
     async def nx_export_hole_table_csv(
         path: str,
         body_id: str = "",
+        group_by: Literal["", "op"] = "",
         fmt: Literal["csv", "xlsx"] = "csv",
     ) -> ExportResult:
         """Export the model's hole table (孔表) as CSV or Excel for process
         sheets.
 
         Runs nx_list_holes, keeps the kind=hole rows and writes
-        hole_no,dia_mm,x_mm,y_mm,z_mm,depth_mm,face_index into the workspace
-        file ``path`` (UTF-8 BOM for the CSV, so Excel opens it correctly).
-        z is the wall mid-height, so a blind hole reads z = hole start +
-        depth/2. The message summarizes per-diameter totals (e.g. d8x4
-        d10x1) and counts partial-wall rows that need manual verification.
-        Errors out when no hole wall exists - run nx_list_holes first to see
-        what the scan classified (bosses are excluded).
+        hole_no,dia_mm,x_mm,y_mm,z_mm,depth_mm,op,face_index into the
+        workspace file ``path`` (UTF-8 BOM for the CSV, so Excel opens it
+        correctly). z is the wall mid-height, so a blind hole reads z = hole
+        start + depth/2. The message summarizes per-diameter totals (e.g.
+        d8x4 d10x1) and counts partial-wall rows that need manual
+        verification. Errors out when no hole wall exists - run
+        nx_list_holes first to see what the scan classified (bosses are
+        excluded).
+
+        Operation grouping (2026-11-17 shift 33): tag the hole walls with
+        nx_set_attribute OP <n> face=BODY_n:f<i> (addresses from
+        nx_list_holes face_index; all-or-nothing batch), then group_by="op"
+        sorts the sheet by that tag - the CSV stays one flat filterable
+        table with the op column filled, the xlsx gets one bold section row
+        per 工序 (tagged ops ascending, untagged rows last under
+        unassigned, hole_no renumbered inside each group). Exporting with
+        group_by="op" before any hole is tagged still works - every row
+        lands in the unassigned section and the message says so.
 
         fmt="xlsx" (2026-11-15 shift 32) writes a real .xlsx via the shared
         stdlib-zipfile writer: bold frozen header, sized columns, worksheet
@@ -3799,7 +3913,7 @@ def create_certified_server(
                 )
             )
         writer = _write_hole_xlsx if fmt == "xlsx" else _write_hole_csv
-        message = await asyncio.to_thread(writer, resolved, rows)
+        message = await asyncio.to_thread(writer, resolved, rows, group_by)
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
@@ -4104,7 +4218,7 @@ def create_certified_server(
     @mcp.tool()
     async def nx_export_process_card(
         path: str,
-        format: Literal["text", "csv"] = "text",
+        format: Literal["text", "csv", "xlsx"] = "text",
     ) -> ExportResult:
         """Export a structured process card (工序卡/工艺卡片) from part attributes.
 
@@ -4117,8 +4231,17 @@ def create_certified_server(
         Ops sort numerically (OP5 < OP10 < OP100). format=text writes a
         readable card, csv writes a UTF-8-BOM table for Excel. The message
         lists typos (unknown fields) and ops missing name/content/machine.
+
+        format="xlsx" (2026-11-17 shift 33) writes a real .xlsx via the shared
+        stdlib-zipfile writer (no spreadsheet dependency): a printable card -
+        bold title row, bold part-info line, then the CSV-identical columns
+        (工序号 + the field columns), worksheet 工序卡. The path is normalized
+        for xlsx - a .csv suffix is swapped to .xlsx, a missing suffix gets
+        .xlsx appended, so the message's path is where the file actually went.
         """
         resolved = resolve_path(path)
+        if format == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
         resp = await call("nx_list_attributes", {})
         attributes: dict[str, str] = resp.get("attributes") or {}
 
@@ -4126,7 +4249,15 @@ def create_certified_server(
             message, _ = _write_process_card(resolved, attributes, format)
             return message
 
-        message = await asyncio.to_thread(_write)
+        try:
+            message = await asyncio.to_thread(_write)
+        except NXToolError as error:
+            # Same envelope as the other exporters - a bare NXToolError from
+            # the worker thread would surface as a generic tool error and
+            # lose the NX_NO_PROCESS_OPS code the caller matches on.
+            raise MCPToolError(
+                json.dumps(error.as_dict(), ensure_ascii=False)
+            ) from error
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()

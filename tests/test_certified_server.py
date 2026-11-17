@@ -2824,6 +2824,116 @@ async def test_export_bom_csv_xlsx(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_export_process_card_xlsx(tmp_path: Path):
+    class AttrBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_attributes"
+            return {
+                "status": "success",
+                "message": "found 9 attribute(s)",
+                "attributes": {
+                    "名称": "阶梯轴",
+                    "图号": "JX-01",
+                    "材料": "45钢",
+                    "OP5_NAME": "备料",
+                    "OP5_CONTENT": "下料 φ50×250",
+                    "OP10_NAME": "车",
+                    "OP10_CONTENT": "车两端面",
+                    "OP10_MACHINE": "CA6140",
+                    "OP10_装夹": "三爪卡盘",
+                },
+            }
+
+    server = create_server(AttrBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_card", {"path": "card.csv", "format": "xlsx"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["path"].endswith("card.xlsx")  # .csv swapped, message truthful
+    assert "exported 2 operation(s)" in sc["message"]
+    assert "(xlsx)" in sc["message"]
+    out = tmp_path / "card.xlsx"
+    assert out.exists()
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "工序卡" in wb
+    # printable card: bold title + bold part-info line + bold column header
+    assert "机械加工工艺卡片" in sheet
+    assert "零件名称: 阶梯轴 | 图号: JX-01 | 材料: 45钢" in sheet
+    assert "工序号" in sheet and "单件工时" in sheet
+    assert "备料" in sheet and "三爪卡盘" in sheet  # Chinese field key reads back
+    # ops sort numerically: OP5 is the first data row (row 4 = after the three
+    # bold layout rows), and 工序号 is a numeric cell
+    assert '<c r="A4" s="0"><v>5</v></c>' in sheet
+    assert '<c r="A5" s="0"><v>10</v></c>' in sheet
+
+
+@pytest.mark.asyncio
+async def test_export_process_card_no_ops_mcp_envelope(tmp_path: Path):
+    # the NX_NO_PROCESS_OPS code must survive to the MCP error text (the
+    # worker-thread NXToolError is converted to the same JSON envelope the
+    # other exporters raise) - live 2026-11-17 caught the generic wrapper
+    class AttrBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_attributes"
+            return {"status": "success", "message": "found 1 attribute(s)",
+                    "attributes": {"名称": "轴"}}
+
+    server = create_server(AttrBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_card", {"path": "card", "format": "xlsx"})
+
+    assert result.is_error is True
+    assert "NX_NO_PROCESS_OPS" in result.content[0].text
+    assert not (tmp_path / "card.xlsx").exists()
+
+
+@pytest.mark.asyncio
+async def test_export_hole_table_xlsx_grouped(tmp_path: Path):
+    # shift 33: op tags flow from nx_list_holes rows into the grouped xlsx
+    class HoleBridge:
+        async def call(self, method: str, params: dict):
+            assert method == "nx_list_holes"
+            return {"status": "success", "message": "found 3", "holes": [
+                {"kind": "hole", "diameter": 8.0, "x": 10.0, "y": 20.0,
+                 "z": 5.0, "depth": 15.0, "face_index": 3, "full_wall": True,
+                 "op": "20"},
+                {"kind": "hole", "diameter": 8.0, "x": 30.0, "y": 20.0,
+                 "z": 5.0, "depth": 15.0, "face_index": 4, "full_wall": True,
+                 "op": "10"},
+                {"kind": "hole", "diameter": 10.5, "x": 50.0, "y": 20.0,
+                 "z": 5.0, "depth": 12.0, "face_index": 6,
+                 "full_wall": False},
+            ]}
+
+    server = create_server(HoleBridge(), Workspace(tmp_path))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_hole_table_csv",
+            {"path": "holes.csv", "group_by": "op", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    msg = result.structured_content["message"]
+    assert "2 tagged in 2 group(s)" in msg
+    out = tmp_path / "holes.xlsx"
+    with zipfile.ZipFile(out) as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    # one bold section row per op group, unassigned last (holes renumbered
+    # inside their group)
+    assert "op=10 - 1 hole(s)" in sheet
+    assert "op=20 - 1 hole(s)" in sheet
+    assert "op=unassigned - 1 hole(s)" in sheet
+    assert "frozen" not in sheet
+
+
+@pytest.mark.asyncio
 async def test_export_hole_table_csv_xlsx(tmp_path: Path):
     class HoleBridge:
         async def call(self, method: str, params: dict):

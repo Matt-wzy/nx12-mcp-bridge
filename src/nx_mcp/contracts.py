@@ -155,6 +155,10 @@ class HoleInfo(BaseModel):
     diameter: float
     radius: float = 0.0
     depth: float = 0.0
+    # Operation tag stamped on the hole wall with
+    # nx_set_attribute OP <n> face=BODY_n:f<i> (2026-11-17 shift 33);
+    # nx_export_hole_table_csv group_by=op sorts the drill sheet by it.
+    op: str = ""
     x: float = 0.0
     y: float = 0.0
     z: float = 0.0

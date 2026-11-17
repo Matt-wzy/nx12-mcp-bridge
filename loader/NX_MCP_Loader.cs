@@ -3389,7 +3389,7 @@ public static class NX_MCP_Loader
         }
     }
 
-    // nx_set_attribute <name> <value...> [dim=<addr>]
+    // nx_set_attribute <name> <value...> [dim=<addr>|face=<addr>]
     // Title-block cells normally display PART ATTRIBUTES, so filling a title block
     // means setting attributes. Value may contain spaces (tokens are re-joined).
     // dim=<addr> (shift 31, 2026-11-15): stamp the attribute on DRAWING
@@ -3402,10 +3402,16 @@ public static class NX_MCP_Loader
     // behaviour. All-or-nothing: every address resolves before anything is
     // applied, one undo mark covers the batch, and a read-back compare per
     // dimension rolls everything back on a silent miss.
+    // face=<addr> (shift 33, 2026-11-17): same stamping on MODEL FACES -
+    // the OP tag the hole-table export groups by (nx_export_hole_table_csv
+    // group_by=op, faces carry the hole walls' face_index) plus the
+    // 夹持面/加工面 labeling next to nx_set_color. Address BODY_n:f<i>
+    // (0-based nx_list_faces order, comma-separated batch, same
+    // all-or-nothing + undo + read-back discipline).
     private static string SetAttributeCmd(string[] parts)
     {
         if (parts.Length < 3)
-            return ErrJson("usage: nx_set_attribute <name> <value...> [dim=<addr>]  (dim= must be the LAST argument; addr = dim:<row> from nx_list_dimensions (0-based) | dim:<a>-<b> inclusive range | dimension name, comma-separated for a batch - all-or-nothing)");
+            return ErrJson("usage: nx_set_attribute <name> <value...> [dim=<addr>|face=<addr>]  (the target token must be LAST; dim addr = dim:<row> from nx_list_dimensions (0-based) | dim:<a>-<b> inclusive range | dimension name; face addr = BODY_n:f<i> from nx_list_faces, comma-separated for a batch - all-or-nothing)");
         try
         {
             _session = Session.GetSession();
@@ -3415,6 +3421,7 @@ public static class NX_MCP_Loader
             // The batch target is only recognized as the LAST token: a value
             // like "length dim=5" would otherwise be silently split.
             string dimToken = "";
+            string faceToken = "";
             int valueEnd = parts.Length;
             string last = parts[parts.Length - 1];
             if (last.StartsWith("dim=", StringComparison.OrdinalIgnoreCase)
@@ -3423,8 +3430,14 @@ public static class NX_MCP_Loader
                 dimToken = last.Substring(4).Trim();
                 valueEnd = parts.Length - 1;
             }
+            else if (last.StartsWith("face=", StringComparison.OrdinalIgnoreCase)
+                && last.Length > 5)
+            {
+                faceToken = last.Substring(5).Trim();
+                valueEnd = parts.Length - 1;
+            }
             if (valueEnd < 3)
-                return ErrJson("no value: nx_set_attribute <name> <value...> [dim=<addr>] (the attribute value is missing)");
+                return ErrJson("no value: nx_set_attribute <name> <value...> [dim=<addr>|face=<addr>] (the attribute value is missing)");
             var sb = new StringBuilder();
             for (int i = 2; i < valueEnd; i++)
             {
@@ -3433,11 +3446,87 @@ public static class NX_MCP_Loader
             }
             string value = sb.ToString().Trim();
 
-            if (dimToken.Length == 0)
+            if (dimToken.Length == 0 && faceToken.Length == 0)
             {
                 // Second arg is the array INDEX, not the type: -1 means "not an array".
                 _part.SetUserAttribute(name, -1, value, NXOpen.Update.Option.Now);
                 return OkJson("attribute", name, "set " + name + " = " + value);
+            }
+
+            if (faceToken.Length > 0)
+            {
+                // Face route (shift 33): stamp the attribute on model FACES -
+                // the OP tag nx_export_hole_table_csv group_by=op sorts the
+                // drill sheet by, and the 夹持面/加工面 labeling next to
+                // nx_set_color. Same all-or-nothing discipline as the
+                // dimension route: resolve the whole batch first (one bad
+                // address refuses everything), one undo mark, per-face
+                // read-back rolls the batch back on a silent miss.
+                var faceTargets = new List<NXOpen.Face>();
+                var faceAddrs = new List<string>();
+                try
+                {
+                    foreach (string a in faceToken.Split(','))
+                    {
+                        string addr = a.Trim();
+                        if (addr.Length == 0)
+                            throw new Exception("empty face address in '" + faceToken + "'");
+                        faceTargets.Add(ResolveFaceForAttr(addr));
+                        faceAddrs.Add(addr);
+                    }
+                }
+                catch (Exception er)
+                {
+                    return ErrJson("batch resolve failed: " + er.Message);
+                }
+                if (faceTargets.Count == 0)
+                    return ErrJson("batch resolve failed: no face address in '" + faceToken + "'");
+
+                NXOpen.Session.UndoMarkId fmark =
+                    _session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible,
+                                         "Set Face Attribute");
+
+                var fecho = new System.Text.StringBuilder();
+                bool ffailed = false;
+                string ffailWhy = "";
+                for (int i = 0; i < faceTargets.Count; i++)
+                {
+                    NXOpen.Face ft = faceTargets[i];
+                    try
+                    {
+                        ft.SetUserAttribute(name, -1, value, NXOpen.Update.Option.Now);
+                    }
+                    catch (Exception et)
+                    {
+                        ffailed = true;
+                        ffailWhy = "set attribute failed on '" + faceAddrs[i] + "': " + et.Message;
+                        break;
+                    }
+                    string got = "";
+                    try { got = ft.GetStringUserAttribute(name, -1); } catch { }
+                    if (got != value)
+                    {
+                        ffailed = true;
+                        ffailWhy = "attribute read-back mismatch on '" + faceAddrs[i]
+                                   + "': wanted '" + value + "' got '" + got + "'";
+                        break;
+                    }
+                    if (fecho.Length > 0) fecho.Append("; ");
+                    fecho.Append(faceAddrs[i] + ": " + name + "=" + value);
+                }
+                if (ffailed)
+                {
+                    try { _session.UndoToMark(fmark, null); } catch { }
+                    return ErrJson(ffailWhy);
+                }
+                if (faceTargets.Count > 1)
+                {
+                    return OkJson("attribute", name,
+                        "set " + name + " on " + faceTargets.Count + " face(s): "
+                        + fecho.ToString() + " [addr=" + faceToken + "]");
+                }
+                return OkJson("attribute", name,
+                    "set " + name + " = " + value + " on face " + faceAddrs[0]);
             }
 
             // Dimension route (shift 31): resolve the whole batch first, then
@@ -3497,6 +3586,29 @@ public static class NX_MCP_Loader
         {
             return ErrJson("set_attribute failed: " + e.Message);
         }
+    }
+
+    // ResolveFaceForAttr: strict BODY_n:f<i> resolution for the face attribute
+    // route (shift 33) - same address space as nx_list_faces / nx_measure
+    // specs. Strict means no silent fallback: a stale/unknown id must fail
+    // the batch (all-or-nothing) instead of stamping the wrong wall.
+    private static NXOpen.Face ResolveFaceForAttr(string spec)
+    {
+        string s = spec.Trim();
+        int ci = s.IndexOf(':');
+        if (ci < 0)
+            throw new Exception("bad face spec '" + s + "' (BODY_1:f<i>, 0-based nx_list_faces order)");
+        Body body = ResolveBodyStrict(s.Substring(0, ci), "object");
+        string kind = s.Substring(ci + 1).Trim();
+        int idx;
+        if (kind.Length < 2 || char.ToLowerInvariant(kind[0]) != 'f'
+            || !int.TryParse(kind.Substring(1), out idx) || idx < 0)
+            throw new Exception("bad face spec '" + s + "' (BODY_1:f<i>, 0-based nx_list_faces order)");
+        Face[] faces = body.GetFaces();
+        if (idx >= faces.Length)
+            throw new Exception("face index out of range: " + idx + " ("
+                + s.Substring(0, ci) + " has " + faces.Length + ")");
+        return faces[idx];
     }
 
     // Resolve a component by instance name (first) or part file basename
@@ -6460,12 +6572,37 @@ public static class NX_MCP_Loader
 
             bool fullWall = theta >= 6.0;
             double area = theta * R * depth;    // arc length x height, exact
+            // op= hole-face tag (shift 33, 2026-11-17): nx_set_attribute OP <n>
+            // face=BODY_n:f<i> stamps the operation on the hole wall;
+            // nx_export_hole_table_csv group_by=op groups the drill sheet by
+            // it. Read via GetUserAttributes (the typed GetStringUserAttribute
+            // throws when the title is absent); only the canonical "OP" title
+            // matches - no Chinese alias here, the loader compiles on the ANSI
+            // code page (see nx_create_gdt_frame). '|' sanitized away like the
+            // dimension route (keeps the CSV column discipline uniform).
+            string opTxt = "";
+            try
+            {
+                foreach (NXOpen.NXObject.AttributeInformation a in fc.GetUserAttributes())
+                {
+                    string at = "";
+                    try { at = a.Title ?? ""; } catch { }
+                    if (string.Equals(at, "OP", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { opTxt = a.StringValue ?? ""; } catch { }
+                        break;
+                    }
+                }
+            }
+            catch { }
+            opTxt = (opTxt ?? "").Trim().Replace('|', ' ');
             if (rows.Length > 0) rows.Append(",");
             rows.Append("{\"index\":").Append(nCyl - 1)
               .Append(",\"face_index\":").Append(i)
               .Append(",\"tag\":").Append(fTag.ToString())
               .Append(",\"kind\":\"").Append(kind).Append("\"")
               .Append(",\"uf_type\":").Append(ftype)
+              .Append(",\"op\":\"").Append(Esc(opTxt)).Append("\"")
               .Append(",\"diameter\":").Append(F(2.0 * R))
               .Append(",\"radius\":").Append(F(R))
               .Append(",\"depth\":").Append(F(depth))

@@ -703,13 +703,29 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
     if method == "nx_set_attribute":
         # 31 班：dimension_id 非空时追加 dim=<addr>（必须是最后一个参数，
         # Loader 端只认最后 token；批量地址 dim:0,2-5 混名称，全有或全无）。
+        # 33 班：face_id 同款追加 face=<addr>（BODY_n:f<i> 逗号批量）——
+        # 两者互斥，同时给出在这里就显式报错（Loader 只认最后 token，
+        # 静默丢弃一个会打错对象）。
         cmd = "nx_set_attribute %s %s" % (
             str(params.get("name", "")),
             str(params.get("value", "")),
         )
         dim = str(params.get("dimension_id", "") or "").strip()
+        face = str(params.get("face_id", "") or "").strip()
+        if dim and face:
+            # NXToolError (not a bare ValueError) so the certified call()
+            # converts it to the JSON error envelope - a raw exception from
+            # the wire layer would surface as a generic tool error and lose
+            # both the code and the message (live 2026-11-18).
+            raise NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "nx_set_attribute takes ONE target: dimension_id and face_id "
+                "are mutually exclusive",
+            )
         if dim:
             cmd += " dim=" + dim
+        if face:
+            cmd += " face=" + face
         return cmd
     if method == "nx_list_attributes":
         return "nx_list_attributes"
@@ -1375,6 +1391,7 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
                     "diameter": float(h.get("diameter", 0.0)),
                     "radius": float(h.get("radius", 0.0)),
                     "depth": float(h.get("depth", 0.0)),
+                    "op": str(h.get("op", "")),
                     "x": float(h.get("x", 0.0)),
                     "y": float(h.get("y", 0.0)),
                     "z": float(h.get("z", 0.0)),
