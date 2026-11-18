@@ -4805,6 +4805,253 @@ async def test_export_thread_list_no_threads(tmp_path: Path):
     assert not (tmp_path / "none.csv").exists()   # nothing written
 
 
+# ---- 攻丝孔位联动 (nx_list_tap_holes / nx_export_tap_hole_map, 46 班) ----
+#
+# 内螺纹行按 (body_id, face_index) 联接 nx_list_holes 孔壁行（两面扫描同用
+# 注册体 GetFaces() 顺序，BODY_n:f<i> 同一地址空间）——攻丝底孔 + 孔位
+# X/Y/Z 一张表；表匹配/孔匹配未命中的行保留点名。
+
+def _tap_thread_rows():
+    rows = _thread_scan_rows()["rows"]
+    # r0 内螺纹表命中 BODY_1:f3（M6_X_1.0 攻丝底孔 4.917）、
+    # r1 外螺纹 BODY_1:f7（不入本表）、
+    # r2 手工内螺纹 body_id="" face_index=-1（表/孔双未命中）
+    rows[2] = dict(rows[2], tapped_dia="8.5")   # tapped<major -> 内螺纹
+    # r3 表命中但孔壁扫描无此面（BODY_1:f21）——孔匹配=否
+    rows.append({"feature_name": "螺纹(4)", "feature_tag": 104,
+                 "body_id": "BODY_1", "face_index": 21,
+                 "cyl_face": 55701, "start_face": 55702,
+                 "axis": [0.0, 0.0, 1.0], "internal": 1, "length_flag": 0,
+                 "tapered": 0, "num_starts": 1, "include_instances": 0,
+                 "rotation": 1, "length": "20", "form": "GB193T",
+                 "method": "Cut", "callout": "M30_X_1.0", "major_dia": "30.000",
+                 "minor_dia": "28.917", "tapped_dia": "28.917", "pitch": "1.00",
+                 "angle": "60"})
+    return {"ok": True, "features_scanned": 11, "count": len(rows),
+            "rows": rows,
+            "result": "scanned 11 feature(s), found %d symbolic thread(s)"
+                      % len(rows)}
+
+
+def _tap_wall_rows():
+    return {
+        "BODY_1": [
+            {"face_index": 3, "kind": "hole", "diameter": 5.0,
+             "x": 10.0, "y": 20.0, "z": -5.0, "depth": 15.0,
+             "full_wall": True, "op": "10"},
+            {"face_index": 7, "kind": "hole", "diameter": 6.0,
+             "x": 40.0, "y": 0.0, "z": 0.0, "depth": 10.0,
+             "full_wall": True, "op": "20"},
+            {"face_index": 9, "kind": "hole", "diameter": 17.0,
+             "x": 0.0, "y": 0.0, "z": 8.0, "depth": 12.0,
+             "full_wall": False, "op": ""},
+        ],
+        "BODY_2": [],
+    }
+
+
+class TapBridge(ThreadBridge):
+    """45 班 ThreadBridge + 注册体列表 / 每体孔壁扫描（46 班联动面）。"""
+
+    def __init__(self, rows=None, holes=None, fail_bodies=()):
+        super().__init__(rows)
+        self.holes = holes if holes is not None else _tap_wall_rows()
+        self.fail_bodies = fail_bodies
+
+    async def call(self, method, params):
+        self.calls.append((method, params))
+        if method == "nx_list_threads":
+            return self.rows
+        if method == "nx_list_body_bboxes":
+            return {"ok": True,
+                    "rows": [{"id": b} for b in sorted(self.holes)],
+                    "result": "2 body row(s)"}
+        if method == "nx_list_holes":
+            bid = str(params.get("body_id", ""))
+            if bid in self.fail_bodies:
+                raise NXToolError("NX_LOADER_ERROR", "body scan failed")
+            return {"ok": True, "body_id": bid,
+                    "holes": self.holes.get(bid, []), "result": "ok"}
+        raise AssertionError("unexpected method " + method)
+
+
+@pytest.mark.asyncio
+async def test_list_tap_holes_join(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_tap_holes",
+                                        {"base_dir": str(base)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    # 只有内螺纹行：r0/r2/r3 入表，r1 外螺纹排除但计数
+    assert sc["count"] == 3 and sc["internal"] == 3 and sc["external"] == 1
+    assert sc["bodies_scanned"] == 2
+    assert sc["unmatched_table"] == 1 and sc["unmatched_hole"] == 2
+    assert len(sc["rows"]) == 3
+    # r0：表命中（攻丝底孔 4.917）+ 孔命中（坐标/孔径/孔深/op 全联上）
+    r0 = sc["rows"][0]
+    assert r0["callout"] == "M6_X_1.0" and r0["tap_drill"] == "4.917"
+    assert r0["matched"] is True and r0["hole_matched"] is True
+    assert (r0["x"], r0["y"], r0["z"]) == (10.0, 20.0, -5.0)
+    assert r0["hole_dia"] == 5.0 and r0["hole_depth"] == 15.0
+    assert r0["full_wall"] is True and r0["op"] == "10"
+    # r2：手工内螺纹——表未命中（无攻丝底孔）+ 孔未命中（坐标 None），
+    # 行保留不静默丢
+    r2 = sc["rows"][1]
+    assert r2["matched"] is False and r2["tap_drill"] == ""
+    assert r2["hole_matched"] is False
+    assert r2["x"] is None and r2["hole_dia"] is None
+    # r3：表命中但 BODY_1:f21 无孔壁行——孔匹配=否
+    r3 = sc["rows"][2]
+    assert r3["callout"] == "M30_X_1.0" and r3["tap_drill"] == "28.917"
+    assert r3["matched"] is True and r3["hole_matched"] is False
+    assert r3["x"] is None
+    assert "internal 3 / external 1" in sc["message"]
+    assert "2 row(s) had no hole-wall match" in sc["message"]
+    # 调用序：螺纹扫描 -> 体列表 -> BODY_1/BODY_2 逐体孔壁
+    assert [m for m, _ in bridge.calls] == [
+        "nx_list_threads", "nx_list_body_bboxes",
+        "nx_list_holes", "nx_list_holes"]
+
+
+@pytest.mark.asyncio
+async def test_list_tap_holes_missing_table(tmp_path: Path, monkeypatch):
+    # 表缺失降级：扫描与孔位联接照常，全部表匹配=否
+    monkeypatch.delenv("UGII_BASE_DIR", raising=False)
+    bridge = TapBridge(_tap_thread_rows())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_tap_holes", {})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["count"] == 3 and sc["unmatched_table"] == 3
+    assert all(r["matched"] is False for r in sc["rows"])
+    # r0 的孔位联接不受表缺失影响
+    assert sc["rows"][0]["hole_matched"] is True and sc["rows"][0]["x"] == 10.0
+    assert "thread table unavailable" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_list_tap_holes_body_scan_failure(tmp_path: Path):
+    # 单体孔壁扫描失败不杀联动：BODY_2 失败点名，BODY_1 行照常联接
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), fail_bodies={"BODY_2"})
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_tap_holes",
+                                        {"base_dir": str(base)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["rows"][0]["hole_matched"] is True
+    assert "wall scan FAILED on BODY_2" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_csv(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    server = create_server(TapBridge(_tap_thread_rows()), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map", {"path": "tap.csv",
+                                       "base_dir": str(base)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["path"].endswith("tap.csv")
+    with open(tmp_path / "tap.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    header = lines[0].split(",")
+    for col in ("攻丝底孔", "孔径", "X", "Y", "Z", "孔深", "孔匹配", "表匹配"):
+        assert col in header
+    # r0：底孔 4.917（表）+ 孔径 5.0（模型）+ 坐标 + 工序 10 + 双匹配=是
+    assert lines[1].startswith("1,BODY_1,3,M6_X_1.0,GB193T")
+    assert "4.917" in lines[1] and "5.0" in lines[1]
+    assert ",10.0,20.0,-5.0,15.0" in lines[1]
+    assert lines[1].endswith("是,是")
+    # r2：手工内螺纹双未命中——坐标空、表/孔匹配=否
+    assert ",否,否" in lines[2]
+    # r3：表命中孔未命中——坐标列空
+    assert lines[3].startswith("3,BODY_1,21,M30_X_1.0,GB193T")
+    assert "28.917" in lines[3] and ",否" in lines[3]
+    assert "internal 3 / external 1" in sc["message"]
+    assert "1 row(s) missed the thread table" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_xlsx(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    server = create_server(TapBridge(_tap_thread_rows()), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap.csv", "fmt": "xlsx", "base_dir": str(base)})
+
+    assert result.is_error is False
+    assert result.structured_content["path"].endswith("tap.xlsx")
+    with zipfile.ZipFile(tmp_path / "tap.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "攻丝孔位" in wb
+    assert "M6_X_1.0" in sheet and "攻丝底孔" in sheet
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_no_internal(tmp_path: Path):
+    # 只有外螺纹 -> NX_NO_INTERNAL_THREADS，不落文件
+    rows = [_thread_scan_rows()["rows"][1]]   # 外螺纹行
+    scan = {"ok": True, "features_scanned": 4, "count": 1, "rows": rows,
+            "result": "scanned 4 feature(s), found 1 symbolic thread(s)"}
+    server = create_server(TapBridge(scan), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map", {"path": "none.csv"})
+
+    assert result.is_error is True
+    assert "NX_NO_INTERNAL_THREADS" in result.content[0].text
+    assert not (tmp_path / "none.csv").exists()   # nothing written
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_no_threads(tmp_path: Path):
+    empty = {"ok": True, "features_scanned": 6, "count": 0, "rows": [],
+             "result": "scanned 6 feature(s), found 0 symbolic thread(s)"}
+    server = create_server(TapBridge(empty), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map", {"path": "none.csv"})
+
+    assert result.is_error is True
+    assert "NX_NO_THREADS" in result.content[0].text
+    assert not (tmp_path / "none.csv").exists()   # nothing written
+
+
+def test_tap_row_values_unmatched_cells():
+    # 未联接行的坐标/完整壁列：坐标空、完整壁空（没见过墙不作答）
+    from nx_mcp.certified import _tap_row_values
+
+    vals = _tap_row_values(1, {"body_id": "", "face_index": -1,
+                               "callout": "CUSTOM_X_2", "form": "Manual",
+                               "pitch": "2", "tap_drill": "", "hand": "right",
+                               "length": "10", "full_thread": False,
+                               "matched": False, "hole_matched": False,
+                               "x": None, "y": None, "z": None,
+                               "hole_dia": None, "hole_depth": None,
+                               "full_wall": False, "op": "",
+                               "feature_name": "螺纹(3)"})
+    assert vals[0] == 1 and vals[6] == ""          # 攻丝底孔空
+    assert vals[7] == "" and vals[8] == ""         # 孔径/X 空
+    assert vals[12] == 10.0                        # 螺纹长度可解析出数值
+    assert vals[14] == ""                          # 完整壁空
+    assert vals[17] == "否" and vals[18] == "否"   # 孔/表匹配=否
+
+
 def test_thread_internal_derivation():
     # 45 班 4 样本 live 实证：ask@0x80 对 UF/GUI 螺纹恒读 1（create 写 0
     # 的杆螺纹也读 1），真实分类存在 tapped 槽——tapped==major → 外螺纹、

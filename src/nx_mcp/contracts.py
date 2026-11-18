@@ -41,6 +41,8 @@ __all__ = [
     "ColorTarget",
     "StockResult",
     "StatusResult",
+    "TapHoleMapResult",
+    "TapHoleRow",
     "TableResult",
     "ToolSuccess",
     "Vector3D",
@@ -1265,6 +1267,75 @@ class ThreadListResult(BaseModel):
     count: int = 0
     unmatched: int = 0
     rows: list[ThreadRow] = Field(default_factory=list)
+    message: str = ""
+
+
+class TapHoleRow(BaseModel):
+    """One internal (内螺纹) thread row joined with its host hole's position
+    data - the nx_list_tap_holes row (2026-11-19 shift 46).
+
+    The thread side mirrors ThreadRow's machining fields (callout/form/pitch/
+    tap_drill/hand/length, matched = the (form, callout) pair hit the thread
+    table); the hole side comes from the nx_list_holes wall scan keyed on the
+    same (body_id, face_index) address - both scans index the registered
+    body's GetFaces() in order, so a tapped hole's thread host and its wall
+    are the same face and the join is exact. hole_matched=False means the
+    host face did not appear in the wall scan (unregistered body, wall
+    rejected by the cylinder fit, partial wall) - x/y/z/hole_dia/hole_depth
+    stay None and the row is KEPT, never silently dropped; nx_export_tap_
+    hole_map writes the empty cells. hole_dia is the MODELED wall diameter -
+    alongside the table tap_drill it shows whether the modeled hole really
+    is at the tap-drill size (a symbolic thread does not change geometry)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    feature_name: str = ""
+    feature_tag: int = 0
+    body_id: str = ""
+    face_index: int = -1
+    callout: str = ""
+    form: str = ""
+    pitch: str = ""
+    tap_drill: str = ""
+    table_unit: str = ""
+    hand: str = ""
+    length: str = ""
+    full_thread: bool = False
+    matched: bool = False
+    # hole-join side (None = no wall row for this (body_id, face_index))
+    hole_matched: bool = False
+    x: float | None = None
+    y: float | None = None
+    z: float | None = None
+    hole_dia: float | None = None
+    hole_depth: float | None = None
+    full_wall: bool = False
+    op: str = ""
+
+
+class TapHoleMapResult(BaseModel):
+    """Result of nx_list_tap_holes: the internal-thread rows joined with
+    their host holes' positions (攻丝孔位数据, shift 46).
+
+    rows carry ONLY internal threads (the tap-drill sheet's domain);
+    external threads stay in nx_list_threads / nx_export_thread_list and
+    are counted in ``external`` so nothing disappears silently. unmatched_
+    table counts rows whose (form, callout) missed the thread table (no
+    tap drill to give), unmatched_hole counts rows whose host face did not
+    appear in the wall scan (no position to give); both row groups are
+    kept in ``rows``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    features_scanned: int = 0
+    count: int = 0
+    internal: int = 0
+    external: int = 0
+    unmatched_table: int = 0
+    unmatched_hole: int = 0
+    bodies_scanned: int = 0
+    rows: list[TapHoleRow] = Field(default_factory=list)
     message: str = ""
 
 

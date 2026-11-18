@@ -81,6 +81,8 @@ from nx_mcp.contracts import (
     ThreadFormInfo,
     ThreadListResult,
     ThreadRow,
+    TapHoleMapResult,
+    TapHoleRow,
     StockListResult,
     StockListRow,
     StockResult,
@@ -1922,6 +1924,225 @@ async def _scan_model_threads(call) -> dict[str, Any]:
     }
 
 
+# ---- 攻丝孔位清单 (nx_list_tap_holes / nx_export_tap_hole_map, shift 46) ----
+#
+# The 45 班 candidate "螺纹清单挂 nx_list_holes 联动": internal threads get
+# their DRILLING data from the thread table (tap drill, shift-44/45 join)
+# and their POSITION from the hole-wall scan. The join key is the face
+# address (body_id, face_index) - ListThreads and ListHoles both index the
+# registered body's GetFaces() in order (the BODY_n:f<i> convention), so a
+# tapped hole's thread host face and its wall row are the SAME face and the
+# join is exact, no tolerance games. Pure Python over two read-only scans;
+# zero NX writes.
+
+_TAP_HAND_CN = {"right": "右旋", "left": "左旋"}
+
+
+async def _scan_hole_walls(call) -> tuple[dict[tuple[str, int], dict], int, list[str]]:
+    """Hole-wall index over EVERY registered solid body, keyed
+    (body_id, face_index).
+
+    Bodies come from one nx_list_body_bboxes scan (the registered-ids-only
+    list; unregistered bodies cannot be hole-scanned at all). One
+    nx_list_holes call per body; every cylindrical wall row is indexed
+    regardless of kind (hole/boss/unknown - a thread host misclassified by
+    the containment probe still joins, the row echoes what the scan saw).
+    Returns (index, bodies_scanned, failed) - a per-body scan failure is
+    caught and NAMED in ``failed`` (never silently dropped); the remaining
+    bodies still join."""
+    resp = await call("nx_list_body_bboxes", {})
+    ids = [str(r.get("id") or "") for r in resp.get("rows") or []]
+    ids = [b for b in ids if b]
+    index: dict[tuple[str, int], dict] = {}
+    failed: list[str] = []
+    for bid in ids:
+        try:
+            hresp = await call("nx_list_holes", {"body_id": bid})
+        except Exception as exc:  # one bad body must not kill the join
+            failed.append("%s (%s)" % (bid, exc))
+            continue
+        for h in hresp.get("holes") or []:
+            try:
+                fi = int(h.get("face_index", -1))
+            except (TypeError, ValueError):
+                continue
+            index[(bid, fi)] = h
+    return index, len(ids), failed
+
+
+def _join_tap_row(thread: dict[str, Any],
+                  hole_index: dict[tuple[str, int], dict]) -> dict[str, Any]:
+    """One internal-thread row + its host wall's position fields.
+
+    No wall row for the (body_id, face_index) address -> hole_matched=False
+    and the position/dia/depth cells stay None (the row is kept - the tap
+    sheet never silently drops a thread it cannot locate)."""
+    r = dict(thread)
+    key = (str(thread.get("body_id") or ""), int(thread.get("face_index", -1)))
+    h = hole_index.get(key)
+    r["hole_matched"] = h is not None
+    if h is not None:
+        r["x"] = float(h.get("x") or 0.0)
+        r["y"] = float(h.get("y") or 0.0)
+        r["z"] = float(h.get("z") or 0.0)
+        r["hole_dia"] = float(h.get("diameter") or 0.0)
+        r["hole_depth"] = float(h.get("depth") or 0.0)
+        r["full_wall"] = bool(h.get("full_wall", False))
+        r["op"] = str(h.get("op") or "")
+    else:
+        r["x"] = r["y"] = r["z"] = None
+        r["hole_dia"] = r["hole_depth"] = None
+        r["full_wall"] = False
+        r["op"] = ""
+    return r
+
+
+_TAP_MAP_HEADER = [
+    "no", "体", "面", "规格代号", "标准族", "螺距", "攻丝底孔", "孔径",
+    "X", "Y", "Z", "孔深", "螺纹长度", "旋向", "完整壁", "工序", "特征名",
+    "孔匹配", "表匹配",
+]
+_TAP_MAP_WIDTHS = [5, 9, 6, 12, 10, 7, 9, 8, 10, 10, 10, 8, 10, 6, 7, 8, 14, 8, 8]
+
+
+def _tap_row_values(i: int, t: dict[str, Any]) -> list[object]:
+    """One 攻丝孔位清单 row (CSV and xlsx share the exact column set).
+
+    Position/depth cells are numbers when the wall joined, empty otherwise;
+    完整壁 is only answerable for joined rows (是/否), unmatched rows leave
+    it empty instead of asserting a wall quality they never saw."""
+    num = lambda k: (round(float(t[k]), 3)
+                     if t.get(k) is not None else "")
+    return [
+        i,
+        str(t.get("body_id", "")),
+        int(t.get("face_index", -1)),
+        str(t.get("callout", "")),
+        str(t.get("form", "")),
+        _thread_num(t.get("pitch")),
+        _thread_num(t.get("tap_drill")),
+        num("hole_dia"),
+        num("x"),
+        num("y"),
+        num("z"),
+        num("hole_depth"),
+        "全长" if t.get("full_thread") else _thread_num(t.get("length")),
+        _TAP_HAND_CN.get(str(t.get("hand", "")), ""),
+        ("是" if t.get("full_wall") else "否") if t.get("hole_matched") else "",
+        str(t.get("op", "") or ""),
+        str(t.get("feature_name", "")),
+        "是" if t.get("hole_matched") else "否",
+        "是" if t.get("matched") else "否",
+    ]
+
+
+def _tap_row_contract(t: dict[str, Any]) -> dict[str, Any]:
+    """Reduce one joined internal-thread row to TapHoleRow's fields.
+
+    The joined row carries the whole ThreadRow raw scan (cyl_face/axis/
+    major_dia/...); the tap sheet keeps the machining subset - the raw
+    thread slots stay addressable through nx_list_threads."""
+    keys = (
+        "feature_name", "feature_tag", "body_id", "face_index",
+        "callout", "form", "pitch", "tap_drill", "table_unit", "hand",
+        "length", "full_thread", "matched",
+        "hole_matched", "x", "y", "z", "hole_dia", "hole_depth",
+        "full_wall", "op",
+    )
+    return {k: t.get(k) for k in keys}
+
+
+def _tap_map_summary(rows: list[dict[str, Any]]) -> str:
+    """Per-callout totals + table/hole match counts for the tap sheet
+    message (thread-list d-style summary, hole side added)."""
+    counts: dict[str, int] = {}
+    unmatched_table = unmatched_hole = 0
+    for t in rows:
+        key = "%s|%s" % (t.get("form", ""), t.get("callout", ""))
+        counts[key] = counts.get(key, 0) + 1
+        if not t.get("matched"):
+            unmatched_table += 1
+        if not t.get("hole_matched"):
+            unmatched_hole += 1
+    parts = ["%s x%d" % (k, v) for k, v in sorted(counts.items())]
+    msg = "%s" % (" ".join(parts) if parts else "no internal threads")
+    if unmatched_table:
+        msg += "; %d row(s) missed the thread table (表匹配=否)" % unmatched_table
+    if unmatched_hole:
+        msg += ("; %d row(s) had no hole-wall match (孔匹配=否, position "
+                "empty)" % unmatched_hole)
+    return msg
+
+
+def _write_tap_csv(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the 攻丝孔位清单 as CSV (utf-8-sig so Excel opens it)."""
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(_TAP_MAP_HEADER)
+        for i, t in enumerate(rows, start=1):
+            writer.writerow(_tap_row_values(i, t))
+    return "exported %d tapped-hole row(s) to %s; %s" % (
+        len(rows), out_abs, _tap_map_summary(rows))
+
+
+def _write_tap_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the 攻丝孔位清单 as a real .xlsx via the shared writer - one
+    flat frozen-header sheet 攻丝孔位, same columns as the CSV."""
+    out_abs = _write_table_xlsx(
+        path, "攻丝孔位", _TAP_MAP_HEADER,
+        [_tap_row_values(i, t) for i, t in enumerate(rows, start=1)],
+        widths=_TAP_MAP_WIDTHS,
+    )
+    return "exported %d tapped-hole row(s) to %s (xlsx); %s" % (
+        len(rows), out_abs, _tap_map_summary(rows))
+
+
+async def _build_tap_rows(call, base_dir: str = "") -> dict[str, Any]:
+    """Shared data path of nx_list_tap_holes / nx_export_tap_hole_map:
+    thread scan + table join + hole-wall index + internal-row join.
+
+    A missing thread table downgrades to all-unmatched (the scan is the
+    primary job, shift-45 semantics); a failed per-body wall scan is caught
+    in _scan_hole_walls and named in the message."""
+    scan = await _scan_model_threads(call)
+    joined_rows = scan["rows"]
+    note = ""
+    try:
+        tables = _load_thread_tables(base_dir or None)
+        joined_rows, _unmatched = _join_thread_rows(joined_rows, tables)
+    except NXToolError as error:
+        joined_rows = _join_thread_rows(joined_rows, {})[0]
+        note = "thread table unavailable (%s: %s)" % (
+            error.code, error.message)
+    internal = [t for t in joined_rows if t.get("internal")]
+    external = len(joined_rows) - len(internal)
+    hole_index, bodies_scanned, failed = await _scan_hole_walls(call)
+    rows = [_join_tap_row(t, hole_index) for t in internal]
+    unmatched_table = sum(1 for t in rows if not t.get("matched"))
+    unmatched_hole = sum(1 for t in rows if not t.get("hole_matched"))
+    message = "%s; internal %d / external %d (external rows stay in the " \
+        "thread list); hole walls from %d registered body(ies)" % (
+            scan["message"], len(internal), external, bodies_scanned)
+    if failed:
+        message += "; wall scan FAILED on %s" % ", ".join(failed)
+    if note:
+        message += "; %s" % note
+    return {
+        "rows": rows,
+        "features_scanned": scan["features_scanned"],
+        "internal": len(internal),
+        "external": external,
+        "unmatched_table": unmatched_table,
+        "unmatched_hole": unmatched_hole,
+        "bodies_scanned": bodies_scanned,
+        "message": message,
+    }
+
+
 # ---- 下料规格清单 (nx_export_stock_list, 2026-11-19 shift 44) ---------------
 #
 # Read-only blank-stock planning (下料规格/材料定额): per registered solid
@@ -2160,6 +2381,11 @@ CERTIFIED_TOOL_NAMES = {
     # 螺纹加工清单导出（45 班：nx_list_threads 数据 + 螺纹清单 csv/xlsx——
     # 类型/规格/攻丝底孔/杆径/旋向/线数，工艺攻丝前钻孔与刀具准备清单）
     "nx_export_thread_list",
+    # 攻丝孔位联动（46 班：45 班候选"螺纹清单挂 nx_list_holes 联动"——
+    # 内螺纹行按 (body_id, face_index) 精确联接孔壁扫描行出 X/Y/Z/孔径/
+    # 孔深，攻丝底孔+孔位一张表；孔匹配/表匹配双列，未命中保留点名）
+    "nx_list_tap_holes",
+    "nx_export_tap_hole_map",
     # 下料规格/材料定额清单（44 班：nx_list_body_bboxes 只读数据 + 纯 Python
     # 解析出每体毛坯规格/利用率/毛坯质量——与 nx_create_stock 落体互补，
     # 规划不落模型；棒料自动径=平行解析圆柱 2xmax(r)，标准系列圆整）
@@ -6366,6 +6592,122 @@ def create_certified_server(
             )
         writer = _write_thread_xlsx if fmt == "xlsx" else _write_thread_csv
         message = await asyncio.to_thread(writer, resolved, joined)
+        return ExportResult(status="success", path=resolved, message=message)
+
+    @mcp.tool()
+    async def nx_list_tap_holes(base_dir: str = "") -> TapHoleMapResult:
+        """Internal threads joined with their host holes' positions - the
+        tap-drill sheet data (攻丝孔位数据, shift 46).
+
+        Runs the nx_list_threads scan + thread-table join (tap drill for
+        every internal thread) and the nx_list_holes wall scan over EVERY
+        registered solid body, then joins each internal thread to its wall
+        on the (body_id, face_index) address - both scans index the
+        registered body's GetFaces() in order (the BODY_n:f<i> convention),
+        so the join is exact. Each row carries: callout/form/pitch +
+        tap_drill (攻丝底孔, table join) + x/y/z (wall axis mid-height, the
+        drill position) + hole_dia (the MODELED wall diameter - symbolic
+        threads do not change geometry, so this shows whether the modeled
+        hole really is at tap-drill size) + hole_depth/full_wall/op.
+
+        rows hold ONLY internal threads; external ones stay in
+        nx_list_threads and are counted in ``external``. unmatched_table /
+        unmatched_hole count rows with no tap drill (manual thread, missed
+        the table) or no wall match (unregistered host body, wall rejected
+        by the cylinder fit) - those rows are KEPT with the respective
+        cells empty, never silently dropped. When the thd_*.dat files
+        cannot be located the scan still succeeds (all rows unmatched,
+        message names the reason); pass base_dir to point at an NX install
+        root explicitly. Zero NX writes.
+
+        Pair with nx_export_tap_hole_map for the 攻丝孔位清单 deliverable
+        (one sheet: drill position + tap drill + thread spec), or read rows
+        directly to plan the drilling op (nx_mark_holes_op can stamp the
+        walls via the face addresses).
+        """
+        data = await _build_tap_rows(call, base_dir)
+        message = "%s; %s" % (data["message"], _tap_map_summary(data["rows"]))
+        return TapHoleMapResult(
+            features_scanned=data["features_scanned"],
+            count=len(data["rows"]),
+            internal=data["internal"],
+            external=data["external"],
+            unmatched_table=data["unmatched_table"],
+            unmatched_hole=data["unmatched_hole"],
+            bodies_scanned=data["bodies_scanned"],
+            rows=[TapHoleRow(**_tap_row_contract(r)) for r in data["rows"]],
+            message=message,
+        )
+
+    @mcp.tool()
+    async def nx_export_tap_hole_map(
+        path: str,
+        base_dir: str = "",
+        fmt: Literal["csv", "xlsx"] = "csv",
+    ) -> ExportResult:
+        """Export the tapped-hole position sheet (攻丝孔位清单) - CSV or
+        Excel.
+
+        Runs nx_list_tap_holes data (internal threads + thread-table tap
+        drill + hole-wall positions) and writes one row per internal
+        thread into the workspace file ``path``: no/体/面/规格代号/标准族/
+        螺距/攻丝底孔/孔径/X/Y/Z/孔深/螺纹长度/旋向/完整壁/工序/特征名/
+        孔匹配/表匹配 (UTF-8 BOM for the CSV so Excel opens it correctly).
+        The drill position x/y/z is the wall axis mid-height; 孔径 is the
+        modeled wall diameter to cross-check against 攻丝底孔 (the table
+        value) - when they differ the modeled hole is NOT at tap-drill
+        size and the drilling op must decide which wins. 全长 marks
+        length_flag=FULL_THREAD threads; 完整壁=否 flags partial walls
+        (cross-drilled / milled flats) whose position needs manual
+        verification; 工序 carries the hole-wall OP tag stamped with
+        nx_set_attribute (the nx_export_hole_table_csv group_by=op key).
+
+        孔匹配=否 rows (host face not in the wall scan) export with empty
+        position/depth cells and are counted in the message - verify those
+        positions by hand; 表匹配=否 rows (manual thread, missed the
+        table) have no tap drill to give. When the part has no symbolic
+        thread the call errors with NX_NO_THREADS; when it has threads but
+        none internal it errors with NX_NO_INTERNAL_THREADS (external
+        threads belong in nx_export_thread_list) - either way no file is
+        written. fmt="xlsx" writes the same table as a real workbook
+        (worksheet 攻丝孔位, bold frozen header); the path is normalized
+        for xlsx like the other exports (.csv suffix swapped to .xlsx,
+        missing suffix appended).
+        """
+        resolved = resolve_path(path)
+        if fmt == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
+        data = await _build_tap_rows(call, base_dir)
+        scan_msg = data["message"]
+        if data["internal"] + data["external"] == 0:
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_NO_THREADS",
+                        "no symbolic thread feature found in the active part "
+                        "(scanned %d feature(s)); create threads with "
+                        "nx_create_symb_thread first" % (
+                            data["features_scanned"]),
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
+            )
+        if not data["rows"]:
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_NO_INTERNAL_THREADS",
+                        "%d symbolic thread(s) found but none internal - the "
+                        "tap-hole map covers 内螺纹 only; export the thread "
+                        "list (nx_export_thread_list) for the external "
+                        "rows" % (data["internal"] + data["external"]),
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
+            )
+        writer = _write_tap_xlsx if fmt == "xlsx" else _write_tap_csv
+        message = await asyncio.to_thread(writer, resolved, data["rows"])
+        message = "%s; %s" % (message, scan_msg)
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
