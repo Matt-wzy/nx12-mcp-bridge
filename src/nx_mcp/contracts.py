@@ -1189,6 +1189,45 @@ class BodyBoxListResult(BaseModel):
     message: str = ""
 
 
+class ProtoBodyStock(BaseModel):
+    """One solid body of a prototype part (nx_list_assembly_stock), scanned
+    in the prototype's own space - blank sizing is placement-independent,
+    so the assembly's transforms never enter the numbers."""
+    model_config = ConfigDict(extra="forbid")
+
+    bbox_min: list[float] = Field(default_factory=list)
+    bbox_max: list[float] = Field(default_factory=list)
+    volume_mm3: float = 0.0
+    cylinders: list[BodyCylinderInfo] = Field(default_factory=list)
+
+
+class AssemblyStockRow(BaseModel):
+    """One DISTINCT prototype part of the assembly (nx_list_assembly_stock,
+    shift 46): qty comes from the full component walk (every instance of
+    the same prototype part totals into it), bodies carries the per-solid-
+    body stock-planning feed. body_count=0 marks an unloaded/featureless
+    prototype - the row is KEPT so the sheet never silently drops a part.
+    attrs echoes the prototype part's string user attributes (material /
+    drawing number, the BOM columns)."""
+    model_config = ConfigDict(extra="forbid")
+
+    part: str
+    name: str = ""
+    qty: int = 0
+    body_count: int = 0
+    bodies: list[ProtoBodyStock] = Field(default_factory=list)
+    attrs: dict[str, str] = Field(default_factory=dict)
+
+
+class AssemblyStockListResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    count: int = 0
+    rows: list[AssemblyStockRow] = Field(default_factory=list)
+    message: str = ""
+
+
 class ThreadRow(BaseModel):
     """One symbolic thread feature found by nx_list_threads (2026-11-19
     shift 45).

@@ -1097,6 +1097,11 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         # loader asks every feature and non-thread features just fail the
         # ask (counted into features_scanned, never an error)
         return "nx_list_threads"
+    if method == "nx_list_assembly_stock":
+        # read-only assembly stock planning feed (shift 46): one row per
+        # DISTINCT prototype part (qty from the component walk), bodies
+        # scanned in prototype space - no parameters
+        return "nx_list_assembly_stock"
     if method == "nx_set_dimension_value":
         return "nx_set_dimension_value %s %s" % (
             _fmt(float(params["target_size"])),
@@ -1567,6 +1572,62 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
         return {
             "status": "success",
             "features_scanned": int(resp.get("features_scanned", 0)),
+            "count": int(resp.get("count", len(rows))),
+            "rows": rows,
+            "message": msg,
+        }
+    # ---- assembly stock planning feed (装配下料数据源, shift 46) ------------
+    if method == "nx_list_assembly_stock":
+        # 44 班 lesson: a NEW C# command must be registered here too - an
+        # unregistered adapt case silently strips the response down to the
+        # generic {status,message} keys (rows vanish without an error).
+        rows = []
+        for r in resp.get("rows") or []:
+            if isinstance(r, dict):
+                bodies = []
+                for b in r.get("bodies") or []:
+                    if isinstance(b, dict):
+                        bodies.append(
+                            {
+                                "bbox_min": [
+                                    float(v) for v in (b.get("bbox_min") or [])
+                                ],
+                                "bbox_max": [
+                                    float(v) for v in (b.get("bbox_max") or [])
+                                ],
+                                "volume_mm3": float(b.get("volume_mm3", 0.0)),
+                                "cylinders": [
+                                    {
+                                        "axis": [
+                                            float(v)
+                                            for v in (c.get("axis") or [])
+                                        ],
+                                        "point": [
+                                            float(v)
+                                            for v in (c.get("point") or [])
+                                        ],
+                                        "radius": float(c.get("radius", 0.0)),
+                                    }
+                                    for c in (b.get("cylinders") or [])
+                                    if isinstance(c, dict)
+                                ],
+                            }
+                        )
+                attrs = {}
+                for k, v in (r.get("attrs") or {}).items():
+                    attrs[str(k)] = str(v)
+                rows.append(
+                    {
+                        "part": str(r.get("part", "")),
+                        "name": str(r.get("name", "")),
+                        "qty": int(r.get("qty", 0)),
+                        "body_count": int(r.get("body_count", 0)),
+                        "bodies": bodies,
+                        "attrs": attrs,
+                    }
+                )
+        return {
+            "status": "success",
             "count": int(resp.get("count", len(rows))),
             "rows": rows,
             "message": msg,

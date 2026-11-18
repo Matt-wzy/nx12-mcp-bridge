@@ -83,6 +83,8 @@ from nx_mcp.contracts import (
     ThreadRow,
     TapHoleMapResult,
     TapHoleRow,
+    AssemblyStockListResult,
+    AssemblyStockRow,
     StockListResult,
     StockListRow,
     StockResult,
@@ -2334,6 +2336,76 @@ def _export_stock_list(
     return message, []
 
 
+# ---- 装配下料清单 (nx_export_assembly_stock_list, 2026-11-19 shift 46) ------
+#
+# Assembly rollup of the shift-44 per-part stock plan: one row per DISTINCT
+# prototype part × solid body, spec derived by the SAME _stock_spec rules
+# (blank sizing is placement-independent - scanned in prototype space by
+# nx_list_assembly_stock), quantity multiplied into 合计毛坯质量kg - the
+# procurement figure for the whole machine. body_count=0 prototypes (not
+# loaded / featureless) export as empty-spec rows with the note so the
+# sheet never silently drops a part.
+
+_ASM_STOCK_HEADER = [
+    "零件", "路径", "数量", "体", "毛坯形式", "规格", "轴向",
+    "毛坯体积mm³", "零件体积mm³", "利用率%", "单件毛坯质量kg",
+    "合计毛坯质量kg", "备注",
+]
+_ASM_STOCK_WIDTHS = [16, 30, 6, 6, 10, 22, 6, 16, 16, 10, 14, 14, 40]
+
+
+def _asm_stock_row_values(r: dict[str, Any]) -> list[object]:
+    """One 装配下料清单 row (CSV and xlsx share the exact column set).
+
+    体 is the body ORDINAL inside the prototype part (0-based, one row per
+    body); a body_count=0 prototype keeps an empty cell - there is no body
+    to number."""
+    return [
+        os.path.basename(str(r.get("part", ""))),
+        str(r.get("part", "")),
+        int(r.get("qty", 0) or 0),
+        (int(r["body_no"]) if r.get("body_no", "") != "" else ""),
+        str(r.get("stock_type", "") or ""),
+        str(r.get("spec", "") or ""),
+        str(r.get("axis", "") or ""),
+        r.get("volume_mm3", 0.0),
+        r.get("part_volume_mm3", 0.0),
+        r.get("utilization_pct", 0.0),
+        r.get("mass_one_kg", 0.0),
+        r.get("mass_total_kg", 0.0),
+        str(r.get("note", "") or ""),
+    ]
+
+
+def _export_asm_stock_csv(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the 装配下料清单 as CSV (utf-8-sig so Excel opens it)."""
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(_ASM_STOCK_HEADER)
+        for r in rows:
+            writer.writerow(_asm_stock_row_values(r))
+    total = sum(float(r.get("mass_total_kg", 0.0) or 0.0) for r in rows)
+    return ("exported %d assembly stock row(s) to %s; total blank mass %.3f kg"
+            % (len(rows), out_abs, total))
+
+
+def _export_asm_stock_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the 装配下料清单 as a real .xlsx via the shared writer - one
+    flat frozen-header sheet 装配下料清单, same columns as the CSV."""
+    out_abs = _write_table_xlsx(
+        path, "装配下料清单", _ASM_STOCK_HEADER,
+        [_asm_stock_row_values(r) for r in rows],
+        widths=_ASM_STOCK_WIDTHS,
+    )
+    total = sum(float(r.get("mass_total_kg", 0.0) or 0.0) for r in rows)
+    return ("exported %d assembly stock row(s) to %s (xlsx); total blank "
+            "mass %.3f kg" % (len(rows), out_abs, total))
+
+
 CERTIFIED_TOOL_NAMES = {
     "nx_status",
     "nx_create_part",
@@ -2391,6 +2463,11 @@ CERTIFIED_TOOL_NAMES = {
     # 规划不落模型；棒料自动径=平行解析圆柱 2xmax(r)，标准系列圆整）
     "nx_list_body_bboxes",
     "nx_export_stock_list",
+    # 装配下料清单（46 班：C# nx_list_assembly_stock 逐 distinct 原型件
+    # 原型空间扫描（放置无关，qty 由装配树累计）+ 纯 Python 复用 44 班
+    # _stock_spec × qty 出整机材料定额——采购口径）
+    "nx_list_assembly_stock",
+    "nx_export_assembly_stock_list",
     "nx_list_feature_exps",
     "nx_set_feature_exp",
     "nx_create_sweep",
@@ -6791,6 +6868,140 @@ def create_certified_server(
             _export_stock_list, resolved, rows, fmt)
         return StockListResult(
             body_count=len(rows), rows=rows, path=resolved, message=message)
+
+    @mcp.tool()
+    async def nx_list_assembly_stock() -> AssemblyStockListResult:
+        """One planning row per DISTINCT prototype part of the assembly
+        (装配下料数据源, shift 46) - read-only.
+
+        Walks the component tree (nx_list_assembly route), dedups the
+        prototype parts by file path and totals every instance into
+        ``qty``; each solid body of the prototype is scanned IN THE
+        PROTOTYPE'S OWN SPACE (bbox + volume + type-16 analytic cylinders,
+        the shift-44 feed) - blank sizing is placement-independent, so the
+        assembly's transforms never enter the numbers and the sheet is
+        identical no matter how the components sit. qty is the purchase/
+        cutting multiplicator (nx_export_assembly_stock_list multiplies
+        the per-blank mass by it). attrs echoes the prototype part's
+        string user attributes (material / drawing number, the BOM
+        columns). body_count=0 marks an unloaded or featureless prototype
+        - the row is KEPT and the message names the count (never silently
+        dropped). The assembly part's own bodies are not scanned
+        (assemblies rarely carry solids; nx_list_body_bboxes covers the
+        single-part case). Zero NX writes.
+        """
+        return AssemblyStockListResult(
+            **await call("nx_list_assembly_stock", {}))
+
+    @mcp.tool()
+    async def nx_export_assembly_stock_list(
+        path: str,
+        stock_type: Literal["auto", "box", "cyl"] = "auto",
+        axis: str = "",
+        allow: float = 2.0,
+        standard: bool = False,
+        density: float = 7.85,
+        fmt: Literal["csv", "xlsx"] = "csv",
+    ) -> ExportResult:
+        """Export the assembly-level blank-stock quota (装配下料/材料定额
+        清单) - CSV or Excel.
+
+        Runs nx_list_assembly_stock and derives each prototype body's
+        blank spec with the SAME shift-44 rules as nx_export_stock_list
+        (box = bbox + 2×allow per side; cyl dia prefers the true turning
+        diameter 2×max(coaxial analytic cylinder radius) over the section
+        bbox diagonal, with the plausibility guard; standard=True snaps
+        the cyl dia up to the embedded GB/T 702 round-bar series;
+        stock_type=auto picks cyl only for the coaxial-cylinder case).
+        One row per prototype part × body, quantity multiplied:
+        columns 零件|路径|数量|体|毛坯形式|规格|轴向|毛坯体积|零件体积|
+        利用率|单件毛坯质量kg|合计毛坯质量kg|备注 - 单件 is the per-blank
+        mass (density g/cm³, default steel 7.85), 合计 = 单件 × qty (the
+        procurement figure for the whole assembly). body_count=0
+        prototypes export as a row with empty spec columns and the note
+        未取到实体（未加载或无实体） - verify those by hand.
+
+        The model is NOT mutated (planning only - nx_create_stock builds
+        the real blank per part). Errors: NX_NO_ASSEMBLY when the active
+        part has no components (use nx_export_stock_list for the
+        single-part plan), NX_NO_BODIES when no prototype part carries a
+        solid body. fmt="xlsx" writes worksheet 装配下料清单 (bold frozen
+        header); the path is normalized for xlsx like the other exports.
+        """
+        if allow < 0:
+            err = NXToolError("NX_BAD_TOOL_PARAMS", "allow must be >= 0")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        if density <= 0:
+            err = NXToolError("NX_BAD_TOOL_PARAMS", "density must be > 0")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        resp = await call("nx_list_assembly_stock", {})
+        proto_rows = resp.get("rows") or []
+        if not proto_rows:
+            err = NXToolError(
+                "NX_NO_ASSEMBLY",
+                "active part has no components (not an assembly) - run "
+                "nx_export_stock_list for the single-part plan")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        out_rows: list[dict[str, Any]] = []
+        n_no_body = 0
+        for raw in proto_rows:
+            part = str(raw.get("part") or "")
+            qty = int(raw.get("qty", 0) or 0)
+            name = str(raw.get("name") or "")
+            body_raws = raw.get("bodies") or []
+            if not body_raws:
+                n_no_body += 1
+                out_rows.append({
+                    "part": part, "name": name, "qty": qty, "body_no": "",
+                    "spec": "", "stock_type": "", "axis": "",
+                    "volume_mm3": 0.0, "part_volume_mm3": 0.0,
+                    "utilization_pct": 0.0,
+                    "mass_one_kg": 0.0, "mass_total_kg": 0.0,
+                    "note": "未取到实体（未加载或无实体）",
+                })
+                continue
+            for bi, b in enumerate(body_raws):
+                spec = _stock_spec(
+                    [float(v) for v in b.get("bbox_min") or (0, 0, 0)],
+                    [float(v) for v in b.get("bbox_max") or (0, 0, 0)],
+                    float(b.get("volume_mm3") or 0.0),
+                    b.get("cylinders") or [],
+                    stock_type, axis, allow, standard)
+                part_vol = float(b.get("volume_mm3") or 0.0)
+                stock_vol = float(spec["stock_volume_mm3"])
+                util = (part_vol / stock_vol * 100.0 if stock_vol > 0 else 0.0)
+                # 合计从圆整后的单件值算——打印列自洽（Excel 里 合计=单件×
+                # 数量 逐位对得上），采购口径差在千分之一 kg 内可忽略
+                mass_one = round(stock_vol * density / 1e6, 3)
+                out_rows.append({
+                    "part": part, "name": name, "qty": qty,
+                    "body_no": bi,
+                    "spec": spec["spec"], "stock_type": spec["stock_type"],
+                    "axis": spec["axis"],
+                    "volume_mm3": round(stock_vol, 2),
+                    "part_volume_mm3": round(part_vol, 2),
+                    "utilization_pct": round(util, 1),
+                    "mass_one_kg": mass_one,
+                    "mass_total_kg": round(mass_one * qty, 3),
+                    "note": spec["note"],
+                })
+        if n_no_body == len(proto_rows):
+            err = NXToolError(
+                "NX_NO_BODIES",
+                "no prototype part carries a solid body (%d part(s) "
+                "unloaded or featureless)" % n_no_body)
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        resolved = resolve_path(path)
+        if fmt == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
+        writer = (_export_asm_stock_xlsx if fmt == "xlsx"
+                  else _export_asm_stock_csv)
+        message = await asyncio.to_thread(writer, resolved, out_rows)
+        message = "%s%s" % (
+            message,
+            "; %d part(s) had no solid body (未取到实体)" % n_no_body
+            if n_no_body else "")
+        return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
     async def nx_list_body_bboxes(body_id: str = "") -> BodyBoxListResult:

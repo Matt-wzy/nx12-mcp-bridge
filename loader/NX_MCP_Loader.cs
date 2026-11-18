@@ -678,6 +678,8 @@ public static class NX_MCP_Loader
                 return ListBodyBoxes(parts);
             case "nx_list_threads":
                 return ListThreads(parts);
+            case "nx_list_assembly_stock":
+                return ListAsmStock(parts);
             case "nx_probe_face":
                 return ProbeFace(parts);
             case "nx_get_selection":
@@ -7010,6 +7012,179 @@ public static class NX_MCP_Loader
             + nThread + " symbolic thread(s)";
         return "{\"ok\":true,\"features_scanned\":" + feats.Length
           + ",\"count\":" + nThread
+          + ",\"rows\":[" + rows.ToString() + "]"
+          + ",\"result\":\"" + Esc(msg) + "\"}";
+    }
+
+    // nx_list_assembly_stock  (read-only, 2026-11-19 shift 46)
+    // Assembly-level stock planning feed (装配下料/材料定额数据源): one row
+    // per DISTINCT prototype part in the component tree, qty from the full
+    // walk (CountParts precedent), and per-solid-body bbox + volume +
+    // type-16 analytic cylinders scanned in the PROTOTYPE's own space.
+    // Blank sizing is intrinsic to the part - placement/rotation never
+    // changes the blank - so prototype-space scan avoids every
+    // occurrence-transform semantics question; the Python planner reuses
+    // the shift-44 _stock_spec per body and multiplies by qty. Broken or
+    // unloaded components yield rows with body_count=0 (honest, never
+    // silently dropped); the assembly part's own bodies are NOT scanned
+    // (assemblies rarely carry solids - nx_list_body_bboxes covers the
+    // single-part case). Zero NX writes.
+    private static void CollectStockProtos(NXOpen.Assemblies.Component comp,
+        HashSet<string> seen, List<NXOpen.Part> order)
+    {
+        NXOpen.Assemblies.Component[] children = null;
+        try { children = comp.GetChildren(); } catch { return; }
+        if (children == null) return;
+        foreach (NXOpen.Assemblies.Component child in children)
+        {
+            NXOpen.Part proto = null;
+            try { proto = child.Prototype as NXOpen.Part; } catch { }
+            if (proto != null)
+            {
+                string p = "";
+                try { p = proto.FullPath; } catch { }
+                if (p.Length > 0 && seen.Add(p)) order.Add(proto);
+            }
+            CollectStockProtos(child, seen, order);
+        }
+    }
+
+    // SolidsVolume variant for a body owned by ANOTHER part: the measure
+    // manager must come from the body's owning part (unit collection is
+    // per-part), otherwise cross-part evaluation mis-units or throws.
+    private static double SolidsVolumeFor(NXOpen.Part part, Body solid)
+    {
+        Unit massU = null, lenU = null, volU = null;
+        try { massU = part.UnitCollection.FindObject("Kilogram"); } catch { }
+        try { lenU = part.UnitCollection.FindObject("Millimeter"); } catch { }
+        try { volU = part.UnitCollection.FindObject("CubicMillimeter"); } catch { }
+        if (massU == null || lenU == null || volU == null) return double.NaN;
+        try
+        {
+            return part.MeasureManager.NewMassProperties(
+                new Unit[] { massU, lenU, volU }, 0.99,
+                new Body[] { solid }).Volume;
+        }
+        catch
+        {
+            try
+            {
+                return part.MeasureManager.NewMassProperties(
+                    new Unit[] { massU, lenU }, 0.99,
+                    new Body[] { solid }).Volume;
+            }
+            catch { return double.NaN; }
+        }
+    }
+
+    private static string ListAsmStock(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        _session = Session.GetSession();
+        NXOpen.Assemblies.Component root = null;
+        try { root = _part.ComponentAssembly.RootComponent; } catch { }
+        if (root == null)
+            // ok=true with zero rows (nx_list_assembly precedent): the
+            // typed NX_NO_ASSEMBLY error lives in the Python tool layer,
+            // not in the loader (bridge ok=false collapses to
+            // NX_LOADER_ERROR and the consumer loses the taxonomy)
+            return "{\"ok\":true,\"count\":0,\"rows\":[],\"result\":\""
+                + Esc("part has no components (not an assembly) - "
+                    + "nx_list_body_bboxes covers single-part stock planning")
+                + "\"}";
+        var qty = new Dictionary<string, int>();
+        CountParts(root, qty);
+        var seen = new HashSet<string>();
+        var order = new List<NXOpen.Part>();
+        CollectStockProtos(root, seen, order);
+        var uf = NXOpen.UF.UFSession.GetUFSession();
+        var rows = new StringBuilder();
+        int nRows = 0, nBodyTotal = 0, nNoBody = 0;
+        foreach (NXOpen.Part proto in order)
+        {
+            string path = "";
+            try { path = proto.FullPath; } catch { }
+            int n = 0;
+            qty.TryGetValue(path, out n);
+            var bodies = new StringBuilder();
+            int nBody = 0;
+            try
+            {
+                foreach (Body b in proto.Bodies.ToArray())
+                {
+                    bool solid = false;
+                    try { solid = b.IsSolidBody; } catch { }
+                    if (!solid) continue;
+                    try { if (b.GetFaces().Length == 0) continue; } catch { continue; }
+                    double[] bb = new double[6];
+                    try { uf.Modl.AskBoundingBox(b.Tag, bb); }
+                    catch (Exception ex)
+                    {
+                        Log("list_asm_stock bbox on " + path + ": " + ex.Message);
+                        continue;
+                    }
+                    var cyls = new StringBuilder();
+                    try
+                    {
+                        foreach (Face f in b.GetFaces())
+                        {
+                            int ftype = 0;
+                            double[] p = new double[3];
+                            double[] dir = new double[3];
+                            double[] box = new double[6];
+                            double rad = 0.0, radData = 0.0;
+                            int norm = 0;
+                            uf.Modl.AskFaceData((Tag)(object)((int)f.Tag),
+                                out ftype, p, dir, box, out rad, out radData,
+                                out norm);
+                            if (ftype != 16) continue;
+                            if (cyls.Length > 0) cyls.Append(",");
+                            cyls.Append("{\"axis\":[").Append(F(dir[0]))
+                              .Append(",").Append(F(dir[1]))
+                              .Append(",").Append(F(dir[2]))
+                              .Append("],\"point\":[").Append(F(p[0]))
+                              .Append(",").Append(F(p[1]))
+                              .Append(",").Append(F(p[2]))
+                              .Append("],\"radius\":").Append(F(rad)).Append("}");
+                        }
+                    }
+                    catch { }
+                    double vol = SolidsVolumeFor(proto, b);
+                    if (bodies.Length > 0) bodies.Append(",");
+                    bodies.Append("{\"bbox_min\":[").Append(F(bb[0]))
+                      .Append(",").Append(F(bb[1])).Append(",").Append(F(bb[2]))
+                      .Append("],\"bbox_max\":[").Append(F(bb[3]))
+                      .Append(",").Append(F(bb[4])).Append(",").Append(F(bb[5]))
+                      .Append("],\"volume_mm3\":")
+                      .Append(vol.ToString("R", CultureInfo.InvariantCulture))
+                      .Append(",\"cylinders\":[").Append(cyls.ToString())
+                      .Append("]}");
+                    nBody++;
+                }
+            }
+            catch (Exception e)
+            {
+                Log("list_asm_stock bodies of " + path + ": " + e.Message);
+            }
+            if (nBody == 0) nNoBody++;
+            nBodyTotal += nBody;
+            string disp = "";
+            try { disp = proto.Name ?? ""; } catch { }
+            if (rows.Length > 0) rows.Append(",");
+            rows.Append("{\"part\":\"").Append(Esc(path))
+              .Append("\",\"name\":\"").Append(Esc(disp))
+              .Append("\",\"qty\":").Append(n)
+              .Append(",\"body_count\":").Append(nBody)
+              .Append(",\"bodies\":[").Append(bodies.ToString()).Append("]")
+              .Append(",\"attrs\":").Append(PartAttributesJson(proto))
+              .Append("}");
+            nRows++;
+        }
+        string msg = "planning feed: " + nRows + " distinct prototype part(s), "
+            + nBodyTotal + " solid body(ies)"
+            + (nNoBody > 0 ? "; " + nNoBody + " part(s) with NO solid body "
+                + "(unloaded or featureless)" : "");
+        return "{\"ok\":true,\"count\":" + nRows
           + ",\"rows\":[" + rows.ToString() + "]"
           + ",\"result\":\"" + Esc(msg) + "\"}";
     }

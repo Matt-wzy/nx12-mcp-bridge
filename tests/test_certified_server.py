@@ -5090,3 +5090,178 @@ def test_thread_num_expressions():
     assert _thread_num("30.000") == 30.0
     assert _thread_num("") == ""
     assert _thread_num("M30") == "M30"      # 不可解析保原样
+
+
+# ---- 装配下料清单 (nx_list_assembly_stock / nx_export_assembly_stock_list,
+# 46 班第二项): 逐 distinct 原型件原型空间扫描（放置无关）× 装配树 qty，
+# 复用 44 班 _stock_spec 规则出整机材料定额。 --------------------------------
+
+def _asm_stock_scan_rows():
+    return {
+        "ok": True,
+        "count": 2,
+        "rows": [
+            {
+                "part": "C:/w/shaft46.prt", "name": "shaft", "qty": 3,
+                "body_count": 1,
+                "bodies": [{
+                    "bbox_min": [-15.0, -15.0, -60.0],
+                    "bbox_max": [15.0, 15.0, 60.0],
+                    "volume_mm3": 169646.0,
+                    "cylinders": [{"axis": [0.0, 0.0, 1.0],
+                                   "point": [0.0, 0.0, 0.0],
+                                   "radius": 15.0}],
+                }],
+                "attrs": {"MATERIAL": "45钢"},
+            },
+            {
+                "part": "C:/w/plate46.prt", "name": "plate", "qty": 1,
+                "body_count": 1,
+                "bodies": [{
+                    "bbox_min": [-50.0, -40.0, -5.0],
+                    "bbox_max": [50.0, 40.0, 5.0],
+                    "volume_mm3": 40000.0,
+                    "cylinders": [],
+                }],
+                "attrs": {},
+            },
+        ],
+        "result": "planning feed: 2 distinct prototype part(s)",
+    }
+
+
+class AsmStockBridge:
+    """返回 adapt 后形状的假桥（真链路 LoaderBridge._adapt 会把 C# 原始
+    响应裁成契约键——测试假桥直接给裁剪后的形状，与 nx_list_body_bboxes
+    测试同惯例）。"""
+
+    def __init__(self, response=None):
+        raw = response if response is not None else _asm_stock_scan_rows()
+        self.calls: list[tuple[str, dict]] = []
+        self.response = {
+            "status": "success",
+            "count": raw.get("count", len(raw.get("rows") or [])),
+            "rows": raw.get("rows") or [],
+            "message": raw.get("result", ""),
+        }
+
+    async def call(self, method, params):
+        self.calls.append((method, params))
+        if method == "nx_list_assembly_stock":
+            return self.response
+        raise AssertionError("unexpected method " + method)
+
+
+@pytest.mark.asyncio
+async def test_list_assembly_stock_roundtrip(tmp_path: Path):
+    server = create_server(AsmStockBridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_assembly_stock", {})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["count"] == 2
+    r0 = sc["rows"][0]
+    assert r0["part"] == "C:/w/shaft46.prt" and r0["qty"] == 3
+    assert r0["bodies"][0]["cylinders"][0]["radius"] == 15.0
+    assert r0["attrs"] == {"MATERIAL": "45钢"}
+    # 板类原型行：1 body 无圆柱（方料路线）
+    assert sc["rows"][1]["body_count"] == 1
+    assert sc["rows"][1]["bodies"][0]["cylinders"] == []
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_csv(tmp_path: Path):
+    server = create_server(AsmStockBridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list", {"path": "asm46.csv"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["path"].endswith("asm46.csv")
+    with open(tmp_path / "asm46.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    header = lines[0].split(",")
+    for col in ("零件", "数量", "规格", "单件毛坯质量kg", "合计毛坯质量kg"):
+        assert col in header
+    # 轴类（z 向最长+平行解析圆柱）→ 棒料 Ø34×124，qty=3 合计=单件×3
+    assert "shaft46.prt" in lines[1] and ",3," in lines[1]
+    assert "Ø34×124" in lines[1] and "棒料" in lines[1]
+    one = float(lines[1].split(",")[10])
+    total = float(lines[1].split(",")[11])
+    assert abs(total - one * 3) < 1e-6
+    assert abs(one - 0.884) < 0.01   # π×17²×124 mm³ × 7.85 g/cm³
+    # 板类（无平行圆柱）→ 方料 104×84×14，qty=1
+    assert "plate46.prt" in lines[2] and "104×84×14" in lines[2]
+    assert "方料" in lines[2] and ",1," in lines[2]
+    assert "total blank mass" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_xlsx(tmp_path: Path):
+    server = create_server(AsmStockBridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list",
+            {"path": "asm46.csv", "fmt": "xlsx"})
+
+    assert result.is_error is False
+    assert result.structured_content["path"].endswith("asm46.xlsx")
+    with zipfile.ZipFile(tmp_path / "asm46.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "装配下料清单" in wb
+    assert "shaft46.prt" in sheet and "合计毛坯质量kg" in sheet
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_no_assembly(tmp_path: Path):
+    empty = {"ok": True, "count": 0, "rows": [], "result": "no components"}
+    server = create_server(AsmStockBridge(empty), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list", {"path": "none.csv"})
+
+    assert result.is_error is True
+    assert "NX_NO_ASSEMBLY" in result.content[0].text
+    assert not (tmp_path / "none.csv").exists()   # nothing written
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_no_bodies(tmp_path: Path):
+    # 全部原型无实体（未加载/无特征）→ NX_NO_BODIES，不落文件
+    rows = [{"part": "C:/w/x.prt", "name": "x", "qty": 2,
+             "body_count": 0, "bodies": [], "attrs": {}}]
+    scan = {"ok": True, "count": 1, "rows": rows,
+            "result": "planning feed: 1 part(s), 0 solid body(ies)"}
+    server = create_server(AsmStockBridge(scan), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list", {"path": "none.csv"})
+
+    assert result.is_error is True
+    assert "NX_NO_BODIES" in result.content[0].text
+    assert not (tmp_path / "none.csv").exists()   # nothing written
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_no_body_part_kept(tmp_path: Path):
+    # 有实体的件正常出格 + 无实体的件保留行（备注点名），绝不静默丢
+    rows = _asm_stock_scan_rows()["rows"]
+    rows.append({"part": "C:/w/ghost46.prt", "name": "ghost", "qty": 5,
+                 "body_count": 0, "bodies": [], "attrs": {}})
+    scan = {"ok": True, "count": 3, "rows": rows,
+            "result": "planning feed: 3 part(s)"}
+    server = create_server(AsmStockBridge(scan), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list", {"path": "mixed.csv"})
+
+    assert result.is_error is False
+    with open(tmp_path / "mixed.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    assert "ghost46.prt" in text
+    assert "未取到实体" in text
+    assert "1 part(s) had no solid body" in result.structured_content["message"]

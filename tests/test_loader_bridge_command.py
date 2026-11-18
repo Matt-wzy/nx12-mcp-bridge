@@ -2982,3 +2982,57 @@ def test_sketch_rectangle_corners_convert_to_center_wh():
          "corner1": {"x": 20.0, "y": 5.0},
          "corner2": {"x": 10.0, "y": -5.0}},
     ) == "nx_sketch_rectangle SKETCH_1 15 0 10 10"
+
+
+# ---- 装配下料数据源 (nx_list_assembly_stock, shift 46) ---------------------
+
+def test_asm_stock_wire_format():
+    # read-only scan, no parameters - one row per DISTINCT prototype part,
+    # bodies scanned in prototype space (placement-independent)
+    assert _command("nx_list_assembly_stock", {}) == "nx_list_assembly_stock"
+
+
+def test_adapt_asm_stock_rows():
+    # 44 班教训：新 C# 命令必须同时登记 _adapt——未登记时响应被裁成
+    # {status,message}，rows 静默消失
+    from nx_mcp.loader_bridge import _adapt
+
+    resp = _adapt(
+        "nx_list_assembly_stock",
+        {},
+        {
+            "ok": True,
+            "count": 2,
+            "rows": [
+                {
+                    "part": "C:/w/shaft.prt", "name": "shaft", "qty": 3,
+                    "body_count": 1,
+                    "bodies": [{
+                        "bbox_min": [-15.0, -15.0, -60.0],
+                        "bbox_max": [15.0, 15.0, 60.0],
+                        "volume_mm3": 169646.0,
+                        "cylinders": [{"axis": [0, 0, 1], "point": [0, 0, 0],
+                                       "radius": 15.0}],
+                    }],
+                    "attrs": {"MATERIAL": "45钢", "GB": "GB/T 702"},
+                },
+                {
+                    "part": "C:/w/plate.prt", "name": "plate", "qty": 1,
+                    "body_count": 0, "bodies": [], "attrs": {},
+                },
+            ],
+            "result": "planning feed: 2 distinct prototype part(s)",
+        },
+    )
+    assert resp["status"] == "success" and resp["count"] == 2
+    r0 = resp["rows"][0]
+    assert r0["part"] == "C:/w/shaft.prt" and r0["qty"] == 3
+    assert r0["body_count"] == 1
+    assert r0["bodies"][0]["bbox_max"] == [15.0, 15.0, 60.0]
+    assert r0["bodies"][0]["cylinders"][0]["radius"] == 15.0
+    assert r0["attrs"] == {"MATERIAL": "45钢", "GB": "GB/T 702"}
+    # 未加载/无实体原型保留行（body_count=0），绝不静默丢
+    r1 = resp["rows"][1]
+    assert r1["body_count"] == 0 and r1["bodies"] == []
+    assert r1["attrs"] == {}
+    assert resp["message"] == "planning feed: 2 distinct prototype part(s)"
