@@ -736,6 +736,10 @@ public static class NX_MCP_Loader
                 return CreateSymbThreadCmd(parts);
             case "nx_probe_symb_thread":
                 return ProbeSymbThread(parts);
+            case "nx_probe_symb_ask":
+                return ProbeSymbAsk(parts);
+            case "nx_probe_symb_createm":
+                return ProbeSymbCreateM(parts);
             case "nx_probe_sxline":
                 return ProbeSxline(parts);
             case "nx_probe_viewcurves":
@@ -14102,6 +14106,280 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("probe_symb_thread failed: " + e.Message);
+        }
+    }
+
+    // ---- F1 ask-back route (2026-11-18 shift 41b) ---------------------------
+    // F1 trace verdict: the GUI symbolic thread does NOT go through the
+    // libufun.dll UF_MODL_*symb_thread* exports (hooks live for the whole
+    // GUI operation, zero events - the legacy dialog drives internal C++).
+    // So instead of diffing the GUI's create call we ASK the GUI-created
+    // thread feature for its parameters - NX's own ground truth - and
+    // optionally replay a create with exactly those values on the same
+    // faces. Ask is <OF> (NX fills the struct), a direction the proven-
+    // correct marshal never exercises; to stay wrapper-independent we
+    // P/Invoke the native exports with our own layout from
+    // uf_modl_types.h:2286 (cyl@0 start@4 axis@8(24B) 5 int @0x20..0x34,
+    // 9 char* @0x38..0x78, logical internal @0x80, buffer 0x88) and read
+    // the ANSI strings out of the char* slots ourselves. NX-allocated
+    // strings are freed via UF_MODL_free_symb_thread_data before the
+    // buffer is released. Replay strings are OUR allocations (freed here,
+    // never via free_symb_thread_data).
+    [DllImport("libufun.dll", EntryPoint = "UF_MODL_ask_symb_thread_parms")]
+    private static extern int UFAskSymbThreadRaw(int thread_obj_id, IntPtr parameters);
+
+    [DllImport("libufun.dll", EntryPoint = "UF_MODL_free_symb_thread_data")]
+    private static extern void UFFreeSymbThreadDataRaw(IntPtr thread);
+
+    [DllImport("libufun.dll", EntryPoint = "UF_MODL_create_symb_thread")]
+    private static extern int UFCreateSymbThreadRaw(IntPtr parameters, out int thread_obj_id);
+
+    private static readonly string[] _SYMB_THREAD_SLOTS = new string[] {
+        "length", "form", "method", "callout", "major_dia",
+        "minor_dia", "tapped_dia", "pitch", "angle" };
+
+    private static string ProbeSymbAsk(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_probe_symb_ask <feature_spec> [replay=1]");
+        if (_session == null) _session = Session.GetSession();
+        Feature tf = ResolveFeatureSpec(parts[1]);
+        if (tf == null)
+            return ErrJson("thread feature not found: " + parts[1]
+                + " (see nx_list_features)");
+        bool replay = (parts.Length > 2 && parts[2].Trim() == "replay=1");
+
+        IntPtr askBuf = Marshal.AllocHGlobal(0x88);
+        Marshal.Copy(new byte[0x88], 0, askBuf, 0x88);
+        int rc = UFAskSymbThreadRaw((int)(object)tf.Tag, askBuf);
+        if (rc != 0)
+        {
+            Marshal.FreeHGlobal(askBuf);
+            return ErrJson("ask_symb_thread_parms failed ret=0x" +
+                rc.ToString("x") + " on feature '" + parts[1] + "'");
+        }
+        var sb = new StringBuilder();
+        sb.Append("{\"ok\":true,\"feature_name\":\"").Append(Esc(SafeFeatName(tf)))
+          .Append("\",\"tag\":").Append((int)(object)tf.Tag)
+          .Append(",\"cyl_face\":").Append(Marshal.ReadInt32(askBuf, 0x00))
+          .Append(",\"start_face\":").Append(Marshal.ReadInt32(askBuf, 0x04));
+        double[] axis = new double[3];
+        Marshal.Copy(askBuf + 8, axis, 0, 3);
+        sb.Append(",\"axis\":[").Append(V3(axis[0])).Append(',')
+          .Append(V3(axis[1])).Append(',').Append(V3(axis[2])).Append(']');
+        for (int i = 0; i < 5; i++)
+            sb.Append(",\"").Append(new string[] { "include_instances",
+                "rotation", "length_flag", "tapered", "num_starts" }[i])
+              .Append("\":").Append(Marshal.ReadInt32(askBuf, 0x20 + i * 4));
+        var slotVals = new string[9];
+        for (int i = 0; i < 9; i++)
+        {
+            IntPtr p = Marshal.ReadIntPtr(askBuf, 0x38 + i * 8);
+            slotVals[i] = (p == IntPtr.Zero) ? "" : Marshal.PtrToStringAnsi(p);
+            sb.Append(",\"").Append(_SYMB_THREAD_SLOTS[i]).Append("\":\"")
+              .Append(Esc(slotVals[i])).Append('"');
+        }
+        sb.Append(",\"internal\":").Append(Marshal.ReadInt32(askBuf, 0x80));
+
+        if (!replay)
+        {
+            UFFreeSymbThreadDataRaw(askBuf);
+            Marshal.FreeHGlobal(askBuf);
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        // replay=1: create with EXACTLY the asked values on the SAME faces.
+        // The asked data is what NX stored for the GUI thread, so a replay
+        // failure would mean the wall is pre-state (dialog-only), not data.
+        IntPtr repBuf = Marshal.AllocHGlobal(0x88);
+        Marshal.Copy(new byte[0x88], 0, repBuf, 0x88);
+        var repStrs = new IntPtr[9];
+        int beforeCount = _part.Features.ToArray().Length;
+        int rc2 = -1;
+        int newTag = 0;
+        try
+        {
+            Marshal.WriteInt32(repBuf, 0x00, Marshal.ReadInt32(askBuf, 0x00));
+            Marshal.WriteInt32(repBuf, 0x04, Marshal.ReadInt32(askBuf, 0x04));
+            Marshal.Copy(askBuf + 8, axis, 0, 3);
+            Marshal.Copy(axis, 0, repBuf + 8, 3);
+            for (int i = 0; i < 5; i++)
+                Marshal.WriteInt32(repBuf, 0x20 + i * 4,
+                    Marshal.ReadInt32(askBuf, 0x20 + i * 4));
+            for (int i = 0; i < 9; i++)
+            {
+                repStrs[i] = Marshal.StringToHGlobalAnsi(slotVals[i]);
+                Marshal.WriteIntPtr(repBuf, 0x38 + i * 8, repStrs[i]);
+            }
+            Marshal.WriteInt32(repBuf, 0x80, Marshal.ReadInt32(askBuf, 0x80));
+            rc2 = UFCreateSymbThreadRaw(repBuf, out newTag);
+        }
+        finally
+        {
+            foreach (IntPtr p in repStrs)
+                if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
+            Marshal.FreeHGlobal(repBuf);
+        }
+        UFFreeSymbThreadDataRaw(askBuf);
+        Marshal.FreeHGlobal(askBuf);
+
+        int afterCount = _part.Features.ToArray().Length;
+        sb.Append(",\"replay\":{\"ret\":").Append(rc2)
+          .Append(",\"ret_hex\":\"0x").Append(rc2.ToString("x")).Append('"')
+          .Append(",\"new_tag\":").Append(newTag)
+          .Append(",\"features_before\":").Append(beforeCount)
+          .Append(",\"features_after\":").Append(afterCount)
+          .Append(",\"created\":").Append(afterCount > beforeCount
+              || newTag != 0 ? "true" : "false")
+          .Append('}');
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    private static string SafeFeatName(Feature f)
+    {
+        try { return f.GetFeatureName() ?? ""; } catch { return ""; }
+    }
+
+    // Raw native create with our own 0x88 layout (see ProbeSymbAsk) - the
+    // variant matrix driver. Strings are OUR allocations, freed here (never
+    // via UF_MODL_free_symb_thread_data, which belongs to ask-allocated
+    // buffers).
+    private static int SymbThreadCreateRaw(int cylFace, int startFace, double[] axis,
+        int incl, int rot, int lf, int tapered, int nstarts,
+        string length, string form, string method, string callout,
+        string major, string minor, string tapped, string pitch, string angle,
+        int internalFlag, out int newTag)
+    {
+        newTag = 0;
+        IntPtr buf = Marshal.AllocHGlobal(0x88);
+        Marshal.Copy(new byte[0x88], 0, buf, 0x88);
+        var strs = new IntPtr[9];
+        int rc;
+        try
+        {
+            Marshal.WriteInt32(buf, 0x00, cylFace);
+            Marshal.WriteInt32(buf, 0x04, startFace);
+            Marshal.Copy(axis, 0, buf + 8, 3);
+            Marshal.WriteInt32(buf, 0x20, incl);
+            Marshal.WriteInt32(buf, 0x24, rot);
+            Marshal.WriteInt32(buf, 0x28, lf);
+            Marshal.WriteInt32(buf, 0x2C, tapered);
+            Marshal.WriteInt32(buf, 0x30, nstarts);
+            string[] vals = new string[] { length, form, method, callout,
+                major, minor, tapped, pitch, angle };
+            for (int i = 0; i < 9; i++)
+            {
+                strs[i] = Marshal.StringToHGlobalAnsi(vals[i] ?? "");
+                Marshal.WriteIntPtr(buf, 0x38 + i * 8, strs[i]);
+            }
+            Marshal.WriteInt32(buf, 0x80, internalFlag);
+            rc = UFCreateSymbThreadRaw(buf, out newTag);
+        }
+        finally
+        {
+            foreach (IntPtr p in strs)
+                if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
+            Marshal.FreeHGlobal(buf);
+        }
+        return rc;
+    }
+
+    // nx_probe_symb_createm <body_id> <cyl_idx> <start_idx>  (2026-11-18
+    // shift 41b, retained unexposed) — controlled variant matrix from the
+    // F1 ask-back ground truth (GUI thread on _model2: callout=M30_X_1.0
+    // NX-table format, form=GB193, method=Cut, rotation=1 RIGHT_HAND,
+    // length_flag=0 FIXED_LENGTH + length expression, NON_TAPERED,
+    // num_starts=1, include_instances=0). Header doc: with a callout the
+    // dia/pitch values are READ FROM THE THREAD TABLE (structure values
+    // ignored except length) - so the callout must match the table
+    // exactly, which the old ten-variant probe ("M60x1.5") never did.
+    // Constants decoded from uf_modl_types.h:144-151: FIXED_LENGTH=0,
+    // FULL_THREAD=1, RIGHT_HAND=1, LEFT_HAND=2, TAPERED=1, NON_TAPERED=0
+    // (the old probe never tried length_flag=0).
+    private static string ProbeSymbCreateM(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 4)
+            return ErrJson("usage: nx_probe_symb_createm <body_id> <cyl_idx> <start_idx>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part");
+            try { _session.ApplicationSwitchImmediate("UG_APP_MODELING"); }
+            catch (Exception ea) { Log("app switch warn: " + ea.Message); }
+            Body body = GetBody(parts[1]);
+            Face[] faces = body.GetFaces();
+            int cylIdx = int.Parse(parts[2], CultureInfo.InvariantCulture);
+            int stIdx = int.Parse(parts[3], CultureInfo.InvariantCulture);
+            int cylTag = (int)(object)faces[cylIdx].Tag;
+            int stTag = (int)(object)faces[stIdx].Tag;
+
+            double[] sDir = new double[3];
+            double[] sPt = new double[3];
+            double[] sBox = new double[6];
+            double sRad = 0.0, sRadData = 0.0;
+            int sType = 0, sNorm = 0;
+            NXOpen.UF.UFSession.GetUFSession().Modl.AskFaceData(
+                (Tag)(object)stTag, out sType, sPt, sDir, sBox, out sRad, out sRadData, out sNorm);
+            double[] axis = new double[] { -sDir[0], -sDir[1], -sDir[2] };
+
+            // name, callout, form, lf, length
+            var variants = new List<object[]> {
+                new object[] { "table_fixed_lf0", "M30_X_1.0", "GB193", 0, "10" },
+                new object[] { "table_full_lf1", "M30_X_1.0", "GB193", 1, "" },
+                new object[] { "table_fixed_withvals", "M30_X_1.0", "GB193", 0, "10" },
+                new object[] { "manual_nocallout", "", "GB193", 0, "10" },
+                new object[] { "table_xformat", "M30x1.0", "GB193", 0, "10" },
+                new object[] { "table_form_metric", "M30_X_1.0", "Metric", 0, "10" },
+            };
+            var results = new List<string>();
+            int beforeCount = _part.Features.ToArray().Length;
+            for (int v = 0; v < variants.Count; v++)
+            {
+                var va = variants[v];
+                bool withVals = ((string)va[0]) == "table_fixed_withvals";
+                bool manual = ((string)va[0]) == "manual_nocallout";
+                int newTag;
+                int rc = SymbThreadCreateRaw(
+                    cylTag, stTag, axis,
+                    0,               // include_instances = NO_INSTANCES (GUI value)
+                    1,               // rotation = RIGHT_HAND (GUI value)
+                    (int)va[3],      // length_flag
+                    0,               // tapered = NON_TAPERED (GUI value)
+                    1,               // num_starts (GUI value)
+                    (string)va[4],   // length
+                    (string)va[2],   // form
+                    "Cut",           // method (GUI value)
+                    (string)va[1],   // callout
+                    withVals || manual ? "30" : "",
+                    withVals || manual ? "28.917" : "",
+                    manual ? "" : (withVals ? "30" : ""),
+                    manual || withVals ? "1.0" : "",
+                    manual || withVals ? "60" : "",
+                    0,               // internal = external (GUI value)
+                    out newTag);
+                int afterCount = _part.Features.ToArray().Length;
+                results.Add("{\"v\":" + v + ",\"name\":\"" + va[0] +
+                    "\",\"ret\":" + rc + ",\"ret_hex\":\"0x" + rc.ToString("x") +
+                    "\",\"new_tag\":" + newTag +
+                    ",\"features_after\":" + afterCount + "}");
+                if (afterCount > beforeCount) beforeCount = afterCount;
+            }
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"cyl_face\":").Append(cylTag)
+              .Append(",\"start_face\":").Append(stTag)
+              .Append(",\"axis\":[").Append(V3(axis[0])).Append(',')
+              .Append(V3(axis[1])).Append(',').Append(V3(axis[2])).Append(']')
+              .Append(",\"variants\":[").Append(string.Join(",", results))
+              .Append("]}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("probe_symb_createm failed: " + e.Message);
         }
     }
 
