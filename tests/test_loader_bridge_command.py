@@ -2911,3 +2911,74 @@ def test_list_op_faces_adapt_rows():
     assert resp["rows"][0] == {
         "body_id": "BODY_1", "face_index": 3, "tag": 11, "op": "5"}
     assert resp["message"] == "found 2 op-tagged face(s)"
+
+
+# ---- 模型侧螺纹清单 (nx_list_threads, shift 45) ----------------------------
+
+def test_list_threads_wire_format():
+    # read-only scan, no parameters - the loader asks every feature and
+    # non-thread features just fail the ask (never an error)
+    assert _command("nx_list_threads", {}) == "nx_list_threads"
+
+
+def test_adapt_list_threads_rows():
+    from nx_mcp.loader_bridge import _adapt
+
+    resp = _adapt(
+        "nx_list_threads",
+        {},
+        {
+            "ok": True,
+            "features_scanned": 5,
+            "count": 1,
+            "rows": [
+                {
+                    "feature_name": "THREAD(1)", "feature_tag": 101,
+                    "body_id": "BODY_1", "face_index": 3,
+                    "cyl_face": 55501, "start_face": 55502,
+                    "axis": [0.0, 0.0, 1.0],
+                    "internal": 1, "length_flag": 0, "tapered": 0,
+                    "num_starts": 2, "include_instances": 0, "rotation": 2,
+                    "length": "17.5", "form": "GB193T", "method": "Cut",
+                    "callout": "M6_X_1.0", "major_dia": "6.000",
+                    "minor_dia": "4.917", "tapped_dia": "4.917",
+                    "pitch": "1.00", "angle": "60",
+                },
+            ],
+            "result": "scanned 5 feature(s), found 1 symbolic thread(s)",
+        },
+    )
+    assert resp["status"] == "success"
+    assert resp["features_scanned"] == 5 and resp["count"] == 1
+    row = resp["rows"][0]
+    assert row["body_id"] == "BODY_1" and row["face_index"] == 3
+    assert row["internal"] is True and row["tapered"] is False
+    assert row["num_starts"] == 2 and row["rotation"] == 2
+    assert row["axis"] == [0.0, 0.0, 1.0]
+    assert row["callout"] == "M6_X_1.0" and row["form"] == "GB193T"
+    assert row["pitch"] == "1.00"
+    # a thread on an unregistered host keeps the empty id / -1 index
+    legacy = _adapt("nx_list_threads", {},
+                    {"ok": True, "features_scanned": 0, "count": 0,
+                     "rows": [], "result": "found 0"})
+    assert legacy["rows"] == [] and legacy["message"] == "found 0"
+
+
+def test_sketch_rectangle_corners_convert_to_center_wh():
+    # 45 班修复：certified 层 corner1/corner2（对角点）此前被直传，
+    # loader 按 cx cy w h 解释——照文档调用的调用方静默画出错位矩形
+    # （探针实证 corner (10,-5)-(20,5) 出 20x5 错位矩形）。wire 层做
+    # 角点→中心+宽高换算；直连管道的 cx cy w h 格式不受影响。
+    assert _command(
+        "nx_sketch_rectangle",
+        {"sketch_id": "SKETCH_1",
+         "corner1": {"x": 10.0, "y": -5.0},
+         "corner2": {"x": 20.0, "y": 5.0}},
+    ) == "nx_sketch_rectangle SKETCH_1 15 0 10 10"
+    # 反对角与任意象限同形（abs 宽高）
+    assert _command(
+        "nx_sketch_rectangle",
+        {"sketch_id": "SKETCH_1",
+         "corner1": {"x": 20.0, "y": 5.0},
+         "corner2": {"x": 10.0, "y": -5.0}},
+    ) == "nx_sketch_rectangle SKETCH_1 15 0 10 10"

@@ -842,10 +842,21 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         return "nx_sketch_line %s %s %s %s %s" % (
             params["sketch_id"], _fmt(x1), _fmt(y1), _fmt(x2), _fmt(y2))
     if method == "nx_sketch_rectangle":
+        # Loader 语义: nx_sketch_rectangle <sk> cx cy w h（中心+宽高，
+        # loader SketchRectangle usage 写明——36 班教训）。
+        # certified 层参数是 corner1/corner2（对角点）：wire 层做
+        # 角点→中心+宽高换算。45 班修复：此前 corner 值被直传、loader
+        # 当 cx/cy/w/h 解释，照文档调 corner 的调用方静默画出错位矩形
+        # （探针实证 corner (10,-5)-(20,5) 出 20x5 错位矩形）。
+        # 直连管道的调用方继续按 cx cy w h 原格式，不受影响。
         x1, y1 = _p2(params, "corner1")
         x2, y2 = _p2(params, "corner2")
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        w = abs(x2 - x1)
+        h = abs(y2 - y1)
         return "nx_sketch_rectangle %s %s %s %s %s" % (
-            params["sketch_id"], _fmt(x1), _fmt(y1), _fmt(x2), _fmt(y2))
+            params["sketch_id"], _fmt(cx), _fmt(cy), _fmt(w), _fmt(h))
     if method == "nx_sketch_circle":
         cx, cy = _p2(params, "center")
         return "nx_sketch_circle %s %s %s %s" % (
@@ -1081,6 +1092,11 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if bid:
             cmd += " " + bid
         return cmd
+    if method == "nx_list_threads":
+        # read-only symbolic-thread scan (shift 45): no parameters - the
+        # loader asks every feature and non-thread features just fail the
+        # ask (counted into features_scanned, never an error)
+        return "nx_list_threads"
     if method == "nx_set_dimension_value":
         return "nx_set_dimension_value %s %s" % (
             _fmt(float(params["target_size"])),
@@ -1515,6 +1531,44 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "count": int(resp.get("count", len(boxes))),
             "unregistered": int(resp.get("unregistered", 0)),
             "rows": boxes,
+            "message": msg,
+        }
+    # ---- symbolic-thread scan (螺纹加工清单数据源, shift 45) ---------------
+    if method == "nx_list_threads":
+        rows = []
+        for r in resp.get("rows") or []:
+            if isinstance(r, dict):
+                rows.append(
+                    {
+                        "feature_name": str(r.get("feature_name", "")),
+                        "feature_tag": int(r.get("feature_tag", 0)),
+                        "body_id": str(r.get("body_id", "")),
+                        "face_index": int(r.get("face_index", -1)),
+                        "cyl_face": int(r.get("cyl_face", 0)),
+                        "start_face": int(r.get("start_face", 0)),
+                        "axis": [float(v) for v in (r.get("axis") or [])],
+                        "internal": bool(r.get("internal", 0)),
+                        "length_flag": int(r.get("length_flag", 0)),
+                        "tapered": bool(r.get("tapered", 0)),
+                        "num_starts": int(r.get("num_starts", 1)),
+                        "include_instances": int(r.get("include_instances", 0)),
+                        "rotation": int(r.get("rotation", 0)),
+                        "length": str(r.get("length", "")),
+                        "form": str(r.get("form", "")),
+                        "method": str(r.get("method", "")),
+                        "callout": str(r.get("callout", "")),
+                        "major_dia": str(r.get("major_dia", "")),
+                        "minor_dia": str(r.get("minor_dia", "")),
+                        "tapped_dia": str(r.get("tapped_dia", "")),
+                        "pitch": str(r.get("pitch", "")),
+                        "angle": str(r.get("angle", "")),
+                    }
+                )
+        return {
+            "status": "success",
+            "features_scanned": int(resp.get("features_scanned", 0)),
+            "count": int(resp.get("count", len(rows))),
+            "rows": rows,
             "message": msg,
         }
     # ---- selection reflux + face provenance (made_by) -----------------------

@@ -79,6 +79,8 @@ from nx_mcp.contracts import (
     ThreadCalloutListResult,
     ThreadCalloutRow,
     ThreadFormInfo,
+    ThreadListResult,
+    ThreadRow,
     StockListResult,
     StockListRow,
     StockResult,
@@ -1692,6 +1694,234 @@ def _load_thread_tables(base_dir: str | None = None) -> dict[str, dict]:
     return tables
 
 
+# ---- 模型侧螺纹清单 (nx_list_threads / nx_export_thread_list, shift 45) ----
+#
+# The model-side scan (C# nx_list_threads, UF_MODL_ask_symb_thread_parms on
+# every feature) already carries the NX-stored thread parameters; the missing
+# piece for a machining list (螺纹加工清单) is the thread-table row - tap
+# drill (攻丝底孔) for internal threads, blank shaft dia (杆径) for external
+# ones - which joins on the character-exact (form, callout) pair the ask-back
+# echoes (shift-42/43 semantics: callouts match CHARACTER-EXACT within their
+# form family, so the join is exact too).
+
+_THREAD_HAND_BY_ROTATION = {1: "right", 2: "left"}
+
+# NX12 stores thread parameters as sketch expressions ("p11=30 // Used By
+# ...", the 42 班 GUI ask-back showed the same form); a plain number also
+# appears on manual threads. Used for the internal-thread derivation below.
+_THREAD_EXPR_NUM_RE = re.compile(r"^[pP]\d+\s*=\s*(-?\d+(?:\.\d+)?)")
+
+
+def _slot_num(raw: str) -> float | None:
+    """Numeric value of one NX-stored thread slot (tapped_dia/major_dia/...).
+
+    Expression form "pNN=<number> // ..." yields the number; a plain numeric
+    string parses directly. None when the slot is empty or unparseable."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    m = _THREAD_EXPR_NUM_RE.match(s)
+    if m:
+        return float(m.group(1))
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _derive_thread_internal(row: dict[str, Any]) -> bool:
+    """Hole-vs-rod classification of one thread row (2026-11-19 shift 45,
+    live-proven 4-sample matrix).
+
+    The ask-back logical-internal flag at layout offset 0x80 is UNUSABLE:
+    every UF- or GUI-created thread in this NX12 build reads back 1 there,
+    regardless of what create wrote (rod thread created with internal=0
+    reads 1; bore thread created with internal=1 reads 1). NX instead
+    records the REAL classification in the tapped_dia slot - derived from
+    the geometry at create time:
+      tapped == major -> EXTERNAL thread (bolt; tap drill meaningless,
+                         NX stores the major)
+      tapped == minor (or < major) -> INTERNAL thread (hole; tapped is the
+                         tap-drill/minor)
+    Unparseable slots fall back to the raw ask flag (manual threads)."""
+    n_tap = _slot_num(row.get("tapped_dia"))
+    n_maj = _slot_num(row.get("major_dia"))
+    n_min = _slot_num(row.get("minor_dia"))
+    if n_tap is not None and n_maj is not None:
+        if abs(n_tap - n_maj) <= 1e-6:
+            return False
+        if n_min is not None and abs(n_tap - n_min) <= 1e-6:
+            return True
+        if n_tap < n_maj:
+            return True
+    return bool(row.get("internal"))
+
+
+def _thread_table_join(tables: dict[str, dict], form: str, callout: str):
+    """Look one (form, callout) pair up in the parsed thread tables.
+
+    Returns (entry, unit) when the family AND the callout hit, else None.
+    The join is character-exact - the same rule NX's own thread-table match
+    uses (shift-44 live semantics), so a manual thread whose callout never
+    came from a table family simply misses."""
+    fam = tables.get(str(form or "").strip())
+    if not fam:
+        return None
+    target = str(callout or "").strip()
+    for e in fam.get("entries") or []:
+        if str(e.get("callout", "")) == target:
+            return e, str(fam.get("unit", ""))
+    return None
+
+
+def _join_thread_rows(rows: list[dict[str, Any]],
+                      tables: dict[str, dict]) -> tuple[list[dict[str, Any]], int]:
+    """Add hand/full_thread/tap_drill/shaft_dia/table_unit/matched to raw
+    scan rows. Returns (joined_rows, unmatched_count) - unmatched rows are
+    KEPT (never silently dropped) with matched=False and empty table cells.
+    The table columns are type-filtered: tap_drill (攻丝底孔) is the
+    internal-thread column, shaft_dia (杆径) the external one - the other
+    column stays empty so the machining list never shows a meaningless
+    value (a tap drill on a bolt blank is not a thing)."""
+    joined: list[dict[str, Any]] = []
+    unmatched = 0
+    for r in rows:
+        tr = dict(r)
+        tr["hand"] = _THREAD_HAND_BY_ROTATION.get(
+            int(r.get("rotation", 0) or 0), "")
+        tr["full_thread"] = int(r.get("length_flag", 0) or 0) == 1
+        # NX12 ask@0x80 恒 1（45 班 4 样本实证）——internal 改由 tapped vs
+        # major/minor 推导（见 _derive_thread_internal），原始标志入
+        # internal_uf 供取证
+        tr["internal"] = _derive_thread_internal(r)
+        tr["internal_uf"] = bool(r.get("internal"))
+        tr["matched"] = False
+        tr["tap_drill"] = ""
+        tr["shaft_dia"] = ""
+        tr["table_unit"] = ""
+        hit = _thread_table_join(tables, r.get("form", ""), r.get("callout", ""))
+        if hit:
+            entry, unit = hit
+            tr["matched"] = True
+            if tr["internal"]:
+                tr["tap_drill"] = str(entry.get("tap_drill", ""))
+            else:
+                tr["shaft_dia"] = str(entry.get("shaft", ""))
+            tr["table_unit"] = unit
+        else:
+            unmatched += 1
+        joined.append(tr)
+    return joined, unmatched
+
+
+def _thread_num(raw: str) -> float | str:
+    """Numeric cell for the thread list when the value parses, else the raw
+    string. NX12 UF/GUI threads store sketch expressions ("p73=30 // Used
+    By ...") - the pNN= prefix is stripped via _slot_num so the machining
+    list carries clean numbers (45 班); an empty cell stays empty so Excel
+    filters treat it as not-applicable."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    n = _slot_num(s)
+    if n is not None:
+        return n
+    return s
+
+
+def _thread_row_values(i: int, t: dict[str, Any]) -> list[object]:
+    """One 螺纹加工清单 row (CSV and xlsx share the exact column set)."""
+    return [
+        i,
+        str(t.get("body_id", "")),
+        int(t.get("face_index", -1)),
+        "内螺纹" if t.get("internal") else "外螺纹",
+        str(t.get("callout", "")),
+        str(t.get("form", "")),
+        _thread_num(t.get("pitch")),
+        _thread_num(t.get("major_dia")),
+        _thread_num(t.get("minor_dia")),
+        _thread_num(t.get("tap_drill")),
+        _thread_num(t.get("shaft_dia")),
+        str(t.get("table_unit", "")),
+        "全长" if t.get("full_thread") else _thread_num(t.get("length")),
+        {"right": "右旋", "left": "左旋"}.get(str(t.get("hand", "")), ""),
+        int(t.get("num_starts", 1) or 1),
+        str(t.get("method", "")),
+        str(t.get("feature_name", "")),
+        "是" if t.get("matched") else "否",
+    ]
+
+
+_THREAD_LIST_HEADER = [
+    "no", "体", "面", "类型", "规格代号", "标准族", "螺距", "大径", "小径",
+    "攻丝底孔", "杆径", "单位", "螺纹长度", "旋向", "线数", "加工方式",
+    "特征名", "表匹配",
+]
+_THREAD_LIST_WIDTHS = [5, 9, 6, 8, 12, 10, 7, 8, 8, 9, 8, 6, 10, 6, 6, 9, 14, 7]
+
+
+def _thread_summary(rows: list[dict[str, Any]]) -> str:
+    """Per-callout totals + internal/external split for the export message
+    (the hole-table d8x4 style)."""
+    counts: dict[str, int] = {}
+    nInt = nExt = 0
+    for t in rows:
+        key = "%s|%s" % (t.get("form", ""), t.get("callout", ""))
+        counts[key] = counts.get(key, 0) + 1
+        if t.get("internal"):
+            nInt += 1
+        else:
+            nExt += 1
+    parts = ["%s x%d" % (k, v) for k, v in sorted(counts.items())]
+    return "内螺纹 %d / 外螺纹 %d; %s" % (
+        nInt, nExt, " ".join(parts) if parts else "no threads")
+
+
+def _write_thread_csv(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the thread machining list as CSV (utf-8-sig so Excel opens it)."""
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(_THREAD_LIST_HEADER)
+        for i, t in enumerate(rows, start=1):
+            writer.writerow(_thread_row_values(i, t))
+    unmatched = sum(1 for t in rows if not t.get("matched"))
+    return "exported %d thread(s) to %s; %s%s" % (
+        len(rows), out_abs, _thread_summary(rows),
+        "; %d row(s) missed the thread table (表匹配=否)" % unmatched
+        if unmatched else "")
+
+
+def _write_thread_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+    """Write the thread machining list as a real .xlsx via the shared
+    writer - one flat frozen-header sheet 螺纹清单, same columns as the CSV."""
+    out_abs = _write_table_xlsx(
+        path, "螺纹清单", _THREAD_LIST_HEADER,
+        [_thread_row_values(i, t) for i, t in enumerate(rows, start=1)],
+        widths=_THREAD_LIST_WIDTHS,
+    )
+    unmatched = sum(1 for t in rows if not t.get("matched"))
+    return "exported %d thread(s) to %s (xlsx); %s%s" % (
+        len(rows), out_abs, _thread_summary(rows),
+        "; %d row(s) missed the thread table (表匹配=否)" % unmatched
+        if unmatched else "")
+
+
+async def _scan_model_threads(call) -> dict[str, Any]:
+    """One nx_list_threads scan through the bridge, rows adapted (the
+    bridge ``call`` is passed in - the tool closures own it)."""
+    resp = await call("nx_list_threads", {})
+    return {
+        "rows": resp.get("rows") or [],
+        "features_scanned": int(resp.get("features_scanned", 0)),
+        "message": resp.get("message") or "ok",
+    }
+
+
 # ---- 下料规格清单 (nx_export_stock_list, 2026-11-19 shift 44) ---------------
 #
 # Read-only blank-stock planning (下料规格/材料定额): per registered solid
@@ -1922,6 +2152,14 @@ CERTIFIED_TOOL_NAMES = {
     # form=即表段名；零 NX 流量纯 Python——callout 合法值可编程枚举，
     # 配套 docs/螺纹表callout清单.md）
     "nx_list_thread_callouts",
+    # 模型侧螺纹清单（45 班：C# nx_list_threads 对每个特征 ask
+    # UF_MODL_ask_symb_thread_parms——43 班 ask-back 路线的扫描面；Python
+    # 侧按 (form, callout) 精确联接 44 班螺纹表出攻丝底孔/杆径，未命中
+    # 保留并点名不静默丢）
+    "nx_list_threads",
+    # 螺纹加工清单导出（45 班：nx_list_threads 数据 + 螺纹清单 csv/xlsx——
+    # 类型/规格/攻丝底孔/杆径/旋向/线数，工艺攻丝前钻孔与刀具准备清单）
+    "nx_export_thread_list",
     # 下料规格/材料定额清单（44 班：nx_list_body_bboxes 只读数据 + 纯 Python
     # 解析出每体毛坯规格/利用率/毛坯质量——与 nx_create_stock 落体互补，
     # 规划不落模型；棒料自动径=平行解析圆柱 2xmax(r)，标准系列圆整）
@@ -2256,7 +2494,14 @@ def create_certified_server(
     async def nx_sketch_rectangle(
         sketch_id: str, corner1: Point2D, corner2: Point2D
     ) -> ObjectListResult:
-        """Add a rectangle to an explicit sketch reference."""
+        """Add a rectangle to an explicit sketch reference.
+
+        corner1/corner2 are OPPOSITE CORNERS of the rectangle (any diagonal;
+        the wire layer converts them to the loader's center+width/height
+        form - 45 班修复: they used to pass through raw and the loader read
+        them as cx/cy/w/h, silently drawing a misplaced rectangle for every
+        doc-following caller). Direct-pipe callers keep the cx cy w h order.
+        """
         return ObjectListResult(
             **await call(
                 "nx_sketch_rectangle",
@@ -6011,6 +6256,117 @@ def create_certified_server(
             total=len(rows),
             message=message,
         )
+
+    @mcp.tool()
+    async def nx_list_threads(base_dir: str = "") -> ThreadListResult:
+        """Scan the model for symbolic threads and join the NX thread table -
+        the machining-list data source (模型侧螺纹清单, shift 45).
+
+        The loader asks UF_MODL_ask_symb_thread_parms on EVERY feature of the
+        work part (the shift-42/43 ask-back route); a zero return means the
+        feature IS a symbolic thread, anything else just means "not a thread"
+        - so the scan never errors on ordinary features and carries zero NX
+        writes. Each row echoes the NX-stored raw values: callout/form (the
+        character-exact table spelling), major/minor/tapped_dia/pitch/angle,
+        internal (内螺纹 vs 外螺纹), hand (rotation 1=right / 2=left),
+        num_starts, length_flag (1 = 全长 FULL_THREAD), the thread axis, and
+        the host cylinder face as BODY_n:f<i> (face_index in the
+        nx_list_faces space of the registered body; empty body_id = host not
+        registered).
+
+        The thread-table row is joined on the exact (form, callout) pair
+        (shift-44 parser): matched rows carry tap_drill (攻丝底孔) /
+        shaft_dia (杆径) / table_unit - tap drill is the internal-thread
+        column, shaft dia the external one. Rows whose (form, callout)
+        missed the tables (manual/custom threads) are KEPT with
+        matched=False and counted into ``unmatched`` - never silently
+        dropped. When the thd_*.dat files cannot be located the scan still
+        succeeds (all rows unmatched) and the message names the reason;
+        pass base_dir to point at an NX install root explicitly.
+
+        Pair with nx_export_thread_list for the 螺纹加工清单 deliverable, or
+        read rows directly: tap drill feeds the drilling op before tapping
+        (nx_mark_holes_op can stamp the walls via face_index addresses).
+        """
+        scan = await _scan_model_threads(call)
+        rows = scan["rows"]
+        note = ""
+        try:
+            tables = _load_thread_tables(base_dir or None)
+            joined, unmatched = _join_thread_rows(rows, tables)
+        except NXToolError as error:
+            joined = _join_thread_rows(rows, {})[0]
+            unmatched = len(joined)
+            note = "; thread table unavailable (%s: %s)" % (
+                error.code, error.message)
+        message = "%s; %s" % (scan["message"], _thread_summary(joined))
+        if unmatched:
+            message += "; %d thread(s) missed the thread table (matched=False)" % (
+                unmatched)
+        if note:
+            message += note
+        return ThreadListResult(
+            features_scanned=scan["features_scanned"],
+            count=len(joined),
+            unmatched=unmatched,
+            rows=[ThreadRow(**r) for r in joined],
+            message=message,
+        )
+
+    @mcp.tool()
+    async def nx_export_thread_list(
+        path: str,
+        base_dir: str = "",
+        fmt: Literal["csv", "xlsx"] = "csv",
+    ) -> ExportResult:
+        """Export the model's symbolic threads as a machining list
+        (螺纹加工清单) - CSV or Excel.
+
+        Runs nx_list_threads (ask-back scan + thread-table join) and writes
+        one row per thread into the workspace file ``path``: no/体/面/类型
+        (内螺纹|外螺纹)/规格代号/标准族/螺距/大径/小径/攻丝底孔/杆径/单位/
+        螺纹长度/旋向/线数/加工方式/特征名/表匹配 (UTF-8 BOM for the CSV so
+        Excel opens it correctly). 全长 marks length_flag=FULL_THREAD rows;
+        攻丝底孔 (tap drill) applies to internal threads, 杆径 (blank shaft)
+        to external ones - the other column stays empty. Numeric columns are
+        written as numbers when the raw value parses, keeping the table's
+        raw string otherwise.
+
+        The 表匹配 column is 是 only when the (form, callout) pair hit the
+        NX thread table - 否 rows have no tap drill to give (manual/custom
+        thread) and the message counts them; verify those by hand. When the
+        part has no symbolic thread features the call errors with
+        NX_NO_THREADS before any file is written. fmt="xlsx" writes the
+        same table as a real workbook (worksheet 螺纹清单, bold frozen
+        header); the path is normalized for xlsx like the other exports
+        (.csv suffix swapped to .xlsx, missing suffix appended).
+        """
+        resolved = resolve_path(path)
+        if fmt == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
+        scan = await _scan_model_threads(call)
+        rows = scan["rows"]
+        try:
+            tables = _load_thread_tables(base_dir or None)
+            joined, _unmatched = _join_thread_rows(rows, tables)
+        except NXToolError as error:
+            joined = _join_thread_rows(rows, {})[0]
+        if not joined:
+            raise MCPToolError(
+                json.dumps(
+                    NXToolError(
+                        "NX_NO_THREADS",
+                        "no symbolic thread feature found in the active part "
+                        "(scanned %d feature(s)); create threads with "
+                        "nx_create_symb_thread first" % (
+                            scan["features_scanned"]),
+                    ).as_dict(),
+                    ensure_ascii=False,
+                )
+            )
+        writer = _write_thread_xlsx if fmt == "xlsx" else _write_thread_csv
+        message = await asyncio.to_thread(writer, resolved, joined)
+        return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()
     async def nx_export_stock_list(

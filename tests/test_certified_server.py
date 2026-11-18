@@ -4629,3 +4629,217 @@ async def test_list_body_bboxes_passthrough(tmp_path: Path):
     assert row["cylinders"][0]["radius"] == 15.0
     assert row["cylinders"][0]["axis"][2] == 1.0
     assert [m for m, _ in bridge.calls] == ["nx_list_body_bboxes"]
+
+
+# ---- 模型侧螺纹清单 (nx_list_threads / nx_export_thread_list, shift 45) ----
+
+def _thread_scan_rows():
+    # raw loader JSON shape (internal/length_flag/tapered as ints) - the
+    # wire adapt layer turns them into typed booleans before the join
+    return {
+        "ok": True, "features_scanned": 9, "count": 3,
+        "rows": [
+            {"feature_name": "螺纹(1)", "feature_tag": 101,
+             "body_id": "BODY_1", "face_index": 3,
+             "cyl_face": 55501, "start_face": 55502,
+             "axis": [0.0, 0.0, 1.0], "internal": 1, "length_flag": 0,
+             "tapered": 0, "num_starts": 1, "include_instances": 0,
+             "rotation": 1, "length": "17.5", "form": "GB193T",
+             "method": "Cut", "callout": "M6_X_1.0", "major_dia": "6.000",
+             "minor_dia": "4.917", "tapped_dia": "4.917", "pitch": "1.00",
+             "angle": "60"},
+            {"feature_name": "螺纹(2)", "feature_tag": 102,
+             "body_id": "BODY_1", "face_index": 7,
+             "cyl_face": 55601, "start_face": 55602,
+             "axis": [0.0, 0.0, 1.0], "internal": 0, "length_flag": 1,
+             "tapered": 0, "num_starts": 2, "include_instances": 0,
+             "rotation": 2, "length": "", "form": "Metric",
+             "method": "Cut", "callout": "M6_X_1", "major_dia": "6.000",
+             "minor_dia": "4.891", "tapped_dia": "", "pitch": "1.00",
+             "angle": "60"},
+            # manual thread: (form, callout) misses both tables - kept,
+            # matched=False, no tap drill to give
+            {"feature_name": "螺纹(3)", "feature_tag": 103,
+             "body_id": "", "face_index": -1,
+             "cyl_face": 99999, "start_face": 0,
+             "axis": [1.0, 0.0, 0.0], "internal": 0, "length_flag": 0,
+             "tapered": 0, "num_starts": 1, "include_instances": 0,
+             "rotation": 0, "length": "10", "form": "Manual",
+             "method": "Cut", "callout": "CUSTOM_X_2", "major_dia": "20",
+             "minor_dia": "17", "tapped_dia": "", "pitch": "2",
+             "angle": "55"},
+        ],
+        "result": "scanned 9 feature(s), found 3 symbolic thread(s)",
+    }
+
+
+class ThreadBridge:
+    def __init__(self, rows=None):
+        self.rows = rows if rows is not None else _thread_scan_rows()
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, method, params):
+        self.calls.append((method, params))
+        if method == "nx_list_threads":
+            return self.rows
+        raise AssertionError("unexpected method " + method)
+
+
+@pytest.mark.asyncio
+async def test_list_threads_join_and_unmatched(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    bridge = ThreadBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_list_threads", {"base_dir": str(base)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["features_scanned"] == 9 and sc["count"] == 3
+    assert sc["unmatched"] == 1
+    rows = sc["rows"]
+    # internal: tap drill joined from GB193T, shaft column stays empty
+    r0 = rows[0]
+    assert r0["internal"] is True
+    assert r0["matched"] is True and r0["tap_drill"] == "4.917"
+    assert r0["shaft_dia"] == "" and r0["table_unit"] == "mm"
+    assert r0["hand"] == "right" and r0["full_thread"] is False
+    # external full thread: shaft dia joined from Metric, tap drill empty,
+    # hand=left, num_starts=2 survives
+    r1 = rows[1]
+    assert r1["internal"] is False and r1["full_thread"] is True
+    assert r1["matched"] is True and r1["shaft_dia"] == "5.795"
+    assert r1["tap_drill"] == "" and r1["hand"] == "left"
+    assert r1["num_starts"] == 2
+    # manual thread kept but unmatched - never silently dropped
+    r2 = rows[2]
+    assert r2["matched"] is False and r2["tap_drill"] == ""
+    assert r2["body_id"] == "" and r2["face_index"] == -1
+    assert "1 thread(s) missed the thread table" in sc["message"]
+    assert "内螺纹 1 / 外螺纹 2" in sc["message"]
+    assert [m for m, _ in bridge.calls] == ["nx_list_threads"]
+
+
+@pytest.mark.asyncio
+async def test_list_threads_missing_table_still_scans(tmp_path: Path,
+                                                      monkeypatch):
+    # the scan is the primary job - a missing thread table must not kill
+    # the rows, it downgrades to unmatched with the reason in the message
+    monkeypatch.delenv("UGII_BASE_DIR", raising=False)
+    bridge = ThreadBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_threads", {})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["count"] == 3 and sc["unmatched"] == 3
+    assert all(r["matched"] is False for r in sc["rows"])
+    assert "thread table unavailable" in sc["message"]
+    assert "NX_NO_THREAD_TABLE" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_thread_list_csv(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    bridge = ThreadBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_thread_list", {"path": "threads.csv",
+                                      "base_dir": str(base)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["path"].endswith("threads.csv")
+    with open(tmp_path / "threads.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    header = lines[0].split(",")
+    for col in ("规格代号", "攻丝底孔", "杆径", "旋向", "线数", "表匹配"):
+        assert col in header
+    # internal row: 内螺纹 + tap drill + 表匹配=是
+    assert lines[1].startswith("1,BODY_1,3,内螺纹,M6_X_1.0,GB193T")
+    assert "4.917" in lines[1] and ",是" in lines[1]
+    # external full thread: 杆径 joined, 螺纹长度=全长, 左旋
+    assert "外螺纹" in lines[2] and "全长" in lines[2] and "5.795" in lines[2]
+    # manual row: 表匹配=否
+    assert ",否" in lines[3]
+    assert "内螺纹 1 / 外螺纹 2" in sc["message"]
+    assert "1 row(s) missed the thread table" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_thread_list_xlsx(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    bridge = ThreadBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_thread_list",
+            {"path": "threads.csv", "fmt": "xlsx", "base_dir": str(base)})
+
+    assert result.is_error is False
+    assert result.structured_content["path"].endswith("threads.xlsx")
+    with zipfile.ZipFile(tmp_path / "threads.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "螺纹清单" in wb
+    assert "M6_X_1.0" in sheet and "攻丝底孔" in sheet
+
+
+@pytest.mark.asyncio
+async def test_export_thread_list_no_threads(tmp_path: Path):
+    empty = {"ok": True, "features_scanned": 6, "count": 0, "rows": [],
+             "result": "scanned 6 feature(s), found 0 symbolic thread(s)"}
+    server = create_server(ThreadBridge(empty), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_thread_list", {"path": "none.csv"})
+
+    assert result.is_error is True
+    assert "NX_NO_THREADS" in result.content[0].text
+    assert not (tmp_path / "none.csv").exists()   # nothing written
+
+
+def test_thread_internal_derivation():
+    # 45 班 4 样本 live 实证：ask@0x80 对 UF/GUI 螺纹恒读 1（create 写 0
+    # 的杆螺纹也读 1），真实分类存在 tapped 槽——tapped==major → 外螺纹、
+    # tapped==minor/<major → 内螺纹（NX 建时按几何推导存储）
+    from nx_mcp.certified import _derive_thread_internal, _slot_num
+
+    # 表达式串（NX12 UF/GUI 螺纹的实际存储形态）
+    assert _slot_num("p11=30 // Used By ...") == 30.0
+    assert _slot_num("p7=17.294") == 17.294
+    assert _slot_num("28.376") == 28.376
+    assert _slot_num("") is None and _slot_num("p8=abc") is None
+    # f1_cyl30b 实锤形态：raw 标志 1 但 tapped==major -> 外螺纹
+    assert _derive_thread_internal({
+        "internal": 1, "tapped_dia": "p75=30", "major_dia": "p73=30",
+        "minor_dia": "p74=28.917"}) is False
+    # 管件内孔实锤形态：tapped==minor -> 内螺纹
+    assert _derive_thread_internal({
+        "internal": 1, "tapped_dia": "p7=17.294", "major_dia": "p5=20",
+        "minor_dia": "p6=17.294"}) is True
+    # 裸数字表（手工螺纹）：tapped<major -> 内螺纹
+    assert _derive_thread_internal({
+        "internal": 0, "tapped_dia": "8.5", "major_dia": "10",
+        "minor_dia": "8.376"}) is True
+    # 槽全空（无法解析）-> 回退 raw 标志
+    assert _derive_thread_internal({"internal": 1, "tapped_dia": "",
+                                    "major_dia": "", "minor_dia": ""}) is True
+    assert _derive_thread_internal({"internal": 0, "tapped_dia": "",
+                                    "major_dia": "", "minor_dia": ""}) is False
+
+
+def test_thread_num_expressions():
+    # 45 班：NX12 UF/GUI 螺纹槽值是表达式串（"p73=30 // Used By ..."），
+    # 导出列要出干净数值
+    from nx_mcp.certified import _thread_num
+    assert _thread_num("p71=1 // Used By ...") == 1.0
+    assert _thread_num("30.000") == 30.0
+    assert _thread_num("") == ""
+    assert _thread_num("M30") == "M30"      # 不可解析保原样

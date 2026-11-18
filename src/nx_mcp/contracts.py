@@ -1187,6 +1187,87 @@ class BodyBoxListResult(BaseModel):
     message: str = ""
 
 
+class ThreadRow(BaseModel):
+    """One symbolic thread feature found by nx_list_threads (2026-11-19
+    shift 45).
+
+    The NX-stored raw strings (form/callout/major_dia/minor_dia/tapped_dia/
+    pitch/angle/length/method) come straight from the
+    UF_MODL_ask_symb_thread_parms ask-back (shift-42 probe route) - values
+    keep the thread-table spelling (UF/GUI threads store sketch expressions
+    like "p11=30 // Used By ..."), callout is character-exact within its
+    form family. internal=True marks 内螺纹 (tap drill matters), False 外螺纹
+    (blank shaft dia) - DERIVED from the tapped-vs-major/minor slots
+    (shift-45 live matrix: NX12's ask-back internal flag at layout offset
+    0x80 reads 1 for EVERY UF/GUI thread regardless of what create wrote,
+    so the raw flag is kept in internal_uf for forensics only). rotation
+    follows the UF constants 1=right / 2=left; length_flag 0=FIXED_LENGTH /
+    1=FULL_THREAD (thread runs the whole cylinder). body_id/face_index
+    locate the host cylinder face in the registered-body nx_list_faces
+    space (BODY_n:f<i> addressing, hole-scan precedent); an empty body_id
+    means the host body is not registered."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    feature_name: str = ""
+    feature_tag: int = 0
+    body_id: str = ""
+    face_index: int = -1
+    cyl_face: int = 0
+    start_face: int = 0
+    axis: list[float] = Field(default_factory=list)
+    internal: bool = False
+    # raw ask-back flag (offset 0x80) - always 1 on NX12 UF/GUI threads,
+    # kept for forensics; internal above is the derived truth
+    internal_uf: bool = False
+    length_flag: int = 0
+    tapered: bool = False
+    num_starts: int = 1
+    include_instances: int = 0
+    rotation: int = 0
+    length: str = ""
+    form: str = ""
+    method: str = ""
+    callout: str = ""
+    major_dia: str = ""
+    minor_dia: str = ""
+    tapped_dia: str = ""
+    pitch: str = ""
+    angle: str = ""
+    # thread-table join (Python side, shift 45): hand from rotation
+    # (1=right/2=left), full_thread from length_flag==1, and the thd_*.dat
+    # row keyed by the exact (form, callout) pair - tap_drill (攻丝底孔) is
+    # the internal-thread column, shaft_dia (杆径) the external one; the
+    # N/A column stays empty. matched=False marks a manual/custom thread
+    # that missed every family (kept, never dropped).
+    hand: Literal["right", "left", ""] = ""
+    full_thread: bool = False
+    tap_drill: str = ""
+    shaft_dia: str = ""
+    table_unit: str = ""
+    matched: bool = False
+
+
+class ThreadListResult(BaseModel):
+    """Result of nx_list_threads: the model-side symbolic-thread scan joined
+    with the NX thread table (tap drill / 杆径 columns of thd_*.dat).
+
+    matched=False marks threads whose (form, callout) missed the parsed
+    table families (manual/custom threads) - tap_drill/shaft_dia/table_unit
+    stay empty and unmatched counts them in the message; rows are never
+    silently dropped. When the table files themselves cannot be loaded the
+    scan still succeeds with all rows unmatched and the message names the
+    reason."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    features_scanned: int = 0
+    count: int = 0
+    unmatched: int = 0
+    rows: list[ThreadRow] = Field(default_factory=list)
+    message: str = ""
+
+
 class ExplosionResult(BaseModel):
     """Result of nx_create_explosion / explode / unexplode operations.
 

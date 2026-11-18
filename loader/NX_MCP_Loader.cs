@@ -676,6 +676,8 @@ public static class NX_MCP_Loader
                 return ListOpFaces(parts);
             case "nx_list_body_bboxes":
                 return ListBodyBoxes(parts);
+            case "nx_list_threads":
+                return ListThreads(parts);
             case "nx_probe_face":
                 return ProbeFace(parts);
             case "nx_get_selection":
@@ -6896,6 +6898,118 @@ public static class NX_MCP_Loader
                 : "");
         return "{\"ok\":true,\"count\":" + count
           + ",\"unregistered\":" + unregistered
+          + ",\"rows\":[" + rows.ToString() + "]"
+          + ",\"result\":\"" + Esc(msg) + "\"}";
+    }
+
+    // nx_list_threads  (read-only, 2026-11-19 shift 45)
+    // Model-side symbolic-thread scan for the machining list (螺纹加工清单):
+    // EVERY feature of the work part goes through UF_MODL_ask_symb_thread_parms
+    // (the raw 0x88 layout ProbeSymbAsk decodes, shift-42 ask-back route) - a
+    // zero return means the feature IS a symbolic thread, anything else just
+    // means "not a thread" and counts into features_scanned (never an error).
+    // Rows carry the NX-stored raw strings (form/callout/major_dia/... - the
+    // same slots the create probe echoes), the hand/starts flags and the host
+    // cylinder face mapped into the registered-body nx_list_faces space
+    // (BODY_n:f<i> addressing, ListHoles precedent), so the Python side can
+    // join the thread-table row (tap drill / 杆径) on (form, callout) - shift-44
+    // _load_thread_tables - and address the wall directly. Zero NX writes.
+    private static string ListThreads(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        if (_session == null) _session = Session.GetSession();
+        // face tag -> {body_id, face_index} over REGISTERED solid bodies only
+        // (registered-ids-only discipline, ListBodyBoxes precedent); a thread
+        // on an unregistered host comes back with body_id="" / face_index=-1
+        var faceMap = new Dictionary<string, object[]>();
+        var ids = new List<string>(_bodies.Keys);
+        ids.Sort((a, b) =>
+        {
+            // BODY_<n> numeric order - keep row order stable across scans
+            int na = int.MaxValue, nb = int.MaxValue;
+            string sa = a.StartsWith("BODY_", StringComparison.Ordinal) ? a.Substring(5) : a;
+            string sbk = b.StartsWith("BODY_", StringComparison.Ordinal) ? b.Substring(5) : b;
+            int.TryParse(sa, NumberStyles.Integer, CultureInfo.InvariantCulture, out na);
+            int.TryParse(sbk, NumberStyles.Integer, CultureInfo.InvariantCulture, out nb);
+            return na.CompareTo(nb);
+        });
+        foreach (string bid in ids)
+        {
+            Body b = _bodies[bid];
+            try { if (!b.IsSolidBody) continue; } catch { continue; }
+            Face[] faces;
+            try { faces = b.GetFaces(); } catch { continue; }
+            for (int i = 0; i < faces.Length; i++)
+                faceMap[faces[i].Tag.ToString()] = new object[] { bid, i };
+        }
+        Feature[] feats;
+        try { feats = _part.Features.ToArray(); }
+        catch (Exception e) { return ErrJson("list_threads: " + e.Message); }
+        var rows = new StringBuilder();
+        int nThread = 0;
+        foreach (Feature f in feats)
+        {
+            IntPtr askBuf = Marshal.AllocHGlobal(0x88);
+            int rc;
+            try
+            {
+                Marshal.Copy(new byte[0x88], 0, askBuf, 0x88);
+                rc = UFAskSymbThreadRaw((int)(object)f.Tag, askBuf);
+            }
+            catch { Marshal.FreeHGlobal(askBuf); continue; }
+            if (rc != 0) { Marshal.FreeHGlobal(askBuf); continue; }
+            // decode BEFORE free - the strings are NX-allocated
+            int cylFace = Marshal.ReadInt32(askBuf, 0x00);
+            int startFace = Marshal.ReadInt32(askBuf, 0x04);
+            double[] axis = new double[3];
+            Marshal.Copy(askBuf + 8, axis, 0, 3);
+            int includeInstances = Marshal.ReadInt32(askBuf, 0x20);
+            int rotation = Marshal.ReadInt32(askBuf, 0x24);
+            int lengthFlag = Marshal.ReadInt32(askBuf, 0x28);
+            int tapered = Marshal.ReadInt32(askBuf, 0x2c);
+            int numStarts = Marshal.ReadInt32(askBuf, 0x30);
+            var sv = new string[9];
+            for (int i = 0; i < 9; i++)
+            {
+                IntPtr p = Marshal.ReadIntPtr(askBuf, 0x38 + i * 8);
+                sv[i] = (p == IntPtr.Zero) ? "" : Marshal.PtrToStringAnsi(p);
+            }
+            int internalFlag = Marshal.ReadInt32(askBuf, 0x80);
+            UFFreeSymbThreadDataRaw(askBuf);
+            Marshal.FreeHGlobal(askBuf);
+            string bidOut = "";
+            int faceIdx = -1;
+            object[] hit;
+            if (cylFace != 0 && faceMap.TryGetValue(cylFace.ToString(), out hit))
+            {
+                bidOut = (string)hit[0];
+                faceIdx = (int)hit[1];
+            }
+            if (rows.Length > 0) rows.Append(",");
+            rows.Append("{\"feature_name\":\"").Append(Esc(SafeFeatName(f)))
+              .Append("\",\"feature_tag\":").Append((int)(object)f.Tag)
+              .Append(",\"body_id\":\"").Append(Esc(bidOut))
+              .Append("\",\"face_index\":").Append(faceIdx)
+              .Append(",\"cyl_face\":").Append(cylFace)
+              .Append(",\"start_face\":").Append(startFace)
+              .Append(",\"axis\":[").Append(V3(axis[0])).Append(',')
+              .Append(V3(axis[1])).Append(',').Append(V3(axis[2])).Append(']')
+              .Append(",\"internal\":").Append(internalFlag)
+              .Append(",\"length_flag\":").Append(lengthFlag)
+              .Append(",\"tapered\":").Append(tapered)
+              .Append(",\"num_starts\":").Append(numStarts)
+              .Append(",\"include_instances\":").Append(includeInstances)
+              .Append(",\"rotation\":").Append(rotation);
+            for (int i = 0; i < 9; i++)
+                rows.Append(",\"").Append(_SYMB_THREAD_SLOTS[i]).Append("\":\"")
+                  .Append(Esc(sv[i])).Append('"');
+            rows.Append('}');
+            nThread++;
+        }
+        string msg = "scanned " + feats.Length + " feature(s), found "
+            + nThread + " symbolic thread(s)";
+        return "{\"ok\":true,\"features_scanned\":" + feats.Length
+          + ",\"count\":" + nThread
           + ",\"rows\":[" + rows.ToString() + "]"
           + ",\"result\":\"" + Esc(msg) + "\"}";
     }
