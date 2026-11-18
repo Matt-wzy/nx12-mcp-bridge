@@ -64,6 +64,7 @@ from nx_mcp.contracts import (
     FeatureExpSetResult,
     PartResult,
     Point2D,
+    ProcessSummaryResult,
     SaveAsResult,
     SelectionResult,
     SetColorResult,
@@ -1177,6 +1178,169 @@ def _write_process_card(
     return message, warnings
 
 
+# ---- 工序汇总表 (nx_export_process_summary, 2026-11-18 shift 41) -----------
+
+# 单件工时 value grammar: number + optional unit (h|小时|时 = hours,
+# min|mins|分钟|分|m = minutes, s|秒 = seconds). A bare number is ASSUMED
+# to be minutes - the assumption is surfaced as a named warning, never
+# hidden ("0.5" could legitimately mean hours on some shops' cards).
+_TIME_UNIT_RE = re.compile(
+    r"^([\d.]+)\s*(h|hr|小时|时|min|mins|分钟|分|m|s|秒)?$", re.IGNORECASE)
+
+
+def _parse_time_min(raw: str) -> tuple[float | None, bool]:
+    """Parse one 单件工时 value into minutes; return (minutes, bare_assumed).
+
+    minutes=None when the value is not <number>[unit] at all - the caller
+    turns that into a named warning and leaves it out of the total."""
+    s = str(raw).strip()
+    m = _TIME_UNIT_RE.match(s)
+    if not m:
+        return None, False
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None, False
+    unit = (m.group(2) or "").lower()
+    if unit in ("h", "hr", "小时", "时"):
+        return val * 60.0, False
+    if unit in ("s", "秒"):
+        return val / 60.0, False
+    # min/mins/分钟/分/m and the bare form are all minutes; the bare form
+    # carries assumed=True so the caller can say so
+    return val, unit == ""
+
+
+def _build_process_summary(
+    attributes: dict[str, str],
+) -> tuple[list[dict[str, Any]], int, float, list[str]]:
+    """Aggregate OP<n>_<field> attributes into 汇总表 rows.
+
+    Aggregations (调刀/排产 read the same summary every revision - the
+    rules stay deterministic instead of being re-derived per chat):
+    - 工时: OP<n>_TIME parsed by _parse_time_min, summed to minutes;
+      unparseable values are named warnings, bare numbers carry the
+      "assumed minutes" note;
+    - 刀具: OP<n>_TOOL grouped by exact tool string, each with its op
+      numbers (a tool reused across ops collapses into one row);
+    - 设备: OP<n>_MACHINE grouped the same way.
+    Returns (rows, time_parsed, time_total_min, warnings); rows carry
+    kind/name/op_count/detail for the flat 类别|名称|工序数|工序清单 table.
+    """
+    ops, _unknown = _parse_process_ops(attributes)
+    warnings: list[str] = []
+    tools: dict[str, list[int]] = {}
+    machines: dict[str, list[int]] = {}
+    total_min = 0.0
+    time_parsed = 0
+    for num, fields in ops:
+        raw_time = (fields.get("time") or "").strip()
+        if raw_time:
+            mins, bare = _parse_time_min(raw_time)
+            if mins is None:
+                warnings.append(
+                    "OP%d 单件工时 %r 不是 数字[单位] 形式（认 h|小时|时|"
+                    "min|mins|分钟|分|m|s|秒），未计入合计" % (num, raw_time))
+            else:
+                total_min += mins
+                time_parsed += 1
+                if bare:
+                    warnings.append(
+                        "OP%d 单件工时 %r 未带单位，已按分钟计入合计" % (num, raw_time))
+        raw_tool = (fields.get("tool") or "").strip()
+        if raw_tool:
+            tools.setdefault(raw_tool, []).append(num)
+        raw_machine = (fields.get("machine") or "").strip()
+        if raw_machine:
+            machines.setdefault(raw_machine, []).append(num)
+
+    def _op_csv(nums: list[int]) -> str:
+        return ",".join(str(n) for n in sorted(nums))
+
+    rows: list[dict[str, Any]] = []
+    hours = total_min / 60.0
+    rows.append({
+        "kind": "工时",
+        "name": "单件合计",
+        "op_count": time_parsed,
+        "detail": "%.1f 分（%.2f h）/ %d 道工序计入"
+                  % (total_min, hours, time_parsed),
+    })
+    for tool in sorted(tools):
+        rows.append({
+            "kind": "刀具",
+            "name": tool,
+            "op_count": len(tools[tool]),
+            "detail": _op_csv(tools[tool]),
+        })
+    for machine in sorted(machines):
+        rows.append({
+            "kind": "设备",
+            "name": machine,
+            "op_count": len(machines[machine]),
+            "detail": _op_csv(machines[machine]),
+        })
+    return rows, time_parsed, total_min, warnings
+
+
+def _export_process_summary(
+    path: str, attributes: dict[str, str], fmt: str
+) -> dict[str, Any]:
+    """Write the process summary as text, CSV or xlsx; return the result
+    dict for ProcessSummaryResult (status/ops_total/... filled by caller's
+    shared keys)."""
+    ops, _unknown = _parse_process_ops(attributes)
+    if not ops:
+        raise NXToolError(
+            "NX_NO_PROCESS_OPS",
+            "no OP<n>_<field> attributes on the part; set them with "
+            "nx_set_attribute first (e.g. OP10_NAME, OP20_TOOL, OP20_TIME)",
+        )
+    rows, time_parsed, total_min, warnings = _build_process_summary(attributes)
+
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    header = ["类别", "名称", "工序数", "工序清单 / 合计"]
+    table_rows = [[r["kind"], r["name"], r["op_count"], r["detail"]]
+                  for r in rows]
+    if fmt == "csv":
+        with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(header)
+            writer.writerows(table_rows)
+    elif fmt == "xlsx":
+        out_abs = _write_table_xlsx(
+            out_abs,
+            "工序汇总",
+            header,
+            table_rows,
+            widths=[10, 26, 10, 32],
+            freeze_header=True,
+        )
+    else:
+        lines = ["机械加工工艺汇总", "=" * 32]
+        for r in rows:
+            lines.append("%s | %s | %d | %s"
+                         % (r["kind"], r["name"], r["op_count"], r["detail"]))
+        with open(out_abs, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines).rstrip() + "\n")
+    message = "exported summary of %d operation(s) to %s (%s)" % (
+        len(ops), out_abs, fmt)
+    if warnings:
+        message += "; " + "; ".join(warnings)
+    return {
+        "status": "success",
+        "ops_total": len(ops),
+        "time_parsed": time_parsed,
+        "time_total_min": round(total_min, 2),
+        "rows": rows,
+        "path": out_abs,
+        "message": message,
+    }
+
+
 # Principal plane name or a PLANE_<n> id returned by nx_create_datum_plane
 # (sketches on / mirrors about registered datum planes).
 _PLANE_ARG_RE = re.compile(r"^(XY|XZ|YZ|PLANE_\d+)$")
@@ -1612,6 +1776,8 @@ CERTIFIED_TOOL_NAMES = {
     # than no tool.
     # 工序卡导出（OP<nn>_<字段> 属性模板 → 结构化工艺卡片，纯 Python 侧）
     "nx_export_process_card",
+    # 工序汇总表（刀具/设备/工时聚合 → 调刀/排产清单，纯 Python 侧）
+    "nx_export_process_summary",
     # 球标/ID 符号（装配工艺零件序号气泡，与 BOM 导出配套）
     "nx_create_id_symbol",
     # 基准符号（GD&T 基准字母框，GB/T 17851；与形状公差框格配套）
@@ -4668,6 +4834,49 @@ def create_certified_server(
                 json.dumps(error.as_dict(), ensure_ascii=False)
             ) from error
         return ExportResult(status="success", path=resolved, message=message)
+
+    @mcp.tool()
+    async def nx_export_process_summary(
+        path: str,
+        format: Literal["text", "csv", "xlsx"] = "text",
+    ) -> ProcessSummaryResult:
+        """Export the aggregated 工序汇总表 (刀具/设备/工时) from part attributes.
+
+        The read-side companion of nx_export_process_card: same OP<n>_<field>
+        attribute template, but instead of the per-op card this aggregates -
+        刀具/设备 grouped by exact string with the op numbers that use them
+        (the 调刀/排产 checklist), and the 单件工时 total. Aggregation rules
+        are deterministic so the summary is identical every revision.
+
+        单件工时 grammar: <数字>[<单位>] with h|小时|时 = hours,
+        min|mins|分钟|分|m = minutes, s|秒 = seconds ("1.5h", "30min", "20分",
+        "45"). A bare number is counted as MINUTES with a named warning (the
+        assumption is surfaced, never hidden); a value that is not
+        数字[单位] at all is a named warning and stays out of the total -
+        nothing is silently dropped. rows echo every aggregation row (kind
+        工时/刀具/设备 + name + op_count + detail), time_total_min is the
+        parsed sum. Zero OP attributes -> NX_NO_PROCESS_OPS (same recipe as
+        the card). format=xlsx writes a flat filterable table
+        (类别|名称|工序数|工序清单, frozen bold header); the path is
+        normalized for xlsx like the card's (.csv swapped, bare appended).
+        """
+        resolved = resolve_path(path)
+        if format == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
+        resp = await call("nx_list_attributes", {})
+        attributes: dict[str, str] = resp.get("attributes") or {}
+
+        def _write() -> dict[str, Any]:
+            return _export_process_summary(resolved, attributes, format)
+
+        try:
+            result = await asyncio.to_thread(_write)
+        except NXToolError as error:
+            # Same envelope as the card - keep NX_NO_PROCESS_OPS intact
+            raise MCPToolError(
+                json.dumps(error.as_dict(), ensure_ascii=False)
+            ) from error
+        return ProcessSummaryResult(**result)
 
     @mcp.tool()
     async def nx_list_op_faces(body_id: str | None = None) -> OpFaceListResult:

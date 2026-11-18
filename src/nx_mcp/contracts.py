@@ -985,6 +985,41 @@ class ExportResult(BaseModel):
     message: str = ""
 
 
+class ProcessSummaryRow(BaseModel):
+    """One 汇总表 row of nx_export_process_summary.
+
+    kind is 工时/刀具/设备; for 工时 the single row carries the parsed
+    total in detail (分 + h), for 刀具/设备 each row is one grouped tool or
+    machine with its op numbers in detail (e.g. "10,20,30")."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    name: str
+    op_count: int = 0
+    detail: str = ""
+
+
+class ProcessSummaryResult(BaseModel):
+    """Result of nx_export_process_summary: the aggregated 工序汇总表.
+
+    Aggregations over the same OP<n>_<field> attributes the process card
+    reads - 工时 total (only values parseable as 数字[单位]; unparseable
+    ones are named warnings, never silently dropped), tools and machines
+    grouped by exact string with their op numbers. ops_total counts every
+    OP row found; time_parsed counts the rows that entered the total."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    ops_total: int = 0
+    time_parsed: int = 0
+    time_total_min: float = 0.0
+    rows: list[ProcessSummaryRow] = Field(default_factory=list)
+    path: str = ""
+    message: str = ""
+
+
 class ExplosionResult(BaseModel):
     """Result of nx_create_explosion / explode / unexplode operations.
 

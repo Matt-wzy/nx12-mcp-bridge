@@ -2993,6 +2993,108 @@ async def test_export_process_card_no_ops_mcp_envelope(tmp_path: Path):
     assert not (tmp_path / "card.xlsx").exists()
 
 
+# ---- 工序汇总表 (nx_export_process_summary, shift 41) -----------------------
+
+def test_parse_time_min_units():
+    from nx_mcp.certified import _parse_time_min
+    assert _parse_time_min("30") == (30.0, True)          # bare -> assumed min
+    assert _parse_time_min("1.5h") == (90.0, False)
+    assert _parse_time_min("2小时") == (120.0, False)
+    assert _parse_time_min("20min") == (20.0, False)
+    assert _parse_time_min("45分") == (45.0, False)
+    assert _parse_time_min("90s") == (1.5, False)
+    assert _parse_time_min("0.5H") == (30.0, False)       # case-insensitive
+    assert _parse_time_min("abc") == (None, False)
+    assert _parse_time_min("") == (None, False)
+
+
+@pytest.mark.asyncio
+async def test_export_process_summary_xlsx(tmp_path: Path):
+    class AttrBridge:
+        def __init__(self):
+            self.calls: list[tuple[str, dict]] = []
+
+        async def call(self, method, params):
+            self.calls.append((method, params))
+            return {"status": "success", "message": "found 13 attribute(s)",
+                    "attributes": {
+                        "名称": "阶梯轴", "图号": "JX-41",
+                        "OP5_NAME": "备料", "OP5_TIME": "30",
+                        "OP5_TOOL": "锯床", "OP5_MACHINE": "G4025",
+                        "OP10_NAME": "车", "OP10_TIME": "1.5h",
+                        "OP10_TOOL": "CNMG1204", "OP10_MACHINE": "CA6140",
+                        "OP20_NAME": "精车", "OP20_TIME": "20min",
+                        "OP20_TOOL": "CNMG1204", "OP20_MACHINE": "CA6140",
+                    }}
+
+    bridge = AttrBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_summary", {"path": "sum.csv", "format": "xlsx"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["ops_total"] == 3
+    assert sc["time_parsed"] == 3
+    assert sc["time_total_min"] == 140.0                  # 30 + 90 + 20
+    kinds = {r["kind"]: r for r in sc["rows"]}
+    assert kinds["工时"]["detail"].startswith("140.0 分")
+    tools = [(r["name"], r["op_count"], r["detail"])
+             for r in sc["rows"] if r["kind"] == "刀具"]
+    assert tools == [("CNMG1204", 2, "10,20"), ("锯床", 1, "5")]
+    machines = [(r["name"], r["detail"])
+                for r in sc["rows"] if r["kind"] == "设备"]
+    assert machines == [("CA6140", "10,20"), ("G4025", "5")]
+    assert "未带单位" in sc["message"]        # bare "30" assumption surfaced
+    # .csv swapped to .xlsx by the same path normalizer as the card
+    assert sc["path"].endswith("sum.xlsx")
+    with zipfile.ZipFile(tmp_path / "sum.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "类别" in sheet and "CNMG1204" in sheet and "140.0" in sheet
+    assert bridge.calls == [("nx_list_attributes", {})]
+
+
+@pytest.mark.asyncio
+async def test_export_process_summary_bad_time_warning(tmp_path: Path):
+    # unparseable time is a named warning and stays out of the total
+    class AttrBridge:
+        async def call(self, method, params):
+            return {"status": "success", "message": "found 4 attribute(s)",
+                    "attributes": {
+                        "OP10_NAME": "车", "OP10_TIME": "约30分钟",
+                        "OP20_NAME": "铣", "OP20_TIME": "45",
+                    }}
+
+    server = create_server(AttrBridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_summary", {"path": "sum.txt", "format": "text"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["time_parsed"] == 1
+    assert sc["time_total_min"] == 45.0
+    assert "OP10" in sc["message"] and "未计入合计" in sc["message"]
+    assert (tmp_path / "sum.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_export_process_summary_no_ops_envelope(tmp_path: Path):
+    class AttrBridge:
+        async def call(self, method, params):
+            return {"status": "success", "message": "found 1 attribute(s)",
+                    "attributes": {"名称": "轴"}}
+
+    server = create_server(AttrBridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_process_summary", {"path": "sum", "format": "xlsx"})
+
+    assert result.is_error is True
+    assert "NX_NO_PROCESS_OPS" in result.content[0].text
+
+
 # ---- 工序卡嵌入工序简图 (nx_export_process_card images=, shift 39) ----------
 
 def _tiny_png(rgb: tuple[int, int, int] = (255, 0, 0)) -> bytes:
