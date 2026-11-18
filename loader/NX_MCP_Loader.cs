@@ -674,6 +674,8 @@ public static class NX_MCP_Loader
                 return ListHoles(parts);
             case "nx_list_op_faces":
                 return ListOpFaces(parts);
+            case "nx_list_body_bboxes":
+                return ListBodyBoxes(parts);
             case "nx_probe_face":
                 return ProbeFace(parts);
             case "nx_get_selection":
@@ -6785,6 +6787,117 @@ public static class NX_MCP_Loader
         head.Append("],\"rows\":[").Append(rows.ToString()).Append("]")
           .Append(",\"result\":\"").Append(Esc(msg)).Append("\"}");
         return head.ToString();
+    }
+
+    // nx_list_body_bboxes [body_id]  (read-only, 2026-11-19 shift 44)
+    // Per registered solid body: UF_MODL.AskBoundingBox extents, solid
+    // volume, and every type-16 ANALYTIC cylinder face as {axis, point,
+    // radius} (UF_MODL_ask_face_data: dir = cylinder axis, rad = radius).
+    // This is the planning feed for nx_export_stock_list (下料规格/材料
+    // 定额) - exposed separately from nx_create_stock so stock planning
+    // runs WITHOUT creating the stock bodies (create_stock mutates the
+    // model; planning must not). Registered-ids-only discipline (same as
+    // nx_list_op_faces): unregistered solid bodies are counted into
+    // "unregistered" with a hint, never silently planned.
+    private static string ListBodyBoxes(string[] parts)
+    {
+        if (_part == null) return ErrJson("no active part");
+        string want = parts.Length > 1 ? parts[1].Trim() : "";
+        var ids = new List<string>(_bodies.Keys);
+        ids.Sort((a, b) =>
+        {
+            // BODY_<n> registration order - keep the list stable across scans
+            int na = int.MaxValue, nb = int.MaxValue;
+            string sa = a.StartsWith("BODY_", StringComparison.Ordinal) ? a.Substring(5) : a;
+            string sbk = b.StartsWith("BODY_", StringComparison.Ordinal) ? b.Substring(5) : b;
+            int.TryParse(sa, NumberStyles.Integer, CultureInfo.InvariantCulture, out na);
+            int.TryParse(sbk, NumberStyles.Integer, CultureInfo.InvariantCulture, out nb);
+            return na.CompareTo(nb);
+        });
+        var regTags = new HashSet<string>();
+        foreach (Body b in _bodies.Values)
+        {
+            try { regTags.Add(b.Tag.ToString()); } catch { }
+        }
+        NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+        var rows = new StringBuilder();
+        int count = 0, unregistered = 0;
+        bool wantFound = false;
+        foreach (string bid in ids)
+        {
+            if (want.Length > 0 && bid != want) continue;
+            wantFound = true;
+            Body b = _bodies[bid];
+            try { if (!b.IsSolidBody) continue; } catch { continue; }
+            double[] bb = new double[6];
+            try { uf.Modl.AskBoundingBox(b.Tag, bb); }
+            catch (Exception ex)
+            {
+                return ErrJson("list_body_bboxes: AskBoundingBox failed on "
+                    + bid + ": " + ex.Message);
+            }
+            // analytic (type-16) cylinder faces -> axis / point / radius;
+            // the stock planner covers coaxial-parallel cylinders from these
+            var cyls = new StringBuilder();
+            try
+            {
+                Face[] faces = b.GetFaces();
+                foreach (Face f in faces)
+                {
+                    int ftype = 0;
+                    double[] p = new double[3];
+                    double[] dir = new double[3];
+                    double[] box = new double[6];
+                    double rad = 0.0, radData = 0.0;
+                    int norm = 0;
+                    uf.Modl.AskFaceData((Tag)(object)((int)f.Tag), out ftype,
+                        p, dir, box, out rad, out radData, out norm);
+                    if (ftype != 16) continue;
+                    if (cyls.Length > 0) cyls.Append(",");
+                    cyls.Append("{\"axis\":[").Append(F(dir[0])).Append(",")
+                      .Append(F(dir[1])).Append(",").Append(F(dir[2]))
+                      .Append("],\"point\":[").Append(F(p[0])).Append(",")
+                      .Append(F(p[1])).Append(",").Append(F(p[2]))
+                      .Append("],\"radius\":").Append(F(rad)).Append("}");
+                }
+            }
+            catch { }
+            double vol = SolidsVolume(new Body[] { b });
+            if (rows.Length > 0) rows.Append(",");
+            rows.Append("{\"id\":\"").Append(Esc(bid))
+              .Append("\",\"tag\":").Append(b.Tag)
+              .Append(",\"bbox_min\":[").Append(F(bb[0])).Append(",")
+              .Append(F(bb[1])).Append(",").Append(F(bb[2])).Append("]")
+              .Append(",\"bbox_max\":[").Append(F(bb[3])).Append(",")
+              .Append(F(bb[4])).Append(",").Append(F(bb[5])).Append("]")
+              .Append(",\"volume_mm3\":")
+              .Append(vol.ToString("R", CultureInfo.InvariantCulture))
+              .Append(",\"cylinders\":[").Append(cyls.ToString()).Append("]}");
+            count++;
+        }
+        if (want.Length > 0 && !wantFound)
+            return ErrJson("unknown body id: " + want
+                + " (not registered; run nx_list_bodies first)");
+        try
+        {
+            foreach (Body b in _part.Bodies.ToArray())
+            {
+                if (!b.IsSolidBody) continue;
+                if (regTags.Contains(b.Tag.ToString())) continue;
+                try { if (b.GetFaces().Length == 0) continue; } catch { continue; }
+                unregistered++;
+            }
+        }
+        catch { }
+        string msg = "found " + count + " registered solid body(ies)"
+            + (unregistered > 0
+                ? "; " + unregistered + " solid body(ies) NOT registered "
+                  + "(run nx_list_bodies to include them)"
+                : "");
+        return "{\"ok\":true,\"count\":" + count
+          + ",\"unregistered\":" + unregistered
+          + ",\"rows\":[" + rows.ToString() + "]"
+          + ",\"result\":\"" + Esc(msg) + "\"}";
     }
 
     // nx_refset_add_bodies [name=MODEL]

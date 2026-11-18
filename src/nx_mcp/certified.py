@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import math
 import os
 import re
 import zipfile
@@ -72,9 +73,14 @@ from nx_mcp.contracts import (
     SetLayerResult,
     SetLayerStatusResult,
     StatusResult,
+    BodyBoxListResult,
+    BodyBoxRow,
+    BodyCylinderInfo,
     ThreadCalloutListResult,
     ThreadCalloutRow,
     ThreadFormInfo,
+    StockListResult,
+    StockListRow,
     StockResult,
     TableResult,
     OpBodyColorRow,
@@ -1686,6 +1692,197 @@ def _load_thread_tables(base_dir: str | None = None) -> dict[str, dict]:
     return tables
 
 
+# ---- 下料规格清单 (nx_export_stock_list, 2026-11-19 shift 44) ---------------
+#
+# Read-only blank-stock planning (下料规格/材料定额): per registered solid
+# body derive the blank spec ANALYTICALLY from nx_list_body_bboxes data and
+# write the quota table - the model is never mutated (nx_create_stock is
+# the sibling that actually CREATES the blank body). Sizing mirrors
+# create_stock exactly: allowance adds 2×allow to every non-explicit
+# dimension (default allow=2.0), cyl length = axis extent + 2×axial, and
+# the utilization figure is part_volume / stock_volume.
+
+# GB/T 702-2017 常用热轧圆钢直径系列 (mm) - the snap reference for 棒料
+# blanks. Closest-listed >= required wins; the standard text wins over this
+# list (approximate transcription), standard=False / explicit sizing
+# bypasses it.
+_GB_ROUND_BAR_SERIES = (
+    5.5, 6, 6.5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 40, 42,
+    45, 48, 50, 53, 55, 56, 58, 60, 63, 65, 68, 70, 72, 75, 78, 80, 82, 85,
+    88, 90, 92, 95, 98, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145,
+    150, 155, 160, 165, 170, 175, 180, 185, 190, 195, 200, 210, 220, 230,
+    240, 250,
+)
+_AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
+_STOCK_TYPES = ("auto", "box", "cyl")
+
+
+def _snap_round_bar(dia: float) -> float | None:
+    """Smallest GB/T 702 series diameter >= dia; None when dia exceeds it."""
+    for s in _GB_ROUND_BAR_SERIES:
+        if s + 1e-9 >= dia:
+            return float(s)
+    return None
+
+
+def _choose_stock_axis(dims: list[float], axis: str) -> str:
+    """Stock axis pick, mirroring nx_create_stock auto: the longest bbox
+    dimension, ties prefer z (turning axis) then x. Explicit axis= wins."""
+    a = str(axis or "").strip().lower()
+    if a:
+        if a not in _AXIS_INDEX:
+            raise NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "axis must be one of x/y/z, got %r" % axis)
+        return a
+    ex, ey, ez = dims
+    m = max(ex, ey, ez)
+    if ez >= m - 1e-9:
+        return "z"
+    if ex >= m - 1e-9:
+        return "x"
+    return "y"
+
+
+def _stock_spec(
+    bbox_min: list[float],
+    bbox_max: list[float],
+    volume_mm3: float,
+    cylinders: list[dict[str, Any]],
+    stock_type: str,
+    axis: str,
+    allow: float,
+    standard: bool,
+) -> dict[str, Any]:
+    """Derive one body's blank spec from its bbox + analytic cylinders.
+
+    Mirrors nx_create_stock sizing: cyl dia covers the section bbox
+    diagonal + 2×radial (auto), unless parallel analytic cylinders give the
+    true outer diameter (2×max radius, the coaxial-turning case the
+    diagonal over-covers - create_stock's own doc calls the diagonal
+    "square-section safe, round shafts conservative"); cyl length = axis
+    extent + 2×axial; box adds 2×allow to all three sides. stock_type=auto
+    picks cyl only when a parallel analytic cylinder survives the
+    plausibility guard (2×max_r must fit the section bbox), else box.
+    Returns StockListRow fields minus body_id."""
+    dims = [bbox_max[i] - bbox_min[i] for i in range(3)]
+    ax = _choose_stock_axis(dims, axis)
+    ai = _AXIS_INDEX[ax]
+    st = str(stock_type or "auto").strip().lower()
+    if st not in _STOCK_TYPES:
+        raise NXToolError(
+            "NX_BAD_TOOL_PARAMS",
+            "stock_type must be one of %s, got %r"
+            % ("/".join(_STOCK_TYPES), stock_type))
+    notes: list[str] = []
+    u = [0.0, 0.0, 0.0]
+    u[ai] = 1.0
+    # analytic cylinders parallel (either way) to the stock axis
+    max_r: float | None = None
+    for cy in cylinders or []:
+        a = [float(v) for v in cy.get("axis") or (0.0, 0.0, 0.0)]
+        n = math.sqrt(sum(v * v for v in a))
+        if n < 1e-12:
+            continue
+        a = [v / n for v in a]
+        if abs(abs(sum(a[i] * u[i] for i in range(3))) - 1.0) > 1e-6:
+            continue
+        r = float(cy.get("radius") or 0.0)
+        max_r = r if max_r is None else max(max_r, r)
+    coaxial_ok = max_r is not None
+    if st == "auto":
+        st = "cyl" if coaxial_ok else "box"
+    if st == "cyl":
+        section = [dims[i] for i in range(3) if i != ai]
+        if coaxial_ok:
+            od = 2.0 * max_r
+            notes.append("OD=2x max coaxial cylinder Ø%g" % (od,))
+            # plausibility guard: the round section must fit the bbox
+            if min(section) + 1e-6 < od:
+                od = math.hypot(section[0], section[1])
+                notes.append("cylinder Ø%g exceeds section bbox - fell back "
+                             "to diagonal cover" % (2.0 * (max_r or 0.0),))
+        else:
+            od = math.hypot(section[0], section[1])
+            notes.append("OD covers bbox diagonal %.3g (create_stock auto "
+                         "convention)" % od)
+        dia = od + 2.0 * allow
+        notes.append("dia=OD+2x%g" % allow)
+        if standard:
+            s = _snap_round_bar(dia)
+            if s is not None:
+                if s > dia + 1e-9:
+                    notes.append("snapped up to GB/T 702 series %g" % s)
+                dia = s
+        length = dims[ai] + 2.0 * allow
+        spec = "Ø%g×%g 棒料 (轴 %s)" % (
+            round(dia, 3), round(length, 3), ax)
+        stock_vol = math.pi * (dia / 2.0) ** 2 * length
+        return {
+            "stock_type": "cyl", "axis": ax,
+            "dia_mm": round(dia, 3), "len_mm": round(length, 3),
+            "box_L_mm": 0.0, "box_W_mm": 0.0, "box_H_mm": 0.0,
+            "spec": spec, "stock_volume_mm3": stock_vol,
+            "note": "; ".join(notes),
+        }
+    L = dims[0] + 2.0 * allow
+    W = dims[1] + 2.0 * allow
+    H = dims[2] + 2.0 * allow
+    notes.append("box = bbox + 2x%g per side (create_stock convention)" % allow)
+    spec = "%g×%g×%g 方料" % (round(L, 3), round(W, 3), round(H, 3))
+    return {
+        "stock_type": "box", "axis": "",
+        "dia_mm": 0.0, "len_mm": 0.0,
+        "box_L_mm": round(L, 3), "box_W_mm": round(W, 3),
+        "box_H_mm": round(H, 3),
+        "spec": spec, "stock_volume_mm3": L * W * H,
+        "note": "; ".join(notes),
+    }
+
+
+def _export_stock_list(
+    path: str,
+    rows: list[StockListRow],
+    fmt: str,
+) -> tuple[str, list[str]]:
+    """Write the 下料清单 as text/csv/xlsx; return (message, warnings)."""
+    out_abs = os.path.abspath(path)
+    outdir = os.path.dirname(out_abs)
+    if outdir:
+        os.makedirs(outdir, exist_ok=True)
+    header = ["体", "毛坯形式", "规格", "轴向", "毛坯体积mm³", "零件体积mm³",
+              "利用率%", "毛坯质量kg", "备注"]
+    values: list[list[object]] = []
+    total_mass = 0.0
+    for r in rows:
+        values.append([
+            r.body_id, r.stock_type, r.spec, r.axis,
+            round(r.stock_volume_mm3, 2), round(r.part_volume_mm3, 2),
+            round(r.utilization_pct, 1), round(r.stock_mass_kg, 3),
+            r.note,
+        ])
+        total_mass += r.stock_mass_kg
+    if fmt == "csv":
+        with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(header)
+            writer.writerows(values)
+    elif fmt == "xlsx":
+        _write_table_xlsx(out_abs, "下料清单", header, values,
+                          widths=[10, 10, 22, 6, 16, 16, 10, 12, 44])
+    else:
+        with open(out_abs, "w", encoding="utf-8") as fh:
+            fh.write("\t".join(header) + "\n")
+            for v in values:
+                fh.write("\t".join(str(x) for x in v) + "\n")
+    util_avg = (sum(r.utilization_pct for r in rows) / len(rows)) if rows else 0.0
+    message = ("planned %d blank(s) to %s (%s); avg utilization %.1f%%, "
+               "total blank mass %.3f kg"
+               % (len(rows), out_abs, fmt, util_avg, total_mass))
+    return message, []
+
+
 CERTIFIED_TOOL_NAMES = {
     "nx_status",
     "nx_create_part",
@@ -1725,6 +1922,11 @@ CERTIFIED_TOOL_NAMES = {
     # form=即表段名；零 NX 流量纯 Python——callout 合法值可编程枚举，
     # 配套 docs/螺纹表callout清单.md）
     "nx_list_thread_callouts",
+    # 下料规格/材料定额清单（44 班：nx_list_body_bboxes 只读数据 + 纯 Python
+    # 解析出每体毛坯规格/利用率/毛坯质量——与 nx_create_stock 落体互补，
+    # 规划不落模型；棒料自动径=平行解析圆柱 2xmax(r)，标准系列圆整）
+    "nx_list_body_bboxes",
+    "nx_export_stock_list",
     "nx_list_feature_exps",
     "nx_set_feature_exp",
     "nx_create_sweep",
@@ -5808,6 +6010,131 @@ def create_certified_server(
             entries=rows,
             total=len(rows),
             message=message,
+        )
+
+    @mcp.tool()
+    async def nx_export_stock_list(
+        path: str,
+        body_id: str = "",
+        stock_type: Literal["auto", "box", "cyl"] = "auto",
+        axis: str = "",
+        allow: float = 2.0,
+        standard: bool = False,
+        density: float = 7.85,
+        fmt: Literal["text", "csv", "xlsx"] = "csv",
+    ) -> StockListResult:
+        """Export the per-body blank-stock plan (下料规格/材料定额清单,
+        shift 44) - the read-only planning sibling of nx_create_stock.
+
+        For every registered solid body the blank spec is derived
+        ANALYTICALLY from nx_list_body_bboxes data (bbox + solid volume +
+        analytic cylinder faces) and written to a quota table; the model is
+        NOT mutated - no stock body is created (that is nx_create_stock's
+        job; feed its dia= with the dia this plan recommends to make the
+        planned blank real). Sizing mirrors create_stock exactly: box adds
+        2×allow per side (default allow=2.0), cyl length = axis extent +
+        2×axial, utilization = part volume / analytic stock volume. cyl dia
+        covers the section bbox diagonal + 2×allow (create_stock's auto
+        convention - square-section safe) unless the body has analytic
+        cylinders parallel to the stock axis, in which case the true
+        turning diameter 2×max(radius) is used (the coaxial case the
+        diagonal over-covers), with a plausibility guard that falls back to
+        the diagonal when the cylinder radius exceeds the section bbox.
+        stock_type=auto picks cyl only for the parallel-cylinder case, box
+        otherwise; axis defaults to the longest bbox dimension (ties prefer
+        z, then x - the create_stock rule), axis=x/y/z pins it.
+
+        standard=True snaps the cyl diameter up to the embedded GB/T 702
+        常用热轧圆钢 series (approximate reference - the standard text
+        wins; the note column records every snap). density (g/cm³, default
+        steel 7.85) turns volumes into 毛坯质量kg per row - the procurement
+        figure. fmt=csv (default, utf-8-sig Excel-ready) / xlsx (工作表
+        下料清单, frozen bold header) / text. body_id restricts the plan to
+        one registered body. Zero model writes and read-only NX traffic
+        (one bbox scan). Errors: NX_NO_BODIES when nothing is registered,
+        NX_BAD_TOOL_PARAMS for allow<0 / density<=0 / bad axis or
+        stock_type.
+        """
+        if allow < 0:
+            err = NXToolError("NX_BAD_TOOL_PARAMS", "allow must be >= 0")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        if density <= 0:
+            err = NXToolError("NX_BAD_TOOL_PARAMS", "density must be > 0")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        resp = await call("nx_list_body_bboxes", {"body_id": str(body_id or "")})
+        raws = resp.get("rows") or []
+        if not raws:
+            err = NXToolError(
+                "NX_NO_BODIES",
+                "no registered solid bodies to plan - run nx_list_bodies "
+                "first (unregistered bodies cannot be planned)")
+            raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        rows: list[StockListRow] = []
+        for raw in raws:
+            spec = _stock_spec(
+                [float(v) for v in raw.get("bbox_min") or (0.0, 0.0, 0.0)],
+                [float(v) for v in raw.get("bbox_max") or (0.0, 0.0, 0.0)],
+                float(raw.get("volume_mm3") or 0.0),
+                raw.get("cylinders") or [],
+                stock_type, axis, allow, standard)
+            part_vol = float(raw.get("volume_mm3") or 0.0)
+            util = (part_vol / spec["stock_volume_mm3"] * 100.0
+                    if spec["stock_volume_mm3"] > 0 else 0.0)
+            rows.append(StockListRow(
+                body_id=str(raw.get("id") or ""),
+                part_volume_mm3=part_vol,
+                utilization_pct=round(util, 2),
+                stock_mass_kg=spec["stock_volume_mm3"] * density / 1e6,
+                **spec))
+        resolved = resolve_path(path)
+        if fmt == "xlsx":
+            resolved = _normalize_xlsx_path(resolved)
+        message, _warnings = await asyncio.to_thread(
+            _export_stock_list, resolved, rows, fmt)
+        return StockListResult(
+            body_count=len(rows), rows=rows, path=resolved, message=message)
+
+    @mcp.tool()
+    async def nx_list_body_bboxes(body_id: str = "") -> BodyBoxListResult:
+        """Per registered solid body: bounding box + solid volume + analytic
+        cylinders (只读毛坯规划数据, shift 44).
+
+        Read-only scan feeding nx_export_stock_list's blank-stock planning:
+        bbox_min/bbox_max/dims come from UF_MODL.AskBoundingBox, volume_mm3
+        from the solid evaluation, and cylinders lists every type-16
+        ANALYTIC cylinder face as axis/point/radius (the parallel-cylinder
+        set the planner derives the turning diameter 2×max(radius) from).
+        Extruded side walls are type 20 and never appear here - a body with
+        an empty cylinders list plans as a box blank. body_id restricts the
+        scan to one registered body. Registered-ids-only discipline (same
+        as nx_list_op_faces): unregistered solid bodies are counted into
+        unregistered with a hint instead of being returned. Zero NX writes;
+        pair with nx_create_stock (which mutates) for actually building the
+        blank, or nx_export_stock_list for the whole quota table.
+        """
+        resp = await call("nx_list_body_bboxes",
+                          {"body_id": str(body_id or "")})
+        rows = []
+        for raw in resp.get("rows") or []:
+            lo = [float(v) for v in raw.get("bbox_min") or ()]
+            hi = [float(v) for v in raw.get("bbox_max") or ()]
+            rows.append(BodyBoxRow(
+                body_id=str(raw.get("id") or ""),
+                tag=int(raw.get("tag") or 0),
+                bbox_min=lo, bbox_max=hi,
+                dims=[round(h - v, 6) for v, h in zip(lo, hi)],
+                volume_mm3=float(raw.get("volume_mm3") or 0.0),
+                cylinders=[BodyCylinderInfo(
+                    axis=[float(v) for v in cy.get("axis") or ()],
+                    point=[float(v) for v in cy.get("point") or ()],
+                    radius=float(cy.get("radius") or 0.0),
+                ) for cy in raw.get("cylinders") or []],
+            ))
+        return BodyBoxListResult(
+            count=int(resp.get("count") or 0),
+            unregistered=int(resp.get("unregistered") or 0),
+            rows=rows,
+            message=str(resp.get("result") or ""),
         )
 
     @mcp.tool()

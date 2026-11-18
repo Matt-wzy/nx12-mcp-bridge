@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 import zipfile
@@ -4460,3 +4461,171 @@ async def test_thread_callouts_real_nx_tables():
     assert "M6_X_1" in metric and "M6_X_1.0" not in metric
     assert tables["GB1415"]["entries"][0]["callout"].startswith("ZM")
     assert tables["NPT"]["entries"][0]["callout"].endswith("-NPT")
+
+
+# ---- 下料规格/材料定额清单 (nx_export_stock_list, shift 44) ------------------
+
+def _bbox_bridge_rows():
+    return {
+        "ok": True, "count": 2, "unregistered": 0,
+        "rows": [
+            {"id": "BODY_2", "tag": 443,
+             "bbox_min": [0.0, 0.0, 0.0], "bbox_max": [30.0, 30.0, 30.0],
+             "volume_mm3": 21205.75,
+             "cylinders": [{"axis": [0.0, 0.0, 1.0],
+                            "point": [15.0, 0.0, 15.0], "radius": 15.0}]},
+            {"id": "BODY_1", "tag": 442,
+             "bbox_min": [0.0, 0.0, 0.0], "bbox_max": [80.0, 60.0, 20.0],
+             "volume_mm3": 96000.0, "cylinders": []},
+        ],
+        "result": "found 2 registered solid body(ies)",
+    }
+
+
+class BBoxBridge:
+    def __init__(self, rows=_bbox_bridge_rows()):
+        self.rows = rows
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, method, params):
+        self.calls.append((method, params))
+        if method == "nx_list_body_bboxes":
+            bid = str(params.get("body_id") or "").strip()
+            if bid == "BODY_9":
+                from nx_mcp.contracts import NXToolError
+                raise NXToolError("NX_LOADER_ERROR",
+                                  "unknown body id: BODY_9")
+            if not bid:
+                return self.rows
+            # mirror the loader: the body_id arg restricts the scan
+            return {**self.rows,
+                    "rows": [r for r in self.rows["rows"] if r["id"] == bid],
+                    "count": sum(1 for r in self.rows["rows"] if r["id"] == bid)}
+        raise AssertionError("unexpected method " + method)
+
+
+def test_stock_spec_math_units():
+    from nx_mcp.certified import _choose_stock_axis, _snap_round_bar, _stock_spec
+    assert _snap_round_bar(33.9) == 34.0 and _snap_round_bar(34.0) == 34.0
+    assert _snap_round_bar(999.0) is None
+    assert _choose_stock_axis([30.0, 30.0, 30.0], "") == "z"   # tie prefers z
+    assert _choose_stock_axis([30.0, 30.0, 40.0], "") == "z"
+    assert _choose_stock_axis([50.0, 30.0, 10.0], "") == "x"   # then x
+    assert _choose_stock_axis([10.0, 50.0, 30.0], "") == "y"
+    # coaxial analytic cylinders give the true turning diameter
+    r = _stock_spec([0, 0, 0], [30, 30, 30], 21205.75,
+                    [{"axis": [0, 0, 1], "point": [15, 0, 15], "radius": 15}],
+                    "auto", "", 2.0, False)
+    assert (r["stock_type"], r["axis"]) == ("cyl", "z")
+    assert abs(r["dia_mm"] - 34.0) < 1e-9          # OD=30 + 2x2
+    assert abs(r["len_mm"] - 34.0) < 1e-9          # extent + 2x2
+    assert abs(r["stock_volume_mm3"] - math.pi * 17 * 17 * 34) < 1e-6
+    # no parallel cylinder -> box, bbox + 2xallow per side
+    r2 = _stock_spec([0, 0, 0], [80, 60, 20], 96000.0, [], "auto", "", 2.0, False)
+    assert r2["stock_type"] == "box"
+    assert (r2["box_L_mm"], r2["box_W_mm"], r2["box_H_mm"]) == (84.0, 64.0, 24.0)
+    # standard series snap: required 39 -> 40 (GB/T 702)
+    r3 = _stock_spec([0, 0, 0], [30, 30, 30], 21205.75,
+                     [{"axis": [0, 0, 1], "point": [15, 0, 15], "radius": 15}],
+                     "cyl", "", 4.5, True)
+    assert r3["dia_mm"] == 40.0 and "GB/T 702" in r3["note"]
+    # plausibility guard: cylinder radius beyond the section bbox -> diagonal
+    r4 = _stock_spec([0, 0, 0], [50, 50, 10], 1000.0,
+                     [{"axis": [1, 0, 0], "point": [25, 5, 25], "radius": 49}],
+                     "auto", "", 2.0, False)
+    assert r4["stock_type"] == "cyl" and "fell back" in r4["note"]
+    assert abs(r4["dia_mm"] - (math.hypot(50, 10) + 4)) < 1e-2
+
+
+@pytest.mark.asyncio
+async def test_export_stock_list_csv(tmp_path: Path):
+    bridge = BBoxBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_stock_list", {"path": "stock.csv"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["body_count"] == 2 and sc["status"] == "success"
+    rows = {r["body_id"]: r for r in sc["rows"]}
+    assert rows["BODY_2"]["stock_type"] == "cyl"
+    assert rows["BODY_2"]["dia_mm"] == 34.0 and rows["BODY_2"]["len_mm"] == 34.0
+    util2 = 21205.75 / (math.pi * 17 * 17 * 34) * 100.0
+    assert abs(rows["BODY_2"]["utilization_pct"] - round(util2, 2)) < 0.01
+    assert abs(rows["BODY_2"]["stock_mass_kg"]
+               - math.pi * 17 * 17 * 34 * 7.85 / 1e6) < 1e-9
+    assert rows["BODY_1"]["stock_type"] == "box"
+    assert rows["BODY_1"]["box_L_mm"] == 84.0
+    # read-only: the only NX traffic is the bbox scan, zero write commands
+    assert [m for m, _ in bridge.calls] == ["nx_list_body_bboxes"]
+    with open(tmp_path / "stock.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert lines[0].startswith("体,毛坯形式,规格")
+    assert "BODY_2" in lines[1] and "BODY_1" in lines[2]
+    assert "利用率" in lines[0] and "毛坯质量kg" in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_export_stock_list_xlsx_and_body_filter(tmp_path: Path):
+    bridge = BBoxBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_stock_list",
+            {"path": "stock.csv", "fmt": "xlsx", "body_id": "BODY_2"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["body_count"] == 1 and sc["rows"][0]["body_id"] == "BODY_2"
+    assert sc["path"].endswith("stock.xlsx")     # .csv swapped like other tools
+    with zipfile.ZipFile(tmp_path / "stock.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        wb = zf.read("xl/workbook.xml").decode("utf-8")
+    assert "BODY_2" in sheet and "34" in sheet
+    assert "下料清单" in wb
+
+
+@pytest.mark.asyncio
+async def test_export_stock_list_negatives(tmp_path: Path):
+    server = create_server(BBoxBridge({"ok": True, "count": 0,
+                                       "unregistered": 0, "rows": [],
+                                       "result": "found 0"}),
+                           Workspace(tmp_path))
+    async with Client(server) as client:
+        neg_allow = await client.call_tool(
+            "nx_export_stock_list", {"path": "a.csv", "allow": -1.0})
+        neg_density = await client.call_tool(
+            "nx_export_stock_list", {"path": "a.csv", "density": 0.0})
+        empty = await client.call_tool(
+            "nx_export_stock_list", {"path": "a.csv"})
+        unknown = await client.call_tool(
+            "nx_export_stock_list", {"path": "a.csv", "body_id": "BODY_9"})
+
+    assert neg_allow.is_error and "NX_BAD_TOOL_PARAMS" in neg_allow.content[0].text
+    assert neg_density.is_error and "NX_BAD_TOOL_PARAMS" in neg_density.content[0].text
+    assert empty.is_error and "NX_NO_BODIES" in empty.content[0].text
+    assert unknown.is_error and "NX_LOADER_ERROR" in unknown.content[0].text
+    assert not (tmp_path / "a.csv").exists()      # rejected before any write
+
+
+@pytest.mark.asyncio
+async def test_list_body_bboxes_passthrough(tmp_path: Path):
+    # the read-only planner feed is its own MCP tool (nx_list_op_faces
+    # precedent); the wire row is reshaped into dims + typed cylinders
+    bridge = BBoxBridge()
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_body_bboxes",
+                                        {"body_id": "BODY_2"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["count"] == 1
+    row = sc["rows"][0]
+    assert row["body_id"] == "BODY_2"
+    assert row["dims"] == [30.0, 30.0, 30.0]
+    assert row["cylinders"][0]["radius"] == 15.0
+    assert row["cylinders"][0]["axis"][2] == 1.0
+    assert [m for m, _ in bridge.calls] == ["nx_list_body_bboxes"]

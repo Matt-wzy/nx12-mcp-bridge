@@ -1093,6 +1093,100 @@ class ThreadCalloutListResult(BaseModel):
     message: str = ""
 
 
+class StockListRow(BaseModel):
+    """One body's blank-stock spec row of nx_export_stock_list (下料清单).
+
+    spec is the human-readable sizing string ("Ø34×34 棒料 (轴 z)" or
+    "94×74×54 方料"); dia_mm/len_mm or L/W/H carry the numbers behind it.
+    stock_volume_mm3 is the ANALYTIC blank volume (no NX body is created);
+    utilization_pct = part volume / stock volume, the nx_create_stock
+    convention. note records where the sizing came from (coaxial cylinder
+    cover, bbox diagonal cover, standard-series snap, ...)."""
+    model_config = ConfigDict(extra="forbid")
+
+    body_id: str
+    stock_type: str
+    spec: str
+    axis: str = ""
+    dia_mm: float = 0.0
+    len_mm: float = 0.0
+    box_L_mm: float = 0.0
+    box_W_mm: float = 0.0
+    box_H_mm: float = 0.0
+    stock_volume_mm3: float = 0.0
+    part_volume_mm3: float = 0.0
+    utilization_pct: float = 0.0
+    stock_mass_kg: float = 0.0
+    note: str = ""
+
+
+class StockListResult(BaseModel):
+    """Result of nx_export_stock_list: the per-body blank-stock plan
+    (下料规格/材料定额).
+
+    Read-only planning - the model is NOT mutated (no stock bodies are
+    created; that is nx_create_stock's job, whose sizing conventions this
+    tool mirrors analytically). allowance adds 2×allowance to every
+    non-explicit dimension exactly like create_stock's default allow=2.0."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    body_count: int = 0
+    rows: list[StockListRow] = Field(default_factory=list)
+    path: str = ""
+    message: str = ""
+
+
+class BodyCylinderInfo(BaseModel):
+    """One type-16 analytic cylinder face of a body (nx_list_body_bboxes).
+
+    axis is the UF face direction (the cylinder axis, normalized by UF);
+    point is a representative point on the face; radius is the cylinder
+    radius - together they feed the blank-stock OD derivation."""
+    model_config = ConfigDict(extra="forbid")
+
+    axis: list[float] = Field(default_factory=list)
+    point: list[float] = Field(default_factory=list)
+    radius: float = 0.0
+
+
+class BodyBoxRow(BaseModel):
+    """One registered solid body of nx_list_body_bboxes (read-only planning
+    feed).
+
+    bbox_min/bbox_max is the UF_MODL.AskBoundingBox box in model space,
+    dims its extents (computed client-side), volume_mm3 the solid volume.
+    cylinders lists the type-16 analytic cylinder faces (empty for
+    extruded/prism bodies - that absence is what flips the stock planner
+    to box blanks)."""
+    model_config = ConfigDict(extra="forbid")
+
+    body_id: str
+    tag: int = 0
+    bbox_min: list[float] = Field(default_factory=list)
+    bbox_max: list[float] = Field(default_factory=list)
+    dims: list[float] = Field(default_factory=list)
+    volume_mm3: float = 0.0
+    cylinders: list[BodyCylinderInfo] = Field(default_factory=list)
+
+
+class BodyBoxListResult(BaseModel):
+    """Result of nx_list_body_bboxes: per registered solid body bbox +
+    volume + analytic cylinders.
+
+    Read-only (zero NX writes) - the data source behind
+    nx_export_stock_list's blank-stock planning. Registered-ids-only
+    discipline: unregistered solid bodies are counted into unregistered
+    with a hint, never silently returned."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    count: int = 0
+    unregistered: int = 0
+    rows: list[BodyBoxRow] = Field(default_factory=list)
+    message: str = ""
+
+
 class ExplosionResult(BaseModel):
     """Result of nx_create_explosion / explode / unexplode operations.
 

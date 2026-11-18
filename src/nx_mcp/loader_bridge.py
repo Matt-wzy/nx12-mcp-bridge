@@ -1072,6 +1072,15 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         return cmd
     if method == "nx_read_sketch":
         return "nx_read_sketch " + str(params.get("sketch_name", ""))
+    if method == "nx_list_body_bboxes":
+        # read-only planning feed for nx_export_stock_list (shift 44):
+        # per registered solid body bbox + volume + analytic cylinders;
+        # body_id optional restricts the scan to one registered body
+        cmd = "nx_list_body_bboxes"
+        bid = str(params.get("body_id", "") or "").strip()
+        if bid:
+            cmd += " " + bid
+        return cmd
     if method == "nx_set_dimension_value":
         return "nx_set_dimension_value %s %s" % (
             _fmt(float(params["target_size"])),
@@ -1476,6 +1485,36 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "unregistered": int(resp.get("unregistered", 0)),
             "op_values": [str(v) for v in resp.get("op_values") or []],
             "rows": rows,
+            "message": msg,
+        }
+    # ---- body bbox / analytic cylinder scan (下料规划数据源, shift 44) ------
+    if method == "nx_list_body_bboxes":
+        boxes = []
+        for r in resp.get("rows") or []:
+            if isinstance(r, dict):
+                boxes.append(
+                    {
+                        "id": str(r.get("id", "")),
+                        "tag": int(r.get("tag", 0)),
+                        "bbox_min": [float(v) for v in (r.get("bbox_min") or [])],
+                        "bbox_max": [float(v) for v in (r.get("bbox_max") or [])],
+                        "volume_mm3": float(r.get("volume_mm3", 0.0)),
+                        "cylinders": [
+                            {
+                                "axis": [float(v) for v in (c.get("axis") or [])],
+                                "point": [float(v) for v in (c.get("point") or [])],
+                                "radius": float(c.get("radius", 0.0)),
+                            }
+                            for c in (r.get("cylinders") or [])
+                            if isinstance(c, dict)
+                        ],
+                    }
+                )
+        return {
+            "status": "success",
+            "count": int(resp.get("count", len(boxes))),
+            "unregistered": int(resp.get("unregistered", 0)),
+            "rows": boxes,
             "message": msg,
         }
     # ---- selection reflux + face provenance (made_by) -----------------------
