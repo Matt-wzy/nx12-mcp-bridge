@@ -985,6 +985,29 @@ class ExportResult(BaseModel):
     message: str = ""
 
 
+class SymbThreadResult(BaseModel):
+    """Result of nx_create_symb_thread: one symbolic thread on an analytic
+    (type-16) cylindrical face, with native ask read-back verification.
+
+    length_flag echoes the UF semantics: 0 = FIXED_LENGTH (with length),
+    1 = FULL_THREAD. The callout/form echo what was requested; the loader
+    additionally round-trips UF_MODL_ask_symb_thread_parms and refuses to
+    report success unless the faces read back identical."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    thread_tag: int = 0
+    feature_name: str = ""
+    cyl_face: int = 0
+    start_face: int = 0
+    callout: str = ""
+    form: str = ""
+    length_flag: int = 0
+    axis: list[float] = Field(default_factory=list)
+    message: str = ""
+
+
 class ProcessSummaryRow(BaseModel):
     """One 汇总表 row of nx_export_process_summary.
 

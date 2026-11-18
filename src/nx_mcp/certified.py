@@ -65,6 +65,7 @@ from nx_mcp.contracts import (
     PartResult,
     Point2D,
     ProcessSummaryResult,
+    SymbThreadResult,
     SaveAsResult,
     SelectionResult,
     SetColorResult,
@@ -1633,6 +1634,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_create_slot",
     "nx_create_hole_table",
     "nx_draw_thread",
+    # 模型侧符号螺纹（43 班破译：type16 解析圆柱宿主 + callout 精确命中
+    # NX 螺纹表 + UF 常量语义；native P/Invoke 路线，ask 回读自校验）
+    "nx_create_symb_thread",
     "nx_list_feature_exps",
     "nx_set_feature_exp",
     "nx_create_sweep",
@@ -5549,6 +5553,80 @@ def create_certified_server(
                     "fit_code": fit_code,
                     "fit_show": fit_show,
                     "dim_name": dim_name,
+                },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_create_symb_thread(
+        body_id: str,
+        cyl_face: int,
+        start_face: int,
+        callout: str,
+        form: str = "GB193",
+        length: str = "",
+        lf: Literal["fixed", "full"] = "fixed",
+        hand: Literal["rh", "lh"] = "rh",
+        internal: bool = False,
+        num_starts: int = 1,
+        method: str = "Cut",
+    ) -> SymbThreadResult:
+        """Create a model-side symbolic thread (符号螺纹, GB/T 4459.1) on an
+        ANALYTIC cylindrical face - SOLVED 2026-11-19 after 15 days (shift 43).
+
+        The host cylinder MUST be a type-16 analytic face: cylinders made by
+        nx_create_stock cyl / nx_revolve / the GUI cylinder/boss features
+        qualify; a type-20 extruded side wall is rejected by NX itself
+        ("No target solid defined.") no matter how perfect the parameters are
+        - the loader gates on the UF face type and explains this. cyl_face /
+        start_face are 0-based indices in the nx_list_faces order of that
+        body; start_face must be the type-22 planar end cap where the thread
+        starts, and the axis runs from it INTO the cylinder (auto-derived
+        from the cap normal, GUI-identical).
+
+        callout is REQUIRED and must match an NX thread-table entry EXACTLY -
+        zh NX12 format is "M30_X_1.0" (underscore separators, major dia from
+        the host cylinder). With a callout set, NX reads major/minor/pitch/
+        angle/tapered from the thread table (header doc) and ignores any
+        structure values, so those are not parameters here; "Invalid thread
+        table entry." means the string missed the table - pick a callout the
+        NX thread dialog offers for that diameter. form is the table family
+        (GB193 on zh NX12; the GUI thread read back GB193). length with
+        lf="fixed" (default) gives a fixed-length thread (the length string
+        becomes an expression, e.g. "10"); lf="full" threads the whole
+        cylinder. hand rh/lh, internal, num_starts and method map 1:1 to the
+        UF fields (constants decoded from uf_modl_types.h:144-151:
+        FIXED_LENGTH=0, FULL_THREAD=1, RIGHT_HAND=1, LEFT_HAND=2 - the old
+        implementation passed invalid values, which is part of why this was
+        blocked for 15 days).
+
+        The loader creates via native UF_MODL_create_symb_thread with the
+        proven 0x88 layout, then verifies with a native
+        UF_MODL_ask_symb_thread_parms round-trip (same faces read back) plus
+        a feature-count check before reporting success. Failures carry the
+        UF_get_fail_message text and the live-known causes: "Invalid thread
+        table entry." (callout missed the table) / "Threads overlapped."
+        (this face already has a thread - delete it with nx_delete_feature)
+        / "No target solid defined." (host face is not type-16). The
+        drawing-side representation stays nx_draw_thread (GB/T 4459.1
+        lines/arcs on views); this tool adds the real model feature the GUI
+        would create.
+        """
+        return SymbThreadResult(
+            **await call(
+                "nx_create_symb_thread",
+                {
+                    "body_id": body_id,
+                    "cyl_face": cyl_face,
+                    "start_face": start_face,
+                    "callout": callout,
+                    "form": form,
+                    "length": length,
+                    "lf": lf,
+                    "hand": hand,
+                    "internal": internal,
+                    "num_starts": num_starts,
+                    "method": method,
                 },
             )
         )

@@ -2993,6 +2993,72 @@ async def test_export_process_card_no_ops_mcp_envelope(tmp_path: Path):
     assert not (tmp_path / "card.xlsx").exists()
 
 
+# ---- 模型侧符号螺纹 (nx_create_symb_thread, shift 43) ------------------------
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_roundtrip():
+    bridge = RecordingBridge(
+        {
+            "status": "success",
+            "thread_tag": 43805,
+            "feature_name": "符号螺纹(2)",
+            "cyl_face": 44359,
+            "start_face": 44361,
+            "callout": "M30_X_1.0",
+            "form": "GB193",
+            "length_flag": 0,
+            "axis": [0.0, 0.0, -1.0],
+            "message": "symbolic thread created on face 0 (callout=M30_X_1.0)",
+        }
+    )
+    server = create_server(bridge, Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M30_X_1.0", "length": "10"})
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_create_symb_thread"
+    assert params["body_id"] == "BODY_2" and params["cyl_face"] == 0
+    assert params["callout"] == "M30_X_1.0" and params["length"] == "10"
+    assert params["lf"] == "fixed" and params["hand"] == "rh"
+    content = result.structured_content
+    assert content["thread_tag"] == 43805
+    assert content["feature_name"] == "符号螺纹(2)"
+    assert content["length_flag"] == 0
+    assert content["axis"] == [0.0, 0.0, -1.0]
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_error_texts_pass_through():
+    # the loader carries the UF_get_fail_message text plus hints; the three
+    # live-known causes must survive to the MCP error envelope
+    causes = [
+        "Invalid thread table entry.",
+        "Threads overlapped.",
+        "No target solid defined.",
+    ]
+    for text_msg in causes:
+        class RejectBridge:
+            async def call(self, method, params):
+                raise NXToolError(
+                    "NX_LOADER_ERROR",
+                    "create_symb_thread failed ret=0x%x: %s" % (672178, text_msg))
+        server = create_server(RejectBridge(), Workspace(Path(".")))
+        async with Client(server) as client:
+            result = await client.call_tool(
+                "nx_create_symb_thread",
+                {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+                 "callout": "M30_X_1.0"})
+        assert result.is_error is True, text_msg
+        # the loader assembles the hint (delete/nx_delete_feature/type-16)
+        # C#-side; this fake bridge only proves the cause text survives
+        assert text_msg in result.content[0].text, text_msg
+
+
 # ---- 工序汇总表 (nx_export_process_summary, shift 41) -----------------------
 
 def test_parse_time_min_units():

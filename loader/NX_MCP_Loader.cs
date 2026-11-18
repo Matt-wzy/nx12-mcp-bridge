@@ -13651,29 +13651,45 @@ public static class NX_MCP_Loader
     }
 
     // nx_create_symb_thread <body_id> <cyl_face_index> <start_face_index>
-    //                       [internal=0|1] [pitch=..] [angle=..] [callout=..]
-    //                       [length=..] [hand=rh|lh] [form=..] [method=..]
-    //                       [major_dia=..] [minor_dia=..] [tapped_dia=..]
-    //                       [ax=..] [ay=..] [az=..]
-    // Symbolic thread (符号螺纹, 螺纹表示法) on an existing cylindrical face -
-    // the machining-drawing thread representation a process engineer puts on
-    // holes/shafts (GB/T 4459.1). NX12 .NET has NO Features.ThreadBuilder
-    // (reflection 2026-11-05): the only route is the UF wrapper
-    // UF_MODL.CreateSymbThread(SymbThreadData&, out Tag).
-    // cyl_face = cylindrical face (index into body.GetFaces(), same order as
-    // nx_list_faces); start_face = planar face where the thread starts. The
-    // axis direction is taken from the cylinder (AskFaceData: for a cylindrical
-    // face the returned dir IS the axis) and oriented from the start face into
-    // the cylinder; ax=/ay=/az= overrides it.
-    // length_flag: length= given -> fixed length (UF 4), else whole cylinder
-    // (UF 2). hand: rh (UF 0) / lh (UF 1). Verification = AskSymbThreadParms
-    // roundtrip (cyl_face tag + pitch must read back identical).
+    //                       callout=<表内规格> [form=GB193] [length=10]
+    //                       [lf=fixed|full] [hand=rh|lh] [internal=0|1]
+    //                       [num_starts=1] [method=Cut]
+    // Symbolic thread (符号螺纹, GB/T 4459.1) on an ANALYTIC cylindrical
+    // face - SOLVED 2026-11-19 shift 43 after 15 days, by combining the
+    // F1 ask-back ground truth (GUI thread on _model2) with the official
+    // sample UGOPEN/ufd_modl_cre_symb_thread.c and UF_get_fail_message
+    // decoding. The wall was NEVER the marshal (34th shift proved the
+    // struct image correct); it was THREE semantic layers:
+    //   1. HOST FACE TYPE: cyl_face must be a type-16 ANALYTIC cylinder
+    //      (UF stock cylinder / boss / revolve). A type-20 extruded side
+    //      wall is rejected with "No target solid defined." even with
+    //      perfect parameters (live matrix 2026-11-19). The old code
+    //      accepted 16/20/24.
+    //   2. THREAD TABLE: with a callout set, NX reads major/minor/pitch/
+    //      angle from the thread TABLE (header doc) - the callout string
+    //      must match a table entry EXACTLY, zh NX12 format is
+    //      "M30_X_1.0" (underscore separators); "M30x1.0" or form=Metric
+    //      give "Invalid thread table entry." (live).
+    //   3. CONSTANTS (uf_modl_types.h:144-151): FIXED_LENGTH=0,
+    //      FULL_THREAD=1, RIGHT_HAND=1, LEFT_HAND=2 - the old code passed
+    //      length_flag=4/2 and hand=0/1, all invalid (the ten-variant
+    //      probe never tried length_flag=0, the GUI's own value).
+    // Route: native P/Invoke UF_MODL_create_symb_thread with our own 0x88
+    // layout (SymbThreadCreateRaw, proven by the successful replay
+    // matrix), NOT the .NET wrapper. Verification: native ask roundtrip
+    // (cyl/start/callout read-back) + feature-count check; a ret!=0
+    // carries the UF_get_fail_message text plus the two live-known
+    // causes ("Invalid thread table entry." / "Threads overlapped.").
     private static string CreateSymbThreadCmd(string[] parts)
     {
-        if (parts.Length < 4)
+        if (_part == null) return ErrJson("no active part");
+        if (parts.Length < 5)
             return ErrJson("usage: nx_create_symb_thread <body_id> <cyl_face_index> "
-                + "<start_face_index> [internal=0|1] [pitch=..] [angle=..] [callout=..] "
-                + "[length=..] [hand=rh|lh] [form=..] [method=..] [ax=..] [ay=..] [az=..]");
+                + "<start_face_index> callout=<表内规格> [form=GB193] "
+                + "[length=10] [lf=fixed|full] [hand=rh|lh] [internal=0|1] "
+                + "[num_starts=1] [method=Cut] - the cylinder MUST be a type-16 "
+                + "analytic face (nx_create_stock / nx_revolve hosts; an extruded "
+                + "side wall is type 20 and NX rejects it)");
         try
         {
             _session = Session.GetSession();
@@ -13681,190 +13697,173 @@ public static class NX_MCP_Loader
             try { _session.ApplicationSwitchImmediate("UG_APP_MODELING"); }
             catch (Exception ea) { Log("app switch warn: " + ea.Message); }
 
-            Body body;
-            try { body = GetBody(parts[1]); }
-            catch
-            {
-                Body[] all = _part.Bodies.ToArray();
-                body = null;
-                foreach (Body b in all) if (b.IsSolidBody) { body = b; break; }
-                if (body == null && all.Length > 0) body = all[0];
-                if (body == null) return ErrJson("no body in work part");
-            }
+            Body body = GetBody(parts[1]);
             Face[] faces = body.GetFaces();
-            int cylIdx;
-            int stIdx;
+            int cylIdx, stIdx;
             if (!int.TryParse(parts[2], out cylIdx) || cylIdx < 0 || cylIdx >= faces.Length)
                 return ErrJson("cyl_face_index out of range (0.." + (faces.Length - 1) + ")");
             if (!int.TryParse(parts[3], out stIdx) || stIdx < 0 || stIdx >= faces.Length)
                 return ErrJson("start_face_index out of range (0.." + (faces.Length - 1) + ")");
 
-            bool internal_ = false;
-            string pitch = "";
-            string angle = "";
-            string callout = "";
-            string lenStr = "";
-            string form = "Uniform";
+            string callout = "", form = "GB193", lenStr = "";
             string method = "Cut";
-            string majorDia = "", minorDia = "", tappedDia = "";
-            double ax = 0.0, ay = 0.0, az = 0.0;
-            bool axisGiven = false;
-            int hand = 0;
+            int lf = -1, hand = 1, internalFlag = 0, numStarts = 1;
             for (int i = 4; i < parts.Length; i++)
             {
                 string t = parts[i];
-                if (t.StartsWith("internal=", StringComparison.OrdinalIgnoreCase))
-                    internal_ = (t.Substring(9) == "1");
-                else if (t.StartsWith("pitch=", StringComparison.OrdinalIgnoreCase))
-                    pitch = t.Substring(6).Trim();
-                else if (t.StartsWith("angle=", StringComparison.OrdinalIgnoreCase))
-                    angle = t.Substring(6).Trim();
-                else if (t.StartsWith("callout=", StringComparison.OrdinalIgnoreCase))
-                    callout = t.Substring(8).Trim();
-                else if (t.StartsWith("length=", StringComparison.OrdinalIgnoreCase))
-                    lenStr = t.Substring(7).Trim();
-                else if (t.StartsWith("form=", StringComparison.OrdinalIgnoreCase))
-                    form = t.Substring(5).Trim();
-                else if (t.StartsWith("method=", StringComparison.OrdinalIgnoreCase))
-                    method = t.Substring(7).Trim();
-                else if (t.StartsWith("major_dia=", StringComparison.OrdinalIgnoreCase))
-                    majorDia = t.Substring(10).Trim();
-                else if (t.StartsWith("minor_dia=", StringComparison.OrdinalIgnoreCase))
-                    minorDia = t.Substring(10).Trim();
-                else if (t.StartsWith("tapped_dia=", StringComparison.OrdinalIgnoreCase))
-                    tappedDia = t.Substring(11).Trim();
-                else if (t.StartsWith("hand=", StringComparison.OrdinalIgnoreCase))
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = t.Substring(0, eq).ToLowerInvariant();
+                string val = t.Substring(eq + 1).Trim();
+                switch (key)
                 {
-                    string h = t.Substring(5).Trim().ToLowerInvariant();
-                    hand = (h == "lh" || h == "left" || h == "1") ? 1 : 0;
+                    case "callout": callout = val; break;
+                    case "form": form = val; break;
+                    case "length": lenStr = val; break;
+                    case "lf": lf = (val.ToLowerInvariant().StartsWith("full")) ? 1 : 0; break;
+                    case "hand": hand = (val.ToLowerInvariant().StartsWith("l")) ? 2 : 1; break;
+                    case "internal": internalFlag = (val == "1") ? 1 : 0; break;
+                    case "num_starts":
+                        if (!int.TryParse(val, out numStarts) || numStarts < 1)
+                            return ErrJson("num_starts must be >= 1, got " + val);
+                        break;
+                    case "method": method = val; break;
                 }
-                else if (t.StartsWith("ax=", StringComparison.OrdinalIgnoreCase)) { ax = D(t.Substring(3)); axisGiven = true; }
-                else if (t.StartsWith("ay=", StringComparison.OrdinalIgnoreCase)) { ay = D(t.Substring(3)); axisGiven = true; }
-                else if (t.StartsWith("az=", StringComparison.OrdinalIgnoreCase)) { az = D(t.Substring(3)); axisGiven = true; }
             }
+            if (callout.Length == 0)
+                return ErrJson("callout= is required and must match an NX thread "
+                    + "table entry exactly (zh NX12 format M30_X_1.0, underscore "
+                    + "separators) - NX reads dia/pitch/angle from the table when "
+                    + "a callout is set; 'Invalid thread table entry.' means the "
+                    + "string missed the table");
+            if (lf == -1) lf = (lenStr.Length > 0) ? 0 : 1;   // length -> FIXED_LENGTH, else FULL_THREAD
+
+            Face cylFace = faces[cylIdx];
+            Face startFace = faces[stIdx];
 
             NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
-            Tag cylTag = faces[cylIdx].Tag;
-            Tag startTag = faces[stIdx].Tag;
+            int cylTag = (int)(object)cylFace.Tag;
+            int startTag = (int)(object)startFace.Tag;
 
-            // Surface-type sanity check on the candidate cylinder. NOTE:
-            // AskFaceData's point/dir/radius are UNRELIABLE for non-analytic
-            // surface representations - for an extruded cylinder (UF type 20)
-            // they all come back zero (live-probed 2026-11-05), so the axis is
-            // NOT taken from the cylinder face (see below).
+            // Host-face gate (live 2026-11-19): only a type-16 analytic
+            // cylinder carries a thread; type-20 extruded walls get
+            // "No target solid defined." even with perfect parameters.
             int ftype = 0;
             double[] fPoint = new double[3];
             double[] fDir = new double[3];
             double[] fBox = new double[6];
             double fRad = 0.0, fRadData = 0.0;
             int fNorm = 0;
-            uf.Modl.AskFaceData(cylTag, out ftype, fPoint, fDir, fBox, out fRad, out fRadData, out fNorm);
-            Log("symb thread cyl face " + cylIdx + " ufType=" + ftype
-                + " pt=" + fPoint[0].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + fPoint[1].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + fPoint[2].ToString("0.###", CultureInfo.InvariantCulture)
-                + " dir=" + fDir[0].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + fDir[1].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + fDir[2].ToString("0.###", CultureInfo.InvariantCulture)
-                + " rad=" + fRad.ToString("0.###", CultureInfo.InvariantCulture)
-                + " radData=" + fRadData.ToString("0.###", CultureInfo.InvariantCulture));
-            // 16 = cylindrical, 20 = extruded (extruded-cylinder side wall),
-            // 24 = revolved (turned surface) - all valid thread hosts; NX
-            // itself rejects truly unusable faces at CreateSymbThread time.
-            if (ftype != 16 && ftype != 20 && ftype != 24)
-                return ErrJson("face " + cylIdx + " is not a cylinder-like face (UF type "
-                    + ftype + "; 16=cyl/20=extruded/24=revolved accepted); list faces "
-                    + "with nx_list_faces and pick the cylinder wall");
+            uf.Modl.AskFaceData((Tag)(object)cylTag, out ftype, fPoint, fDir, fBox, out fRad, out fRadData, out fNorm);
+            if (ftype != 16)
+                return ErrJson("cyl_face " + cylIdx + " is UF type " + ftype
+                    + " - symbolic threads need a type-16 ANALYTIC cylinder "
+                    + "(nx_create_stock cyl / nx_revolve / boss hosts); a "
+                    + "type-20 extruded side wall is rejected by NX "
+                    + "(live: 'No target solid defined.')");
 
-            // Thread axis. The start face is a planar end cap, and its
-            // AskFaceData normal points OUT of the material, so the axis
-            // running from the start face into the cylinder is -normal.
-            // This is the only reliable auto-derivation: the cylinder face
-            // itself yields a zero dir for extruded/revolved representations.
-            // ax=/ay=/az= overrides it.
+            // Start face must be planar (the sample's s_face is type 22) and
+            // its outward normal defines the axis running INTO the cylinder.
             double[] sPoint = new double[3];
             double[] sDir = new double[3];
             double[] sBox = new double[6];
             double sRad = 0.0, sRadData = 0.0;
             int sType = 0, sNorm = 0;
-            uf.Modl.AskFaceData(startTag, out sType, sPoint, sDir, sBox, out sRad, out sRadData, out sNorm);
-            Log("symb thread start face " + stIdx + " ufType=" + sType
-                + " pt=" + sPoint[0].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + sPoint[1].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + sPoint[2].ToString("0.###", CultureInfo.InvariantCulture)
-                + " dir=" + sDir[0].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + sDir[1].ToString("0.###", CultureInfo.InvariantCulture) + ","
-                + sDir[2].ToString("0.###", CultureInfo.InvariantCulture));
-            double[] axis;
-            if (axisGiven)
+            uf.Modl.AskFaceData((Tag)(object)startTag, out sType, sPoint, sDir, sBox, out sRad, out sRadData, out sNorm);
+            if (sType != 22)
+                return ErrJson("start_face " + stIdx + " is UF type " + sType
+                    + " - the thread start must be a type-22 planar end cap "
+                    + "adjacent to the cylinder");
+            double[] axis = new double[] { -sDir[0], -sDir[1], -sDir[2] };
+
+            int beforeCount = _part.Features.ToArray().Length;
+            int newTag;
+            int rc = SymbThreadCreateRaw(
+                cylTag, startTag, axis,
+                0,           // include_instances = NO_INSTANCES (GUI value)
+                hand,        // 1 = RIGHT_HAND, 2 = LEFT_HAND
+                lf,          // 0 = FIXED_LENGTH (with length), 1 = FULL_THREAD
+                0,           // tapered = NON_TAPERED
+                numStarts,
+                lenStr,
+                form,
+                method,
+                callout,
+                "", "", "", "", "",   // dia/pitch/angle: table supplies them
+                internalFlag,
+                out newTag);
+            if (rc != 0)
             {
-                axis = new double[3] { ax, ay, az };
-            }
-            else
-            {
-                axis = new double[3] { -sDir[0], -sDir[1], -sDir[2] };
+                string cause = SymbThreadFailMsg(rc);
+                string hint = "";
+                if (cause.IndexOf("thread table", StringComparison.OrdinalIgnoreCase) >= 0)
+                    hint = " - the callout must match an NX thread table entry "
+                        + "exactly (zh NX12: M30_X_1.0 underscore format; pick a "
+                        + "callout the NX thread dialog offers for that diameter)";
+                else if (cause.IndexOf("overlap", StringComparison.OrdinalIgnoreCase) >= 0)
+                    hint = " - this cylindrical face already carries a symbolic "
+                        + "thread (one per face); delete it first "
+                        + "(nx_delete_feature)";
+                else if (cause.IndexOf("target solid", StringComparison.OrdinalIgnoreCase) >= 0)
+                    hint = " - the cylinder face is not an analytic type-16 face";
+                return ErrJson("create_symb_thread failed ret=0x" + rc.ToString("x")
+                    + ": " + cause + hint + " (cyl_face " + cylIdx + ", start_face "
+                    + stIdx + ", callout " + callout + ")");
             }
 
-            NXOpen.UF.UFModl.SymbThreadData td = new NXOpen.UF.UFModl.SymbThreadData();
-            td.cyl_face = cylTag;
-            td.start_face = startTag;
-            td.axis_direction = axis;
-            td.include_instances = 1;
-            td.rotation = hand;                 // UF: 0 = right hand, 1 = left hand
-            td.length_flag = (lenStr.Length > 0) ? 4 : 2;   // UF: 4 = fixed length, 2 = whole cylinder
-            td.tapered = 0;
-            td.num_starts = 1;
-            td.length = lenStr;
-            td.form = form;
-            td.method = method;
-            td.callout = callout;
-            td.major_dia = majorDia;
-            td.minor_dia = minorDia;
-            td.tapped_dia = tappedDia;
-            td.pitch = pitch;
-            td.angle = angle;
-            td.internal_thread = internal_;
+            // Verification: native ask roundtrip must read back the same
+            // faces, and the feature count must have grown.
+            IntPtr askBuf = Marshal.AllocHGlobal(0x88);
+            Marshal.Copy(new byte[0x88], 0, askBuf, 0x88);
+            int rrc = UFAskSymbThreadRaw(newTag, askBuf);
+            if (rrc != 0)
+            {
+                Marshal.FreeHGlobal(askBuf);
+                return ErrJson("symb thread created (tag " + newTag + ") but ask "
+                    + "read-back failed ret=0x" + rrc.ToString("x"));
+            }
+            int rbCyl = Marshal.ReadInt32(askBuf, 0x00);
+            int rbStart = Marshal.ReadInt32(askBuf, 0x04);
+            int rbLf = Marshal.ReadInt32(askBuf, 0x28);
+            IntPtr rbCalloutPtr = Marshal.ReadIntPtr(askBuf, 0x50);
+            string rbCallout = (rbCalloutPtr == IntPtr.Zero) ? ""
+                : Marshal.PtrToStringAnsi(rbCalloutPtr);
+            UFFreeSymbThreadDataRaw(askBuf);
+            Marshal.FreeHGlobal(askBuf);
+            if (rbCyl != cylTag || rbStart != startTag)
+                return ErrJson("symb thread round-trip mismatch: cyl_face "
+                    + rbCyl + " != " + cylTag + " or start_face " + rbStart
+                    + " != " + startTag);
+            int afterCount = _part.Features.ToArray().Length;
+            if (afterCount <= beforeCount)
+                return ErrJson("symb thread created but feature count did not "
+                    + "grow (" + beforeCount + " -> " + afterCount + ")");
 
-            Tag threadTag = Tag.Null;
-            try
+            // Feature name for the response (nice-to-have read-back)
+            string fname = "";
+            foreach (Feature f in _part.Features.ToArray())
             {
-                uf.Modl.CreateSymbThread(ref td, out threadTag);
+                if ((int)(object)f.Tag == newTag)
+                {
+                    fname = SafeFeatName(f);
+                    break;
+                }
             }
-            catch (Exception e)
-            {
-                return ErrJson("create_symb_thread failed: " + e.Message
-                    + " (cyl_face " + cylIdx + ", start_face " + stIdx + ")");
-            }
-            if (threadTag == Tag.Null)
-                return ErrJson("create_symb_thread produced no thread (cyl_face " + cylIdx
-                    + ", start_face " + stIdx + ")");
-
-            // Read-back verification: params roundtrip must return the same
-            // cylinder face and pitch ("created" alone lies in this project).
-            string rb = "";
-            try
-            {
-                NXOpen.UF.UFModl.SymbThreadData rd = new NXOpen.UF.UFModl.SymbThreadData();
-                uf.Modl.AskSymbThreadParms(threadTag, out rd);
-                rb = "cyl_face=" + rd.cyl_face + " pitch=" + rd.pitch
-                    + " internal=" + ((rd.internal_thread) ? "1" : "0")
-                    + " length_flag=" + rd.length_flag;
-                if (rd.cyl_face != cylTag)
-                    return ErrJson("symb thread round-trip mismatch: cyl_face "
-                        + rd.cyl_face + " != " + cylTag);
-            }
-            catch (Exception e)
-            {
-                Log("symb thread readback warn: " + e.Message);
-                rb = "readback unavailable: " + e.Message;
-            }
-            Log("symb thread created tag=" + threadTag + " " + rb);
             string msg = "symbolic thread created on face " + cylIdx
-                + " (internal=" + (internal_ ? "1" : "0")
-                + ", pitch=" + ((pitch.Length > 0) ? pitch : "default")
-                + ", hand=" + ((hand == 1) ? "lh" : "rh")
-                + ", len=" + ((lenStr.Length > 0) ? lenStr : "all") + "); " + rb;
-            return OkJson("thread", threadTag.ToString(), msg);
+                + " (callout=" + callout + ", form=" + form
+                + ", lf=" + (lf == 0 ? "fixed" + (lenStr.Length > 0 ? " len=" + lenStr : "") : "full")
+                + ", hand=" + (hand == 1 ? "rh" : "lh")
+                + ", internal=" + internalFlag
+                + "); ask roundtrip callout=" + rbCallout + " lf=" + rbLf;
+            return "{\"ok\":true,\"thread_tag\":" + newTag
+                + ",\"feature_name\":\"" + Esc(fname) + "\""
+                + ",\"cyl_face\":" + cylTag
+                + ",\"start_face\":" + startTag
+                + ",\"callout\":\"" + Esc(callout) + "\""
+                + ",\"form\":\"" + Esc(form) + "\""
+                + ",\"length_flag\":" + lf
+                + ",\"axis\":[" + V3(axis[0]) + "," + V3(axis[1]) + "," + V3(axis[2]) + "]"
+                + ",\"result\":\"" + Esc(msg) + "\"}";
         }
         catch (Exception e)
         {
@@ -14134,6 +14133,30 @@ public static class NX_MCP_Loader
     [DllImport("libufun.dll", EntryPoint = "UF_MODL_create_symb_thread")]
     private static extern int UFCreateSymbThreadRaw(IntPtr parameters, out int thread_obj_id);
 
+    // UF_get_fail_message(uf.h:405): message is a CALLER 133-byte buffer
+    // (not NX-allocated) - the instant ret-code translator for the probe
+    // matrix; without it 0xa41b2 is just a number.
+    [DllImport("libufun.dll", EntryPoint = "UF_get_fail_message")]
+    private static extern int UFGetFailMessageRaw(int failCode, byte[] message133);
+
+    private static string SymbThreadFailMsg(int rc)
+    {
+        if (rc == 0) return "";
+        try
+        {
+            var b = new byte[133];
+            int r = UFGetFailMessageRaw(rc, b);
+            if (r != 0) return "(fail_message ret=0x" + r.ToString("x") + ")";
+            int n = Array.IndexOf(b, (byte)0);
+            if (n < 0) n = b.Length;
+            return System.Text.Encoding.ASCII.GetString(b, 0, n).TrimEnd();
+        }
+        catch (Exception e)
+        {
+            return "(fail_msg exception: " + e.Message + ")";
+        }
+    }
+
     private static readonly string[] _SYMB_THREAD_SLOTS = new string[] {
         "length", "form", "method", "callout", "major_dia",
         "minor_dia", "tapped_dia", "pitch", "angle" };
@@ -14228,6 +14251,7 @@ public static class NX_MCP_Loader
         int afterCount = _part.Features.ToArray().Length;
         sb.Append(",\"replay\":{\"ret\":").Append(rc2)
           .Append(",\"ret_hex\":\"0x").Append(rc2.ToString("x")).Append('"')
+          .Append(",\"err\":\"").Append(Esc(SymbThreadFailMsg(rc2))).Append('"')
           .Append(",\"new_tag\":").Append(newTag)
           .Append(",\"features_before\":").Append(beforeCount)
           .Append(",\"features_after\":").Append(afterCount)
@@ -14364,6 +14388,7 @@ public static class NX_MCP_Loader
                 int afterCount = _part.Features.ToArray().Length;
                 results.Add("{\"v\":" + v + ",\"name\":\"" + va[0] +
                     "\",\"ret\":" + rc + ",\"ret_hex\":\"0x" + rc.ToString("x") +
+                    "\",\"err\":\"" + Esc(SymbThreadFailMsg(rc)) +
                     "\",\"new_tag\":" + newTag +
                     ",\"features_after\":" + afterCount + "}");
                 if (afterCount > beforeCount) beforeCount = afterCount;

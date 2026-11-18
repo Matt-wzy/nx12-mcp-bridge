@@ -388,6 +388,33 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
         if params.get("cascade"):
             tokens.append("cascade=1")
         return " ".join(tokens)
+    # ---- symbolic thread (符号螺纹: 43 班破译——type16 宿主 + 表格式 callout) --
+    if method == "nx_create_symb_thread":
+        # Loader 语法: nx_create_symb_thread <body> <cyl_idx> <start_idx>
+        #              callout=<表内规格> [form=..] [length=..] [lf=..]
+        #              [hand=..] [internal=..] [num_starts=..] [method=..]
+        tokens = [
+            "nx_create_symb_thread",
+            str(params["body_id"]),
+            str(int(params["cyl_face"])),
+            str(int(params["start_face"])),
+            "callout=" + str(params["callout"]),
+        ]
+        if params.get("form"):
+            tokens.append("form=" + str(params["form"]))
+        if params.get("length"):
+            tokens.append("length=" + str(params["length"]))
+        if params.get("lf"):
+            tokens.append("lf=" + str(params["lf"]))
+        if params.get("hand"):
+            tokens.append("hand=" + str(params["hand"]))
+        if params.get("internal"):
+            tokens.append("internal=1")
+        if params.get("num_starts"):
+            tokens.append("num_starts=" + str(int(params["num_starts"])))
+        if params.get("method"):
+            tokens.append("method=" + str(params["method"]))
+        return " ".join(tokens)
     # ---- interference / clearance check (装配干涉/间隙检查) ------------------
     if method == "nx_check_interference":
         # Loader 语法: nx_check_interference [asm=1] [c1=<ids>] [c2=<ids>]
@@ -2134,6 +2161,20 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "features_before": int(resp.get("features_before", 0) or 0),
             "features_after": int(resp.get("features_after", 0) or 0),
             "cascade": bool(resp.get("cascade", False)),
+            "message": msg,
+        }
+    if method == "nx_create_symb_thread":
+        axis = resp.get("axis") or []
+        return {
+            "status": "success",
+            "thread_tag": int(resp.get("thread_tag", 0) or 0),
+            "feature_name": str(resp.get("feature_name", "")),
+            "cyl_face": int(resp.get("cyl_face", 0) or 0),
+            "start_face": int(resp.get("start_face", 0) or 0),
+            "callout": str(resp.get("callout", "")),
+            "form": str(resp.get("form", "")),
+            "length_flag": int(resp.get("length_flag", 0) or 0),
+            "axis": [float(x) for x in axis],
             "message": msg,
         }
     if method == "nx_check_interference":
