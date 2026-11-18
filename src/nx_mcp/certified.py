@@ -72,6 +72,9 @@ from nx_mcp.contracts import (
     SetLayerResult,
     SetLayerStatusResult,
     StatusResult,
+    ThreadCalloutListResult,
+    ThreadCalloutRow,
+    ThreadFormInfo,
     StockResult,
     TableResult,
     OpBodyColorRow,
@@ -1602,6 +1605,87 @@ def _check_xyz(point: dict[str, float] | None, what: str) -> None:
             _bad_wcs(f"{what} must be a dict with x/y/z keys (missing {key!r})")
 
 
+# ---- NX 螺纹表 callout 清单 (nx_list_thread_callouts, 2026-11-19 shift 44) --
+#
+# The NX thread dialog and UF_MODL_create_symb_thread read their values from
+# plain-text thread table files under %UGII_BASE_DIR%/ugii/ - thd_metric.dat
+# (mm families) and thd_english.dat (inch families). A "family" is one
+# "Name,0|1" section header inside the file; the callout strings are the
+# entry names, matched CHARACTER-EXACT within the family (live 43rd shift:
+# form=GB193 + "M30_X_1.0" succeeds, form=Metric with the same string misses
+# - the Metric family spells it "M6_X_1", GB193 spells it "M6_X_1.0").
+
+_THREAD_DAT_FILES = ("thd_metric.dat", "thd_english.dat")
+_THREAD_UNIT_BY_FILE = {"thd_metric.dat": "mm", "thd_english.dat": "in"}
+_THREAD_SECTION_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_. ]*),([01])\s*$")
+# entry row: callout + 6 numeric columns (major minor pitch tap_drill shaft
+# depth) - exactly the header the table files document above each family
+_THREAD_ENTRY_RE = re.compile(
+    r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$")
+
+
+def _thread_table_base_dir(base_dir: str | None = None) -> str:
+    base = str(base_dir or os.environ.get("UGII_BASE_DIR") or "").strip()
+    if not base:
+        raise NXToolError(
+            "NX_NO_THREAD_TABLE",
+            "UGII_BASE_DIR is not set and no base_dir was given - cannot "
+            "locate the NX thread table files (thd_metric.dat / "
+            "thd_english.dat live in <UGII_BASE_DIR>/ugii)",
+        )
+    return base.rstrip("\\/")
+
+
+def _load_thread_tables(base_dir: str | None = None) -> dict[str, dict]:
+    """Parse both NX thread table files into {family: {unit,file,entries}}.
+
+    Section headers start a family; entry rows carry 7 whitespace columns
+    (callout, major, minor, pitch, tap_drill, shaft, depth). Comments and
+    blank lines are skipped. Family names are unique across the two files on
+    NX12; values keep the file's raw strings (unit per file: mm / in)."""
+    base = _thread_table_base_dir(base_dir)
+    tables: dict[str, dict] = {}
+    looked = []
+    for fname in _THREAD_DAT_FILES:
+        path = os.path.join(base, "ugii", fname)
+        looked.append(path)
+        if not os.path.isfile(path):
+            continue
+        unit = _THREAD_UNIT_BY_FILE[fname]
+        current: str | None = None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.rstrip("\r\n").strip()
+                if not line or line.startswith("#"):
+                    continue
+                sect = _THREAD_SECTION_RE.match(line)
+                if sect:
+                    current = sect.group(1)
+                    tables.setdefault(
+                        current, {"unit": unit, "file": fname, "entries": []})
+                    continue
+                if current is None:
+                    continue
+                m = _THREAD_ENTRY_RE.match(line)
+                if m:
+                    tables[current]["entries"].append({
+                        "callout": m.group(1),
+                        "major": m.group(2),
+                        "minor": m.group(3),
+                        "pitch": m.group(4),
+                        "tap_drill": m.group(5),
+                        "shaft": m.group(6),
+                        "depth": m.group(7),
+                    })
+    if not tables:
+        raise NXToolError(
+            "NX_NO_THREAD_TABLE",
+            "no thread table entries parsed from %s - is %s an NX install "
+            "root?" % (", ".join(looked), base),
+        )
+    return tables
+
+
 CERTIFIED_TOOL_NAMES = {
     "nx_status",
     "nx_create_part",
@@ -1637,6 +1721,10 @@ CERTIFIED_TOOL_NAMES = {
     # 模型侧符号螺纹（43 班破译：type16 解析圆柱宿主 + callout 精确命中
     # NX 螺纹表 + UF 常量语义；native P/Invoke 路线，ask 回读自校验）
     "nx_create_symb_thread",
+    # NX 螺纹表 callout 清单（44 班：解析 UGII_BASE_DIR/ugii/thd_*.dat，
+    # form=即表段名；零 NX 流量纯 Python——callout 合法值可编程枚举，
+    # 配套 docs/螺纹表callout清单.md）
+    "nx_list_thread_callouts",
     "nx_list_feature_exps",
     "nx_set_feature_exp",
     "nx_create_sweep",
@@ -1771,13 +1859,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_add_component",
     # 焊接符号（GB/T 324 焊缝标注，WeldCollection.CreateLineWeldBuilder 路线）
     "nx_create_weld_symbol",
-    # NOTE: nx_create_symb_thread is implemented (UF_MODL.CreateSymbThread route)
-    # but NOT exposed: the NX12 .NET UF wrapper's SymbThreadData struct has NO
-    # MarshalAs attributes on its Double[]/String fields (inline C arrays vs
-    # marshalled pointers), so the struct reaches NX with a garbled layout and
-    # EVERY variant fails with "未定义目标实体" (probed 2026-11-05, matrix in
-    # 受阻项调研档案 section 9). A tool that can never succeed is worse
-    # than no tool.
+    # NOTE: nx_create_symb_thread IS exposed since shift 43 (2026-11-19, see
+    # above in this set) - the old "marshal broken / NOT exposed" note here
+    # was stale after the 15-day wall was cracked.
     # 工序卡导出（OP<nn>_<字段> 属性模板 → 结构化工艺卡片，纯 Python 侧）
     "nx_export_process_card",
     # 工序汇总表（刀具/设备/工时聚合 → 调刀/排产清单，纯 Python 侧）
@@ -5585,13 +5669,24 @@ def create_certified_server(
         from the cap normal, GUI-identical).
 
         callout is REQUIRED and must match an NX thread-table entry EXACTLY -
-        zh NX12 format is "M30_X_1.0" (underscore separators, major dia from
-        the host cylinder). With a callout set, NX reads major/minor/pitch/
-        angle/tapered from the thread table (header doc) and ignores any
-        structure values, so those are not parameters here; "Invalid thread
-        table entry." means the string missed the table - pick a callout the
-        NX thread dialog offers for that diameter. form is the table family
-        (GB193 on zh NX12; the GUI thread read back GB193). length with
+        zh NX12 format is "M30_X_1.0" (underscore separators). With a callout
+        set, NX reads major/minor/pitch/angle/tapered from the thread table
+        and ignores any structure values, so those are not parameters here;
+        "Invalid thread table entry." means the string missed the table.
+        form selects the table FAMILY and the callout is looked up
+        character-exact WITHIN it (live shift 44: form=Metric rejects
+        M30_X_1.0 - that family has no such string - while M30_X_3.5
+        succeeds; families even spell the same nominal thread differently,
+        GB193 "M6_X_1.0" vs Metric "M6_X_1"). form defaults to GB193 (the zh
+        NX12 GUI default). The valid callouts are programmatically
+        enumerable with nx_list_thread_callouts (same data source: plain
+        text %UGII_BASE_DIR%/ugii/thd_metric.dat + thd_english.dat, family =
+        a "Name,0|1" section) and documented in docs/螺纹表callout清单.md;
+        the host cylinder diameter is NOT validated against the table major
+        (live: M10_X_1.5 on a Ø30 host succeeds, matching the official
+        sample's Ø0.85 boss with a 1.0-in callout), but pick the nominal
+        size that matches the host or the drawing representation lies.
+        length with
         lf="fixed" (default) gives a fixed-length thread (the length string
         becomes an expression, e.g. "10"); lf="full" threads the whole
         cylinder. hand rh/lh, internal, num_starts and method map 1:1 to the
@@ -5629,6 +5724,90 @@ def create_certified_server(
                     "method": method,
                 },
             )
+        )
+
+    @mcp.tool()
+    async def nx_list_thread_callouts(
+        form: str = "GB193",
+        q: str = "",
+        base_dir: str = "",
+    ) -> ThreadCalloutListResult:
+        """List the NX thread-table callouts that nx_create_symb_thread accepts
+        (螺纹表规格清单, shift 44).
+
+        The NX thread dialog and UF_MODL_create_symb_thread read major/minor/
+        pitch/angle from plain-text thread tables under
+        ``%UGII_BASE_DIR%/ugii/`` - thd_metric.dat (mm families: GB193 M
+        series, GB1415 ZM 米制锥螺纹, GB5796 梯形, GJB MJ, HB243 AG, Metric,
+        Trapezoidal, Lowenherz, Spark Plug, ...) and thd_english.dat (in
+        families: Unified, UNJ, Acme, Buttress, NPT). A family is one
+        ``Name,0|1`` section of those files and IS the ``form=`` value the
+        create tool takes; a callout only exists INSIDE its family and is
+        matched character-exact (live 43rd shift: GB193 spells coarse pitch
+        ``M6_X_1.0`` while the Metric family spells ``M6_X_1`` - same thread,
+        different strings). This tool parses those files directly, so the
+        valid callouts are programmatically enumerable instead of guessed or
+        screenshotted from the GUI - zero NX traffic.
+
+        form selects the family (case-insensitive; default GB193, the zh NX12
+        GUI default); q is a case-insensitive substring filter on the callout
+        (``q="M30"`` -> the M30 coarse/fine rows, ``q="ZM8"`` on form=GB1415,
+        ``q="-NPT"`` on form=NPT). base_dir overrides the NX install root
+        (defaults to the UGII_BASE_DIR environment variable) - pass it when
+        NX lives somewhere the env var does not point at. The response always
+        carries the full family inventory in ``forms`` (name + unit + file +
+        entry count) so callers can discover what to ask for, and ``entries``
+        echoes the raw table rows (callout/major/minor/pitch/tap_drill/shaft/
+        depth) in the family's unit - the very values NX reads when the
+        callout hits. Unknown family and missing table files are explicit
+        NXToolErrors (NX_BAD_TOOL_PARAMS / NX_NO_THREAD_TABLE). The
+        human-readable reference lives in docs/螺纹表callout清单.md.
+        """
+        try:
+            tables = _load_thread_tables(base_dir or None)
+        except NXToolError as error:
+            raise MCPToolError(
+                json.dumps(error.as_dict(), ensure_ascii=False)
+            ) from error
+        forms = [
+            ThreadFormInfo(
+                form=name,
+                unit=info["unit"],
+                file=info["file"],
+                count=len(info["entries"]),
+            )
+            for name, info in tables.items()
+        ]
+        wanted = form.strip()
+        matched = next(
+            (name for name in tables if name.lower() == wanted.lower()), None)
+        if matched is None:
+            avail = ", ".join("%s(%d)" % (f.form, f.count) for f in forms)
+            err = NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "unknown thread-table form %r - available forms: %s"
+                % (form, avail),
+            )
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from err
+        info = tables[matched]
+        entries = info["entries"]
+        needle = q.strip().lower()
+        if needle:
+            entries = [e for e in entries if needle in e["callout"].lower()]
+        rows = [ThreadCalloutRow(**e) for e in entries]
+        message = ("listed %d of %d callouts for form %s (%s, %s)"
+                   % (len(rows), len(info["entries"]), matched,
+                      info["unit"], info["file"]))
+        if needle:
+            message += " matching q=%s" % q
+        return ThreadCalloutListResult(
+            form=matched,
+            unit=info["unit"],
+            forms=forms,
+            entries=rows,
+            total=len(rows),
+            message=message,
         )
 
     @mcp.tool()

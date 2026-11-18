@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import zipfile
 
@@ -4345,3 +4346,117 @@ async def test_mark_holes_op_unregistered_body_rejected():
     assert result.is_error is True
     assert "NX_BODY_NOT_REGISTERED" in result.content[0].text
     assert [m for m, _ in bridge.calls] == ["nx_list_holes"]
+
+
+# ---- NX 螺纹表 callout 清单 (nx_list_thread_callouts, shift 44) --------------
+
+_THREAD_METRIC_DAT = """# synthetic metric table
+Metric,0
+#   Name       Major    Minor   Pitch  TapDrill  Shaft   Depth
+M6_X_1          6.000    4.891   1.00    5.188    5.795   24.000
+M30_X_3.5      30.000   26.158   3.50   27.158   29.522   72.000
+
+GB193T,0
+
+M1_X_0.2        1.000    0.783   0.20    0.783    1.000   10.000
+M6_X_1.0        6.000    4.917   1.00    4.917    6.000   10.000
+M30_X_1.0      30.000   28.917   1.00   28.917   30.000   10.000
+"""
+
+_THREAD_ENGLISH_DAT = """# synthetic english table
+NPTT,1
+1/8-NPT         0.4050   0.3339  0.0370  0.3339  0.4050  0.3924
+"""
+
+
+def _make_thread_tables(tmp_path: Path) -> Path:
+    ugii = tmp_path / "ugii"
+    ugii.mkdir()
+    (ugii / "thd_metric.dat").write_text(_THREAD_METRIC_DAT, encoding="utf-8")
+    (ugii / "thd_english.dat").write_text(_THREAD_ENGLISH_DAT, encoding="utf-8")
+    return tmp_path
+
+
+def test_load_thread_tables_parses_families(tmp_path: Path):
+    from nx_mcp.certified import _load_thread_tables
+
+    base = _make_thread_tables(tmp_path)
+    tables = _load_thread_tables(str(base))
+    assert set(tables) == {"Metric", "GB193T", "NPTT"}
+    assert tables["Metric"]["unit"] == "mm"
+    assert tables["NPTT"]["unit"] == "in" and tables["NPTT"]["file"] == "thd_english.dat"
+    gb = tables["GB193T"]["entries"]
+    assert [e["callout"] for e in gb] == ["M1_X_0.2", "M6_X_1.0", "M30_X_1.0"]
+    assert gb[1]["pitch"] == "1.00" and gb[1]["tap_drill"] == "4.917"
+
+
+@pytest.mark.asyncio
+async def test_thread_callouts_lists_and_filters(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    server = create_server(StubBridge(), Workspace(base))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_thread_callouts",
+                                        {"form": "GB193T", "q": "m30",
+                                         "base_dir": str(base)})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["form"] == "GB193T"
+    assert sc["total"] == 1
+    assert sc["entries"][0]["callout"] == "M30_X_1.0"
+    assert sc["entries"][0]["major"] == "30.000"
+    # family inventory always present so callers can discover what to ask for
+    assert {f["form"]: f["count"] for f in sc["forms"]} == {
+        "Metric": 2, "GB193T": 3, "NPTT": 1}
+    assert "1 of 3" in sc["message"]
+    # q filter must not leak into the forms inventory counts
+    assert all(f["count"] > 1 or f["form"] == "NPTT" for f in sc["forms"])
+
+
+@pytest.mark.asyncio
+async def test_thread_callouts_unknown_form_lists_available(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    server = create_server(StubBridge(), Workspace(base))
+    async with Client(server) as client:
+        result = await client.call_tool("nx_list_thread_callouts",
+                                        {"form": "GB1959", "base_dir": str(base)})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text
+    assert "GB193T(3)" in text and "Metric(2)" in text  # inventory in the error
+
+
+@pytest.mark.asyncio
+async def test_thread_callouts_missing_tables(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("UGII_BASE_DIR", raising=False)
+    server = create_server(StubBridge(), Workspace(tmp_path))
+    async with Client(server) as client:
+        no_base = await client.call_tool("nx_list_thread_callouts", {})
+        empty = await client.call_tool("nx_list_thread_callouts",
+                                       {"base_dir": str(tmp_path)})
+
+    assert no_base.is_error is True
+    assert "NX_NO_THREAD_TABLE" in no_base.content[0].text
+    assert empty.is_error is True
+    assert "NX_NO_THREAD_TABLE" in empty.content[0].text
+
+
+@pytest.mark.skipif(not Path(os.environ.get("UGII_BASE_DIR", "")).is_dir(),
+                    reason="NX install not present")
+@pytest.mark.asyncio
+async def test_thread_callouts_real_nx_tables():
+    # live NX12 (zh) install: the exact strings nx_create_symb_thread
+    # validated in shift 43 must be in the parsed inventory
+    from nx_mcp.certified import _load_thread_tables
+
+    tables = _load_thread_tables()
+    gb = tables["GB193"]["entries"]
+    names = [e["callout"] for e in gb]
+    assert "M30_X_1.0" in names and "M6_X_1.0" in names and "M10_X_1.5" in names
+    # the Metric family spells the same nominal thread WITHOUT the .0 -
+    # the family (form=) decides the string, never the nominal size alone
+    metric = [e["callout"] for e in tables["Metric"]["entries"]]
+    assert "M6_X_1" in metric and "M6_X_1.0" not in metric
+    assert tables["GB1415"]["entries"][0]["callout"].startswith("ZM")
+    assert tables["NPT"]["entries"][0]["callout"].endswith("-NPT")

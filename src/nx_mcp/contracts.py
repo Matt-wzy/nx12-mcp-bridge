@@ -1043,6 +1043,56 @@ class ProcessSummaryResult(BaseModel):
     message: str = ""
 
 
+class ThreadCalloutRow(BaseModel):
+    """One thread-table entry row of nx_list_thread_callouts.
+
+    The values are the raw strings from the NX thd_*.dat table (major/minor/
+    pitch/tap_drill/shaft/depth) in the family's unit (mm on thd_metric.dat,
+    in on thd_english.dat). callout is the exact string nx_create_symb_thread
+    must receive - thread-table matching is character-exact within the form."""
+    model_config = ConfigDict(extra="forbid")
+
+    callout: str
+    major: str
+    minor: str
+    pitch: str
+    tap_drill: str = ""
+    shaft: str = ""
+    depth: str = ""
+
+
+class ThreadFormInfo(BaseModel):
+    """One thread-table family (= form= value for nx_create_symb_thread).
+
+    A family is one "Name,0|1" section of an NX thd_*.dat file; unit is mm
+    for thd_metric.dat and in for thd_english.dat."""
+    model_config = ConfigDict(extra="forbid")
+
+    form: str
+    unit: str
+    file: str
+    count: int = 0
+
+
+class ThreadCalloutListResult(BaseModel):
+    """Result of nx_list_thread_callouts: the NX thread-table callout
+    inventory.
+
+    forms always carries the whole family inventory (discover what form=
+    values exist); entries are the filtered rows of the requested form in
+    file order, total counts them. Zero NX traffic - the tables are read
+    straight from %UGII_BASE_DIR%/ugii/thd_metric.dat and thd_english.dat."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    form: str = ""
+    unit: str = ""
+    forms: list[ThreadFormInfo] = Field(default_factory=list)
+    entries: list[ThreadCalloutRow] = Field(default_factory=list)
+    total: int = 0
+    message: str = ""
+
+
 class ExplosionResult(BaseModel):
     """Result of nx_create_explosion / explode / unexplode operations.
 
