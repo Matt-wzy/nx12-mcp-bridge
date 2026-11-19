@@ -2076,8 +2076,31 @@ def _tap_map_summary(rows: list[dict[str, Any]]) -> str:
     return msg
 
 
-def _write_tap_csv(path: str, rows: list[dict[str, Any]]) -> str:
-    """Write the 攻丝孔位清单 as CSV (utf-8-sig so Excel opens it)."""
+def _tap_group_message(rows: list[dict[str, Any]], group_by: str) -> str:
+    """The group_by=op tail for the tap-sheet messages (hole-table wording
+    mirrored for the tapped-hole sheet, shift 47)."""
+    if group_by != "op":
+        return ""
+    n_op = sum(1 for r in rows if r.get("op"))
+    groups = _group_dimension_rows(rows, "op")
+    msg = "; grouped by op: %d tagged in %d group(s)" % (
+        n_op, len(groups) - (1 if n_op < len(rows) else 0))
+    if n_op == 0:
+        msg += (" (no hole wall carries an op attribute yet - tag with "
+                "nx_set_attribute OP <n> face=BODY_n:f<i>; all rows under "
+                "unassigned)")
+    return msg
+
+
+def _write_tap_csv(path: str, rows: list[dict[str, Any]],
+                   group_by: str = "") -> str:
+    """Write the 攻丝孔位清单 as CSV (utf-8-sig so Excel opens it).
+
+    ``group_by="op"`` (shift 47) reorders the rows by the hole-wall op tag -
+    the CSV stays one flat filterable table, the 工序 column carries the
+    group and no renumbers inside it."""
+    if group_by == "op":
+        rows = [r for _, grp in _group_dimension_rows(rows, "op") for r in grp]
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
     if outdir:
@@ -2087,20 +2110,42 @@ def _write_tap_csv(path: str, rows: list[dict[str, Any]]) -> str:
         writer.writerow(_TAP_MAP_HEADER)
         for i, t in enumerate(rows, start=1):
             writer.writerow(_tap_row_values(i, t))
-    return "exported %d tapped-hole row(s) to %s; %s" % (
-        len(rows), out_abs, _tap_map_summary(rows))
+    return "exported %d tapped-hole row(s) to %s; %s%s" % (
+        len(rows), out_abs, _tap_map_summary(rows),
+        _tap_group_message(rows, group_by))
 
 
-def _write_tap_xlsx(path: str, rows: list[dict[str, Any]]) -> str:
+def _write_tap_xlsx(path: str, rows: list[dict[str, Any]],
+                    group_by: str = "") -> str:
     """Write the 攻丝孔位清单 as a real .xlsx via the shared writer - one
-    flat frozen-header sheet 攻丝孔位, same columns as the CSV."""
-    out_abs = _write_table_xlsx(
-        path, "攻丝孔位", _TAP_MAP_HEADER,
-        [_tap_row_values(i, t) for i, t in enumerate(rows, start=1)],
-        widths=_TAP_MAP_WIDTHS,
-    )
-    return "exported %d tapped-hole row(s) to %s (xlsx); %s" % (
-        len(rows), out_abs, _tap_map_summary(rows))
+    flat frozen-header sheet 攻丝孔位, same columns as the CSV.
+
+    With ``group_by="op"`` (shift 47) one bold section row per 工序 group
+    instead - the per-op drilling card, unassigned rows last (孔匹配=否 rows
+    have no wall to carry a tag, so they always land there)."""
+    if group_by == "op":
+        out_rows: list[list[object]] = []
+        bold_rows: set[int] = set()
+        for key, grp in _group_dimension_rows(rows, "op"):
+            label = "op=%s - %d row(s)" % (key if key else "unassigned",
+                                           len(grp))
+            bold_rows.add(len(out_rows))
+            out_rows.append([label])
+            out_rows.extend(
+                _tap_row_values(i, t) for i, t in enumerate(grp, start=1))
+        out_abs = _write_table_xlsx(
+            path, "攻丝孔位", _TAP_MAP_HEADER, out_rows,
+            widths=_TAP_MAP_WIDTHS, freeze_header=False, bold_rows=bold_rows,
+        )
+    else:
+        out_abs = _write_table_xlsx(
+            path, "攻丝孔位", _TAP_MAP_HEADER,
+            [_tap_row_values(i, t) for i, t in enumerate(rows, start=1)],
+            widths=_TAP_MAP_WIDTHS,
+        )
+    return "exported %d tapped-hole row(s) to %s (xlsx); %s%s" % (
+        len(rows), out_abs, _tap_map_summary(rows),
+        _tap_group_message(rows, group_by))
 
 
 async def _build_tap_rows(call, base_dir: str = "") -> dict[str, Any]:
@@ -2336,6 +2381,124 @@ def _export_stock_list(
     return message, []
 
 
+# ---- 分件材质密度 (装配下料材料定额, shift 47) -----------------------------
+#
+# Procurement-grade material → density reference (g/cm³, handbook
+# approximations - the spec-sheet figure wins on dispute; every applied
+# value is echoed in the row's 备注 so the number is never opaque).
+# Keyed by the normalized (upper-case, whitespace-stripped) grade name;
+# _material_density matches EXACT first, then longest-key prefix ("45钢"
+# → "45", "6061-T6" → "6061", "Q235-B" → "Q235"), then longest-key
+# containment ("不锈钢304" → "304"), then the generic family prefixes.
+# Unknown grades return None and the caller falls back to the density=
+# parameter - never guessed.
+
+# density (g/cm³) per GB grade family; keep a grade OUT of the table when
+# unsure - the explicit default fallback beats a wrong mapping
+_MATERIAL_DENSITY: dict[str, float] = {
+    # 碳钢/合金钢（GB/T 699/1591/3077，统一 7.85）
+    "Q195": 7.85, "Q235": 7.85, "Q255": 7.85, "Q275": 7.85,
+    "Q345": 7.85, "Q355": 7.85, "A3": 7.85,
+    "08": 7.85, "08F": 7.85, "10": 7.85, "15": 7.85, "20": 7.85,
+    "25": 7.85, "30": 7.85, "35": 7.85, "40": 7.85, "45": 7.85,
+    "50": 7.85, "55": 7.85, "60": 7.85, "65": 7.85, "70": 7.85,
+    "15MN": 7.85, "16MN": 7.85, "20CR": 7.85, "20CRMNTI": 7.85,
+    "40CR": 7.85, "35CRMO": 7.85, "42CRMO": 7.85, "38CRMNAL": 7.85,
+    "60SI2MN": 7.85, "65MN": 7.85, "GCR15": 7.81,
+    "T8": 7.85, "T10": 7.85, "T12": 7.85, "H13": 7.8,
+    "钢": 7.85, "碳钢": 7.85, "合金钢": 7.85, "STEEL": 7.85,
+    # 不锈钢（奥氏体 7.93/7.98、马氏体 7.75、铁素体 7.7、沉淀硬化 7.8）
+    "304": 7.93, "06CR19NI10": 7.93, "0CR18NI9": 7.93, "SUS304": 7.93,
+    "301": 7.93,
+    "316": 7.98, "316L": 7.98, "06CR17NI12MO2": 7.98,
+    "321": 7.9, "1CR18NI9TI": 7.9, "0CR18NI10TI": 7.9,
+    "410": 7.75, "1CR13": 7.75, "420": 7.75, "2CR13": 7.75, "3CR13": 7.75,
+    "430": 7.7, "1CR17": 7.7,
+    "17-4PH": 7.8, "0CR17NI4CU4NB": 7.8,
+    "不锈钢": 7.9, "STAINLESS": 7.9,
+    # 铸铁（灰 7.2、球墨 7.3）
+    "HT150": 7.2, "HT200": 7.2, "HT250": 7.2, "HT300": 7.2, "HT350": 7.2,
+    "QT400": 7.3, "QT450": 7.3, "QT500": 7.3, "QT600": 7.3,
+    "QT700": 7.3, "QT800": 7.3,
+    "灰铸铁": 7.2, "球墨铸铁": 7.3, "铸铁": 7.2,
+    # 铝及铝合金（1xxx 2.71、5xxx 2.68、2xxx 2.78、7xxx 2.81、6xxx 2.70）
+    "1060": 2.71, "1050": 2.71, "1070": 2.71, "1100": 2.71, "纯铝": 2.71,
+    "3A21": 2.73, "LF21": 2.73, "3003": 2.73,
+    "5A02": 2.68, "5052": 2.68, "5A06": 2.68, "5083": 2.66, "5754": 2.68,
+    "2A12": 2.78, "LY12": 2.78, "2024": 2.78, "2A11": 2.79, "LY11": 2.79,
+    "7A04": 2.82, "LC4": 2.82, "7A09": 2.82, "7075": 2.81,
+    "6061": 2.70, "6063": 2.70, "6082": 2.70, "6060": 2.70, "6A02": 2.70,
+    "ZL101": 2.68, "ZL101A": 2.68, "ZL104": 2.65, "ZL105": 2.68,
+    "铸铝": 2.68,
+    "铝": 2.70, "AL": 2.70, "ALUMINUM": 2.70,
+    # 铜及铜合金（紫铜 8.9、黄铜 8.5、锡/铍青铜）
+    "T2": 8.9, "T3": 8.9, "TU1": 8.9, "TU2": 8.9, "C1100": 8.9,
+    "紫铜": 8.9, "纯铜": 8.9, "铜": 8.9, "COPPER": 8.9,
+    "H59": 8.5, "H62": 8.5, "H65": 8.5, "H68": 8.5, "H70": 8.5,
+    "H80": 8.5, "H90": 8.5, "H96": 8.5, "HPB59-1": 8.5,
+    "黄铜": 8.5, "BRASS": 8.5,
+    "QSN6.5-0.1": 8.8, "QSN4-3": 8.8, "锡青铜": 8.8, "青铜": 8.8,
+    "QBE2": 8.3, "铍青铜": 8.3,
+    # 钛/镁
+    "TA1": 4.51, "TA2": 4.51, "TC1": 4.55, "TC4": 4.43,
+    "钛": 4.5, "钛合金": 4.5,
+    "AZ31": 1.77, "AZ91": 1.82, "AZ91D": 1.82, "MB2": 1.78,
+    "镁": 1.8, "镁合金": 1.8,
+    # 常用非金属（工艺夹具/垫片常用）
+    "PA": 1.15, "PA6": 1.15, "PA66": 1.15, "PA12": 1.02, "尼龙": 1.15,
+    "POM": 1.41, "聚甲醛": 1.41,
+    "ABS": 1.05, "PC": 1.2, "聚碳酸酯": 1.2,
+    "PMMA": 1.19, "亚克力": 1.19, "有机玻璃": 1.19,
+    "PTFE": 2.2, "聚四氟乙烯": 2.2, "四氟": 2.2,
+    "PVC": 1.4, "PP": 0.91, "聚丙烯": 0.91,
+    "PE": 0.95, "聚乙烯": 0.95, "PET": 1.38,
+    "PEEK": 1.3, "PPS": 1.35, "聚氨酯": 1.2,
+}
+# generic family prefixes tried last (grade not in the table but the
+# family is unambiguous: HT* gray iron, QT* ductile iron, ZL* cast al)
+_MATERIAL_PREFIX_DENSITY: tuple[tuple[str, float], ...] = (
+    ("HT", 7.2), ("QT", 7.3), ("ZL", 2.68),
+)
+# normalized key set (upper, all whitespace stripped) precomputed once -
+# keys are authored normalized, this just guards future edits
+_MATERIAL_DENSITY_NORM: dict[str, float] = {
+    "".join(k.split()).upper(): v for k, v in _MATERIAL_DENSITY.items()
+}
+
+
+def _material_density(mat: str) -> float | None:
+    """One material grade's density (g/cm³) from the reference table;
+    None when the grade is unknown (caller falls back to density=).
+
+    Matching: exact → longest-key hit (prefix for any key, containment
+    only for keys ≥3 chars - "不锈钢304" resolves to the more specific
+    304, "45钢" prefixes 45, but "ZAlSi9…" does NOT contain-match the
+    2-char alias AL) → generic family prefix; the query is normalized
+    (upper, all whitespace stripped) so "45 钢" and "6061 -T6" match too."""
+    m = "".join(str(mat).split()).upper()
+    if not m:
+        return None
+    if m in _MATERIAL_DENSITY_NORM:
+        return _MATERIAL_DENSITY_NORM[m]
+    for k in sorted(_MATERIAL_DENSITY_NORM, key=len, reverse=True):
+        if m.startswith(k) or (len(k) >= 3 and k in m):
+            return _MATERIAL_DENSITY_NORM[k]
+    for prefix, d in _MATERIAL_PREFIX_DENSITY:
+        if m.startswith(prefix):
+            return d
+    return None
+
+
+def _part_material(attrs: dict[str, str]) -> str:
+    """The part's material attribute value ("" when absent), reusing the
+    BOM's _pick_attr spelling set (NX renames a user MATERIAL attribute to
+    NX_Material on save)."""
+    return _pick_attr(
+        attrs or {},
+        ("MATERIAL", "NX_MATERIAL", "材料", "MATERIAL_SPEC", "材质"),
+    )
+
+
 # ---- 装配下料清单 (nx_export_assembly_stock_list, 2026-11-19 shift 46) ------
 #
 # Assembly rollup of the shift-44 per-part stock plan: one row per DISTINCT
@@ -2345,13 +2508,17 @@ def _export_stock_list(
 # procurement figure for the whole machine. body_count=0 prototypes (not
 # loaded / featureless) export as empty-spec rows with the note so the
 # sheet never silently drops a part.
+# shift 47: the prototype's 材料 attribute (attrs, the BOM column) picks
+# the density per part from the _MATERIAL_DENSITY reference when it maps;
+# unmapped / absent materials keep the density= parameter, and the note
+# records which value was applied.
 
 _ASM_STOCK_HEADER = [
-    "零件", "路径", "数量", "体", "毛坯形式", "规格", "轴向",
+    "零件", "路径", "数量", "体", "材料", "毛坯形式", "规格", "轴向",
     "毛坯体积mm³", "零件体积mm³", "利用率%", "单件毛坯质量kg",
     "合计毛坯质量kg", "备注",
 ]
-_ASM_STOCK_WIDTHS = [16, 30, 6, 6, 10, 22, 6, 16, 16, 10, 14, 14, 40]
+_ASM_STOCK_WIDTHS = [16, 30, 6, 6, 12, 10, 22, 6, 16, 16, 10, 14, 14, 40]
 
 
 def _asm_stock_row_values(r: dict[str, Any]) -> list[object]:
@@ -2365,6 +2532,7 @@ def _asm_stock_row_values(r: dict[str, Any]) -> list[object]:
         str(r.get("part", "")),
         int(r.get("qty", 0) or 0),
         (int(r["body_no"]) if r.get("body_no", "") != "" else ""),
+        str(r.get("material", "") or ""),
         str(r.get("stock_type", "") or ""),
         str(r.get("spec", "") or ""),
         str(r.get("axis", "") or ""),
@@ -6720,6 +6888,7 @@ def create_certified_server(
     async def nx_export_tap_hole_map(
         path: str,
         base_dir: str = "",
+        group_by: Literal["", "op"] = "",
         fmt: Literal["csv", "xlsx"] = "csv",
     ) -> ExportResult:
         """Export the tapped-hole position sheet (攻丝孔位清单) - CSV or
@@ -6738,6 +6907,16 @@ def create_certified_server(
         (cross-drilled / milled flats) whose position needs manual
         verification; 工序 carries the hole-wall OP tag stamped with
         nx_set_attribute (the nx_export_hole_table_csv group_by=op key).
+
+        Operation grouping (shift 47): with group_by="op" the sheet sorts
+        by that tag - the CSV stays one flat filterable table with the 工序
+        column carrying the group; the xlsx gets one bold section row per
+        工序 (tagged ops ascending, untagged rows last under unassigned,
+        no renumbered inside each group).
+        Rows whose wall did not join (孔匹配=否) have no tag to group by
+        and always land in the unassigned section. Exporting with
+        group_by="op" before any wall is tagged still works - every row
+        lands in the unassigned section and the message says so.
 
         孔匹配=否 rows (host face not in the wall scan) export with empty
         position/depth cells and are counted in the message - verify those
@@ -6783,7 +6962,8 @@ def create_certified_server(
                 )
             )
         writer = _write_tap_xlsx if fmt == "xlsx" else _write_tap_csv
-        message = await asyncio.to_thread(writer, resolved, data["rows"])
+        message = await asyncio.to_thread(
+            writer, resolved, data["rows"], group_by)
         message = "%s; %s" % (message, scan_msg)
         return ExportResult(status="success", path=resolved, message=message)
 
@@ -6901,6 +7081,7 @@ def create_certified_server(
         allow: float = 2.0,
         standard: bool = False,
         density: float = 7.85,
+        use_material_density: bool = True,
         fmt: Literal["csv", "xlsx"] = "csv",
     ) -> ExportResult:
         """Export the assembly-level blank-stock quota (装配下料/材料定额
@@ -6914,12 +7095,23 @@ def create_certified_server(
         the cyl dia up to the embedded GB/T 702 round-bar series;
         stock_type=auto picks cyl only for the coaxial-cylinder case).
         One row per prototype part × body, quantity multiplied:
-        columns 零件|路径|数量|体|毛坯形式|规格|轴向|毛坯体积|零件体积|
+        columns 零件|路径|数量|体|材料|毛坯形式|规格|轴向|毛坯体积|零件体积|
         利用率|单件毛坯质量kg|合计毛坯质量kg|备注 - 单件 is the per-blank
-        mass (density g/cm³, default steel 7.85), 合计 = 单件 × qty (the
-        procurement figure for the whole assembly). body_count=0
-        prototypes export as a row with empty spec columns and the note
-        未取到实体（未加载或无实体） - verify those by hand.
+        mass, 合计 = 单件 × qty (the procurement figure for the whole
+        assembly). body_count=0 prototypes export as a row with empty
+        spec columns and the note 未取到实体（未加载或无实体） - verify
+        those by hand.
+
+        Per-material density (shift 47): the prototype part's 材料
+        attribute (attrs: MATERIAL/NX_Material/材料/材质, the BOM column)
+        picks the density per part from the embedded reference table
+        (GB handbook approximations: 钢 7.85, 304→7.93, HT*→7.2, QT*→7.3,
+        铝 6061→2.70, 7075→2.81, H62→8.5, TC4→4.43, 尼龙→1.15 ...);
+        use_material_density=False forces the density= parameter for every
+        row. An attribute that maps nowhere keeps density= and the note
+        says so (材料 X 未映射 → 默认密度); the applied value is always
+        recorded in 备注 - the numbers are never opaque. density= stays
+        the fallback for parts without a material attribute.
 
         The model is NOT mutated (planning only - nx_create_stock builds
         the real blank per part). Errors: NX_NO_ASSEMBLY when the active
@@ -6944,15 +7136,26 @@ def create_certified_server(
             raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
         out_rows: list[dict[str, Any]] = []
         n_no_body = 0
+        n_mapped = n_mat_unmapped = 0
+        mapped_names: list[str] = []
         for raw in proto_rows:
             part = str(raw.get("part") or "")
             qty = int(raw.get("qty", 0) or 0)
             name = str(raw.get("name") or "")
+            mat = _part_material(raw.get("attrs") or {})
+            rho = _material_density(mat) if (use_material_density and mat) \
+                else None
+            if rho is not None:
+                n_mapped += 1
+                mapped_names.append("%s→%g" % (mat, rho))
+            elif use_material_density and mat:
+                n_mat_unmapped += 1
             body_raws = raw.get("bodies") or []
             if not body_raws:
                 n_no_body += 1
                 out_rows.append({
                     "part": part, "name": name, "qty": qty, "body_no": "",
+                    "material": mat,
                     "spec": "", "stock_type": "", "axis": "",
                     "volume_mm3": 0.0, "part_volume_mm3": 0.0,
                     "utilization_pct": 0.0,
@@ -6960,6 +7163,17 @@ def create_certified_server(
                     "note": "未取到实体（未加载或无实体）",
                 })
                 continue
+            # per-material density with explicit fallback; the applied
+            # value always lands in 备注 so the mass figure is never opaque
+            eff_density = rho if rho is not None else density
+            if use_material_density and mat and rho is not None:
+                density_note = ("材料 %s → 密度 %g g/cm³（手册近似值）"
+                                % (mat, rho))
+            elif use_material_density and mat:
+                density_note = ("材料 %s 未映射 → 默认密度 %g g/cm³"
+                                % (mat, density))
+            else:
+                density_note = ""
             for bi, b in enumerate(body_raws):
                 spec = _stock_spec(
                     [float(v) for v in b.get("bbox_min") or (0, 0, 0)],
@@ -6972,10 +7186,14 @@ def create_certified_server(
                 util = (part_vol / stock_vol * 100.0 if stock_vol > 0 else 0.0)
                 # 合计从圆整后的单件值算——打印列自洽（Excel 里 合计=单件×
                 # 数量 逐位对得上），采购口径差在千分之一 kg 内可忽略
-                mass_one = round(stock_vol * density / 1e6, 3)
+                mass_one = round(stock_vol * eff_density / 1e6, 3)
+                note = spec["note"]
+                if density_note:
+                    note = "%s; %s" % (note, density_note)
                 out_rows.append({
                     "part": part, "name": name, "qty": qty,
                     "body_no": bi,
+                    "material": mat,
                     "spec": spec["spec"], "stock_type": spec["stock_type"],
                     "axis": spec["axis"],
                     "volume_mm3": round(stock_vol, 2),
@@ -6983,7 +7201,7 @@ def create_certified_server(
                     "utilization_pct": round(util, 1),
                     "mass_one_kg": mass_one,
                     "mass_total_kg": round(mass_one * qty, 3),
-                    "note": spec["note"],
+                    "note": note,
                 })
         if n_no_body == len(proto_rows):
             err = NXToolError(
@@ -7001,6 +7219,13 @@ def create_certified_server(
             message,
             "; %d part(s) had no solid body (未取到实体)" % n_no_body
             if n_no_body else "")
+        if use_material_density:
+            message = "%s; per-material density: %d/%d part(s) mapped%s" % (
+                message, n_mapped, len(proto_rows),
+                (" (%s)" % ", ".join(mapped_names) if mapped_names else ""))
+            if n_mat_unmapped:
+                message += "; %d material(s) unmapped → default %g g/cm³" % (
+                    n_mat_unmapped, density)
         return ExportResult(status="success", path=resolved, message=message)
 
     @mcp.tool()

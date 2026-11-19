@@ -5032,6 +5032,69 @@ async def test_export_tap_hole_map_no_threads(tmp_path: Path):
     assert not (tmp_path / "none.csv").exists()   # nothing written
 
 
+# ---- group_by=op (47 班): 攻丝孔位清单按工序分组，与孔表 group_by=op 同
+# 惯例——CSV 平表按工序重排、xlsx 每工序一条加粗段行、未标工序殿后。 ----
+
+def _tap_group_holes():
+    # f3→OP10、f21→OP20（r3 有墙可联）、手工螺纹 r2 无墙（未分配）
+    holes = _tap_wall_rows()
+    holes["BODY_1"] = holes["BODY_1"] + [
+        {"face_index": 21, "kind": "hole", "diameter": 28.9,
+         "x": 60.0, "y": 0.0, "z": 10.0, "depth": 18.0,
+         "full_wall": True, "op": "20"},
+    ]
+    return holes
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_csv_group_by_op(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), holes=_tap_group_holes())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_op.csv", "group_by": "op", "base_dir": str(base)})
+
+    assert result.is_error is False
+    with open(tmp_path / "tap_op.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    # 重排：OP10 行、OP20 行在前（组内重编号），未分配殿后
+    assert lines[1].startswith("1,BODY_1,3,M6_X_1.0")      # op 10
+    assert lines[2].startswith("2,BODY_1,21,M30_X_1.0")    # op 20
+    assert lines[3].startswith("3,,")                      # 手工螺纹无墙
+    # 工序列进 CSV（孔匹配=否行工序列空）
+    assert ",10," in lines[1] and ",20," in lines[2]
+    sc_msg = result.structured_content["message"]
+    assert "grouped by op: 2 tagged in 2 group(s)" in sc_msg
+    assert "1 row(s) had no hole-wall match" in sc_msg
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_xlsx_group_by_op(tmp_path: Path):
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), holes=_tap_group_holes())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_op.csv", "group_by": "op", "fmt": "xlsx",
+             "base_dir": str(base)})
+
+    assert result.is_error is False
+    assert result.structured_content["path"].endswith("tap_op.xlsx")
+    with zipfile.ZipFile(tmp_path / "tap_op.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    # 每工序一条段行，未分配殿后（孔匹配=否行没有墙带不了 tag）
+    assert "op=10 - 1 row(s)" in sheet
+    assert "op=20 - 1 row(s)" in sheet
+    assert "op=unassigned - 1 row(s)" in sheet
+    assert "frozen" not in sheet
+    assert "grouped by op: 2 tagged in 2 group(s)" in \
+        result.structured_content["message"]
+
+
 def test_tap_row_values_unmatched_cells():
     # 未联接行的坐标/完整壁列：坐标空、完整壁空（没见过墙不作答）
     from nx_mcp.certified import _tap_row_values
@@ -5184,19 +5247,132 @@ async def test_export_assembly_stock_list_csv(tmp_path: Path):
         text = fh.read().decode("utf-8-sig")
     lines = text.strip().splitlines()
     header = lines[0].split(",")
-    for col in ("零件", "数量", "规格", "单件毛坯质量kg", "合计毛坯质量kg"):
+    for col in ("零件", "数量", "材料", "规格", "单件毛坯质量kg",
+                "合计毛坯质量kg"):
         assert col in header
-    # 轴类（z 向最长+平行解析圆柱）→ 棒料 Ø34×124，qty=3 合计=单件×3
+    # 轴类（z 向最长+平行解析圆柱）→ 棒料 Ø34×124，qty=3 合计=单件×3；
+    # 45钢 → 表 7.85（与默认一致），材料列带值、备注记密度来源
     assert "shaft46.prt" in lines[1] and ",3," in lines[1]
     assert "Ø34×124" in lines[1] and "棒料" in lines[1]
-    one = float(lines[1].split(",")[10])
-    total = float(lines[1].split(",")[11])
+    assert ",45钢," in lines[1]
+    assert "材料 45钢 → 密度 7.85 g/cm³" in lines[1]
+    one = float(lines[1].split(",")[11])
+    total = float(lines[1].split(",")[12])
     assert abs(total - one * 3) < 1e-6
     assert abs(one - 0.884) < 0.01   # π×17²×124 mm³ × 7.85 g/cm³
-    # 板类（无平行圆柱）→ 方料 104×84×14，qty=1
+    # 板类（无平行圆柱）→ 方料 104×84×14，qty=1，无材料属性 → 默认密度
     assert "plate46.prt" in lines[2] and "104×84×14" in lines[2]
     assert "方料" in lines[2] and ",1," in lines[2]
     assert "total blank mass" in sc["message"]
+    assert "per-material density: 1/2 part(s) mapped (45钢→7.85)" in \
+        sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_material_density(tmp_path: Path):
+    # 材料映射进密度：铝 6061 → 2.70，质量按分件材质换算（采购口径）
+    rows = _asm_stock_scan_rows()["rows"]
+    rows[0]["attrs"] = {"MATERIAL": "铝6061"}
+    scan = {"ok": True, "count": 2, "rows": rows,
+            "result": "planning feed: 2 distinct prototype part(s)"}
+    server = create_server(AsmStockBridge(scan), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list", {"path": "al.csv"})
+
+    assert result.is_error is False
+    with open(tmp_path / "al.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    # 轴：π×17²×124 mm³ × 2.70 g/cm³ ≈ 0.304 kg（钢 7.85 会是 0.884）
+    one = float(lines[1].split(",")[11])
+    total = float(lines[1].split(",")[12])
+    assert abs(one - 0.304) < 0.01
+    assert abs(total - one * 3) < 1e-6
+    assert "材料 铝6061 → 密度 2.7 g/cm³" in lines[1]
+    # 板无材料属性 → 默认 7.85
+    one_plate = float(lines[2].split(",")[11])
+    assert abs(one_plate - 0.960) < 0.01   # 104×84×14 mm³ × 7.85 g/cm³
+    assert "per-material density: 1/2 part(s) mapped (铝6061→2.7)" in \
+        result.structured_content["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_material_unmapped(tmp_path: Path):
+    # 材料属性存在但查表未映射 → 默认密度兜底，备注/消息点名，绝不猜
+    rows = _asm_stock_scan_rows()["rows"]
+    rows[0]["attrs"] = {"材料": "ZAlSi9未知合金"}
+    scan = {"ok": True, "count": 2, "rows": rows,
+            "result": "planning feed: 2 distinct prototype part(s)"}
+    server = create_server(AsmStockBridge(scan), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list", {"path": "unk.csv"})
+
+    assert result.is_error is False
+    with open(tmp_path / "unk.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert ",ZAlSi9未知合金," in lines[1]           # 材料列照常带值
+    assert "材料 ZAlSi9未知合金 未映射 → 默认密度 7.85 g/cm³" in lines[1]
+    one = float(lines[1].split(",")[11])
+    assert abs(one - 0.884) < 0.01                  # 默认 7.85 兜底
+    msg = result.structured_content["message"]
+    assert "1 material(s) unmapped → default 7.85 g/cm³" in msg
+    assert "per-material density: 0/2 part(s) mapped" in msg
+
+
+@pytest.mark.asyncio
+async def test_export_assembly_stock_list_use_material_false(tmp_path: Path):
+    # use_material_density=False：一律用 density= 参数，不查表
+    rows = _asm_stock_scan_rows()["rows"]
+    rows[0]["attrs"] = {"MATERIAL": "铝6061"}
+    scan = {"ok": True, "count": 2, "rows": rows,
+            "result": "planning feed: 2 distinct prototype part(s)"}
+    server = create_server(AsmStockBridge(scan), Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_assembly_stock_list",
+            {"path": "steel.csv", "use_material_density": False})
+
+    assert result.is_error is False
+    with open(tmp_path / "steel.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    one = float(lines[1].split(",")[11])
+    assert abs(one - 0.884) < 0.01                  # 7.85 参数兜底
+    assert "密度" not in lines[1]                    # 备注不带密度来源
+    assert "per-material density" not in \
+        result.structured_content["message"]
+
+
+def test_material_density_lookup():
+    # 分件材质密度参考表（47 班）：精确 → 最长键前缀/包含 → 族前缀 → None
+    from nx_mcp.certified import _material_density as d
+
+    assert d("45") == 7.85 and d("45钢") == 7.85 and d("45 钢") == 7.85
+    assert d("40Cr") == 7.85 and d("Q235-B") == 7.85 and d("Q345B") == 7.85
+    assert d("A3") == 7.85 and d("GCR15") == 7.81
+    assert d("304") == 7.93 and d("304L") == 7.93
+    assert d("不锈钢304") == 7.93 and d("SUS304") == 7.93
+    assert d("316L") == 7.98 and d("1CR18NI9TI") == 7.9
+    assert d("2CR13") == 7.75 and d("430") == 7.7 and d("17-4PH") == 7.8
+    assert d("不锈钢") == 7.9
+    assert d("HT200") == 7.2 and d("HT200-GB") == 7.2
+    assert d("HTX") == 7.2 and d("HT25-GB") == 7.2   # HT 族前缀兜底
+    assert d("QT450-10") == 7.3 and d("球墨铸铁") == 7.3
+    assert d("6061-T6") == 2.7 and d("LY12") == 2.78 and d("7075") == 2.81
+    assert d("ZL104") == 2.65 and d("ZL999") == 2.68
+    assert d("铝6061") == 2.7 and d("AL6061") == 2.7
+    assert d("H62") == 8.5 and d("HPb59-1") == 8.5
+    assert d("TC4") == 4.43 and d("TA2") == 4.51
+    assert d("AZ91D") == 1.82
+    assert d("尼龙PA66") == 1.15 and d("POM") == 1.41 and d("PTFE") == 2.2
+    assert d("PEEK") == 1.3 and d("PET") == 1.38 and d("PE") == 0.95
+    # 两字符别名只允许精确/前缀命中——"ZAlSi9…" 不含匹配 AL，不误判
+    assert d("ZAlSi9未知合金") is None
+    assert d("未知合金") is None and d("CR12MOV") is None
+    assert d("") is None and d("   ") is None
 
 
 @pytest.mark.asyncio
