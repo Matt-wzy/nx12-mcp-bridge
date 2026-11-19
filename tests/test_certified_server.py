@@ -4483,12 +4483,18 @@ def _bbox_bridge_rows():
 
 
 class BBoxBridge:
-    def __init__(self, rows=_bbox_bridge_rows()):
+    def __init__(self, rows=_bbox_bridge_rows(), attrs=None):
         self.rows = rows
+        self.attrs = dict(attrs or {})
         self.calls: list[tuple[str, dict]] = []
 
     async def call(self, method, params):
         self.calls.append((method, params))
+        if method == "nx_list_attributes":
+            # the work-part attribute scan nx_export_stock_list orchestrates
+            # for per-material density (shift 48)
+            return {"status": "success", "count": len(self.attrs),
+                    "attributes": self.attrs, "message": "listed"}
         if method == "nx_list_body_bboxes":
             bid = str(params.get("body_id") or "").strip()
             if bid == "BODY_9":
@@ -4557,14 +4563,96 @@ async def test_export_stock_list_csv(tmp_path: Path):
                - math.pi * 17 * 17 * 34 * 7.85 / 1e6) < 1e-9
     assert rows["BODY_1"]["stock_type"] == "box"
     assert rows["BODY_1"]["box_L_mm"] == 84.0
-    # read-only: the only NX traffic is the bbox scan, zero write commands
-    assert [m for m, _ in bridge.calls] == ["nx_list_body_bboxes"]
+    assert rows["BODY_1"]["material"] == ""     # 工作件无材料属性 → 材料列空
+    # read-only: the only NX traffic is the bbox scan + the part-attr scan
+    assert [m for m, _ in bridge.calls] == ["nx_list_body_bboxes",
+                                            "nx_list_attributes"]
     with open(tmp_path / "stock.csv", "rb") as fh:
         text = fh.read().decode("utf-8-sig")
     lines = text.strip().splitlines()
-    assert lines[0].startswith("体,毛坯形式,规格")
+    assert lines[0].startswith("体,材料,毛坯形式,规格")
     assert "BODY_2" in lines[1] and "BODY_1" in lines[2]
     assert "利用率" in lines[0] and "毛坯质量kg" in lines[0]
+    # 无材料属性 → 默认密度，消息点名绝不瞎猜
+    assert "part has no 材料 attribute → default 7.85 g/cm³" in sc["message"]
+    assert "密度" not in lines[1]               # 备注不带密度来源（无属性可记）
+
+
+@pytest.mark.asyncio
+async def test_export_stock_list_material_density(tmp_path: Path):
+    # 工作件 attrs 材料映射进密度（48 班，装配版 47 班同款）：铝6061 → 2.70，
+    # 质量按材质换算，备注记密度来源，材料列直出
+    bridge = BBoxBridge(attrs={"MATERIAL": "铝6061"})
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_stock_list", {"path": "al.csv"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    rows = {r["body_id"]: r for r in sc["rows"]}
+    assert rows["BODY_2"]["material"] == "铝6061"
+    # 轴：π×17²×34 mm³ × 2.70 g/cm³（钢 7.85 会是 0.242）
+    mass2 = math.pi * 17 * 17 * 34 * 2.70 / 1e6
+    assert abs(rows["BODY_2"]["stock_mass_kg"] - mass2) < 1e-9
+    assert "材料 铝6061 → 密度 2.7 g/cm³（手册近似值）" in rows["BODY_2"]["note"]
+    assert "per-material density: 1/1 part mapped (铝6061→2.7)" in sc["message"]
+    with open(tmp_path / "al.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert ",铝6061," in lines[1] and ",铝6061," in lines[2]
+    assert "材料 铝6061 → 密度 2.7 g/cm³" in lines[1]
+
+
+@pytest.mark.asyncio
+async def test_export_stock_list_material_unmapped(tmp_path: Path):
+    # 材料属性存在但查表未映射 → density= 兜底，备注/消息点名，绝不猜
+    bridge = BBoxBridge(attrs={"材料": "ZAlSi9未知合金"})
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_stock_list", {"path": "unk.csv"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    rows = {r["body_id"]: r for r in sc["rows"]}
+    assert rows["BODY_2"]["material"] == "ZAlSi9未知合金"
+    assert abs(rows["BODY_2"]["stock_mass_kg"]
+               - math.pi * 17 * 17 * 34 * 7.85 / 1e6) < 1e-9
+    assert ("材料 ZAlSi9未知合金 未映射 → 默认密度 7.85 g/cm³"
+            in rows["BODY_2"]["note"])
+    msg = sc["message"]
+    assert "per-material density: 0/1 part mapped" in msg
+    assert "material ZAlSi9未知合金 unmapped → default 7.85 g/cm³" in msg
+    with open(tmp_path / "unk.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert ",ZAlSi9未知合金," in lines[1]
+
+
+@pytest.mark.asyncio
+async def test_export_stock_list_use_material_false(tmp_path: Path):
+    # use_material_density=False：一律 density= 参数，不查表；材料列照常
+    # 直出（表头自文档化），备注/消息不带密度来源
+    bridge = BBoxBridge(attrs={"MATERIAL": "铝6061"})
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_stock_list",
+            {"path": "steel.csv", "use_material_density": False})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    rows = {r["body_id"]: r for r in sc["rows"]}
+    assert rows["BODY_2"]["material"] == "铝6061"
+    assert abs(rows["BODY_2"]["stock_mass_kg"]
+               - math.pi * 17 * 17 * 34 * 7.85 / 1e6) < 1e-9
+    assert "密度" not in rows["BODY_2"]["note"]
+    assert "per-material density" not in sc["message"]
+    with open(tmp_path / "steel.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert ",铝6061," in lines[1]
 
 
 @pytest.mark.asyncio

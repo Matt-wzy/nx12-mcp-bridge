@@ -1103,10 +1103,14 @@ class StockListRow(BaseModel):
     stock_volume_mm3 is the ANALYTIC blank volume (no NX body is created);
     utilization_pct = part volume / stock volume, the nx_create_stock
     convention. note records where the sizing came from (coaxial cylinder
-    cover, bbox diagonal cover, standard-series snap, ...)."""
+    cover, bbox diagonal cover, standard-series snap, ...) and - shift 48 -
+    the applied density's provenance (材料 X → 密度 Y, the work part's
+    材料 attribute). material echoes that attribute (the quota sheet stays
+    self-documenting; part-level, so every row of one plan carries it)."""
     model_config = ConfigDict(extra="forbid")
 
     body_id: str
+    material: str = ""
     stock_type: str
     spec: str
     axis: str = ""

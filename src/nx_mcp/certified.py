@@ -2349,13 +2349,13 @@ def _export_stock_list(
     outdir = os.path.dirname(out_abs)
     if outdir:
         os.makedirs(outdir, exist_ok=True)
-    header = ["体", "毛坯形式", "规格", "轴向", "毛坯体积mm³", "零件体积mm³",
-              "利用率%", "毛坯质量kg", "备注"]
+    header = ["体", "材料", "毛坯形式", "规格", "轴向", "毛坯体积mm³",
+              "零件体积mm³", "利用率%", "毛坯质量kg", "备注"]
     values: list[list[object]] = []
     total_mass = 0.0
     for r in rows:
         values.append([
-            r.body_id, r.stock_type, r.spec, r.axis,
+            r.body_id, r.material, r.stock_type, r.spec, r.axis,
             round(r.stock_volume_mm3, 2), round(r.part_volume_mm3, 2),
             round(r.utilization_pct, 1), round(r.stock_mass_kg, 3),
             r.note,
@@ -2368,7 +2368,7 @@ def _export_stock_list(
             writer.writerows(values)
     elif fmt == "xlsx":
         _write_table_xlsx(out_abs, "下料清单", header, values,
-                          widths=[10, 10, 22, 6, 16, 16, 10, 12, 44])
+                          widths=[10, 12, 10, 22, 6, 16, 16, 10, 12, 44])
     else:
         with open(out_abs, "w", encoding="utf-8") as fh:
             fh.write("\t".join(header) + "\n")
@@ -6976,6 +6976,7 @@ def create_certified_server(
         allow: float = 2.0,
         standard: bool = False,
         density: float = 7.85,
+        use_material_density: bool = True,
         fmt: Literal["text", "csv", "xlsx"] = "csv",
     ) -> StockListResult:
         """Export the per-body blank-stock plan (下料规格/材料定额清单,
@@ -7003,12 +7004,22 @@ def create_certified_server(
         常用热轧圆钢 series (approximate reference - the standard text
         wins; the note column records every snap). density (g/cm³, default
         steel 7.85) turns volumes into 毛坯质量kg per row - the procurement
-        figure. fmt=csv (default, utf-8-sig Excel-ready) / xlsx (工作表
+        figure. Per-material density (shift 48, same rules as the assembly
+        quota): the work part's 材料 attribute (MATERIAL/NX_Material/材料/
+        材质/MATERIAL_SPEC - NX renames a user MATERIAL to NX_Material on
+        save, both spellings are queried) picks the density from the
+        embedded GB handbook reference table and the applied value is
+        always recorded in the note column (材料 X → 密度 Y g/cm³, never
+        opaque); a grade that maps nowhere keeps density= with the note
+        saying so. use_material_density=False forces density= for every
+        row. fmt=csv (default, utf-8-sig Excel-ready) / xlsx (工作表
         下料清单, frozen bold header) / text. body_id restricts the plan to
-        one registered body. Zero model writes and read-only NX traffic
-        (one bbox scan). Errors: NX_NO_BODIES when nothing is registered,
-        NX_BAD_TOOL_PARAMS for allow<0 / density<=0 / bad axis or
-        stock_type.
+        one registered body (the material is part-level - the work part's
+        own attribute applies to every body of the plan; per-body
+        materials need the assembly route). Zero model writes and
+        read-only NX traffic (one bbox scan + one part-attribute read).
+        Errors: NX_NO_BODIES when nothing is registered, NX_BAD_TOOL_PARAMS
+        for allow<0 / density<=0 / bad axis or stock_type.
         """
         if allow < 0:
             err = NXToolError("NX_BAD_TOOL_PARAMS", "allow must be >= 0")
@@ -7024,6 +7035,24 @@ def create_certified_server(
                 "no registered solid bodies to plan - run nx_list_bodies "
                 "first (unregistered bodies cannot be planned)")
             raise MCPToolError(json.dumps(err.as_dict(), ensure_ascii=False))
+        # work-part material (shift 48): one read-only attribute scan feeds
+        # every row - the single-part quota is one part, so the part's own
+        # 材料 attr is the material source (the nx_list_attributes
+        # orchestration route; nx_list_body_bboxes stays attr-free so the
+        # C# ListBodyBoxes DLL does not move)
+        attr_resp = await call("nx_list_attributes", {})
+        attrs = attr_resp.get("attributes") or {}
+        mat = _part_material(attrs)
+        rho = _material_density(mat) if (use_material_density and mat) else None
+        eff_density = rho if rho is not None else density
+        if use_material_density and mat and rho is not None:
+            density_note = ("材料 %s → 密度 %g g/cm³（手册近似值）"
+                            % (mat, rho))
+        elif use_material_density and mat:
+            density_note = ("材料 %s 未映射 → 默认密度 %g g/cm³"
+                            % (mat, density))
+        else:
+            density_note = ""
         rows: list[StockListRow] = []
         for raw in raws:
             spec = _stock_spec(
@@ -7035,17 +7064,33 @@ def create_certified_server(
             part_vol = float(raw.get("volume_mm3") or 0.0)
             util = (part_vol / spec["stock_volume_mm3"] * 100.0
                     if spec["stock_volume_mm3"] > 0 else 0.0)
+            if density_note:
+                spec["note"] = "%s; %s" % (spec["note"], density_note) \
+                    if spec["note"] else density_note
             rows.append(StockListRow(
                 body_id=str(raw.get("id") or ""),
+                material=mat,
                 part_volume_mm3=part_vol,
                 utilization_pct=round(util, 2),
-                stock_mass_kg=spec["stock_volume_mm3"] * density / 1e6,
+                stock_mass_kg=spec["stock_volume_mm3"] * eff_density / 1e6,
                 **spec))
         resolved = resolve_path(path)
         if fmt == "xlsx":
             resolved = _normalize_xlsx_path(resolved)
         message, _warnings = await asyncio.to_thread(
             _export_stock_list, resolved, rows, fmt)
+        if use_material_density:
+            if rho is not None:
+                message = "%s; per-material density: 1/1 part mapped (%s→%g)" % (
+                    message, mat, rho)
+            elif mat:
+                message = ("%s; per-material density: 0/1 part mapped; "
+                           "material %s unmapped → default %g g/cm³"
+                           % (message, mat, density))
+            else:
+                message = ("%s; per-material density: 0/1 part mapped; "
+                           "part has no 材料 attribute → default %g g/cm³"
+                           % (message, density))
         return StockListResult(
             body_count=len(rows), rows=rows, path=resolved, message=message)
 
