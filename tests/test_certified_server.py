@@ -3061,6 +3061,167 @@ async def test_create_symb_thread_error_texts_pass_through():
         assert text_msg in result.content[0].text, text_msg
 
 
+# ---- 50 班：nx_create_symb_thread callout 表值预校验联动 ---------------------
+
+def _symb_thread_ok_response():
+    return {
+        "status": "success",
+        "thread_tag": 43805,
+        "feature_name": "符号螺纹(2)",
+        "cyl_face": 44359,
+        "start_face": 44361,
+        "callout": "M30_X_1.0",
+        "form": "GB193T",
+        "length_flag": 0,
+        "axis": [0.0, 0.0, -1.0],
+        "message": "symbolic thread created on face 0 (callout=M30_X_1.0)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_message(tmp_path: Path):
+    # 命中本族：解出的表值进消息（族/单位/大径/小径），base_dir 不进 bridge
+    base = _make_thread_tables(tmp_path)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M30_X_1.0", "form": "GB193T",
+             "base_dir": str(base)})
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_create_symb_thread"
+    assert "base_dir" not in params          # 预校验数据源只留在 Python 层
+    msg = result.structured_content["message"]
+    assert ("callout table: family GB193T (mm table) major 30.000"
+            " minor 28.917") in msg
+    assert "DIFFERING" not in msg            # 本族独有拼写——零噪音
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_caution(tmp_path: Path):
+    # 跨族异值 caution：同代号多族不同表值（49 班 live 形态）——成功创建但
+    # 消息点名其他族取值，NX 用 form= 的值这一选择永远可见
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_AMBIG_DIFF_DAT)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M6_X_1", "form": "Metric",
+             "base_dir": str(base)})
+
+    assert result.is_error is False
+    msg = result.structured_content["message"]
+    assert ("callout table: family Metric (mm table) major 6.000"
+            " minor 4.891") in msg
+    assert ("note: callout 'M6_X_1' is also spelled in WrongT(major=6.000"
+            " minor=4.917) with DIFFERING table values - NX will use"
+            " form=Metric") in msg
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_inch_family_raw(tmp_path: Path):
+    # 英制族表值原样回显（NX 读自己的表，预校验绝不换算单位）
+    base = _make_thread_tables(tmp_path)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "1/8-NPT", "form": "NPTT", "base_dir": str(base)})
+
+    assert result.is_error is False
+    assert ("callout table: family NPTT (in table) major 0.4050"
+            " minor 0.3339") in result.structured_content["message"]
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_miss_names_family(tmp_path: Path):
+    # 本族缺失但别族拼写：报错点名别族表值（拼写修正 or form= 二选一指引），
+    # bridge 零调用——错误流量止步 Python 层，不产生 NX 写
+    base = _make_thread_tables(tmp_path)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M6_X_1", "form": "GB193T",
+             "base_dir": str(base)})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_THREAD_PARAMS" in text
+    assert ("not in thread-table family 'GB193T'") in text
+    assert "IS spelled in Metric(major=6.000 minor=4.891)" in text
+    assert bridge.calls == []                # 零 NX 流量实锤
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_unknown_callout(tmp_path: Path):
+    # 全族皆无：指路 nx_list_thread_callouts，零 NX 写流量
+    base = _make_thread_tables(tmp_path)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M99_X_9", "form": "GB193T",
+             "base_dir": str(base)})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "in no thread-table family" in text
+    assert "nx_list_thread_callouts" in text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_unknown_family(tmp_path: Path):
+    # 未知 form=：报错附全家清单，零 NX 写流量
+    base = _make_thread_tables(tmp_path)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M6_X_1.0", "form": "GB1959",
+             "base_dir": str(base)})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "unknown thread-table family 'GB1959' (form=)" in text
+    assert "GB193T(3)" in text and "Metric(2)" in text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_create_symb_thread_callout_precheck_downgrades(tmp_path: Path,
+                                                             monkeypatch):
+    # 表不可读（无 UGII_BASE_DIR、base_dir 空）→ 静默降级：create 照常
+    # 进 bridge，消息不带预校验注记——参考表缺失绝不阻塞建模
+    monkeypatch.delenv("UGII_BASE_DIR", raising=False)
+    bridge = RecordingBridge(_symb_thread_ok_response())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_symb_thread",
+            {"body_id": "BODY_2", "cyl_face": 0, "start_face": 2,
+             "callout": "M30_X_1.0", "form": "GB193T"})
+
+    assert result.is_error is False
+    assert len(bridge.calls) == 1
+    assert "callout table" not in result.structured_content["message"]
+
+
 # ---- 工序汇总表 (nx_export_process_summary, shift 41) -----------------------
 
 def test_parse_time_min_units():
@@ -5607,6 +5768,64 @@ async def test_export_tap_hole_map_csv_group_no_subtotal(tmp_path: Path):
         text = fh.read().decode("utf-8-sig")
     assert "小计" not in text
     assert "小计" not in result.structured_content["message"]
+
+
+# ---- 50 班：csv 可选小计（opt-in，下卡打印用；缺省平表纪律不变） ----------
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_csv_subtotal_optin(tmp_path: Path):
+    # subtotal=True + group_by=op + csv：每组数据行后一条小计，编号跳过
+    # 小计行（数据行连续 1..3），消息点名小计行
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), holes=_tap_group_holes())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_sub.csv", "group_by": "op", "subtotal": True,
+             "base_dir": str(base)})
+
+    assert result.is_error is False
+    with open(tmp_path / "tap_sub.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert lines[0].startswith("no,")                 # 表头
+    assert lines[1].startswith("1,BODY_1,3,M6_X_1.0")     # op10 数据行
+    assert lines[2].startswith("小计,")                    # 组后小计
+    assert "1 孔: M6_X_1.0 x1" in lines[2]
+    assert "op=10" in lines[2]
+    assert lines[3].startswith("2,BODY_1,21,M30_X_1.0")   # op20 数据行（编号跳过小计）
+    assert lines[4].startswith("小计,")
+    assert "1 孔: M30_X_1.0 x1" in lines[4]
+    assert lines[5].startswith("3,,")                     # 未分配数据行
+    assert lines[6].startswith("小计,")
+    assert "1 孔: CUSTOM_X_2 x1" in lines[6]
+    assert len(lines) == 7                                # 表头+3数据+3小计
+    assert "小计 row after each group" in result.structured_content["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_subtotal_requires_group(tmp_path: Path):
+    # subtotal= 脱离 group_by=op 是无意义调用——显式拒绝不静默 no-op，不落文件
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), holes=_tap_group_holes())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_bad.csv", "subtotal": True, "base_dir": str(base)})
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "group_by" in result.content[0].text
+    assert not (tmp_path / "tap_bad.csv").exists()
+    # xlsx 的 subtotal= 与既有段行小计同义（49 班已恒开）——带 group_by 合法
+    async with Client(server) as client:
+        ok = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_op.csv", "group_by": "op", "fmt": "xlsx",
+             "subtotal": True, "base_dir": str(base)})
+    assert ok.is_error is False
 
 
 def test_tap_row_values_unmatched_cells():

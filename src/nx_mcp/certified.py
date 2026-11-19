@@ -1890,6 +1890,113 @@ def _resolve_thread_callout(callout: str,
     }
 
 
+def _check_symb_thread_callout(callout: str, form: str,
+                               base_dir: str = "") -> dict[str, Any] | None:
+    """Shift 50 callout 表值预校验 for nx_create_symb_thread: the create
+    previously hit NX blind and NX answered a terse "Invalid thread table
+    entry." with no hint WHICH family spells the designation how - the 44
+    班 live fact (GB193 spells M6_X_1.0 while Metric spells M6_X_1, same
+    nominal) makes blind guessing expensive. This pre-check fails fast on
+    the SAME data NX reads (the parsed thd_*.dat tables, character-exact
+    within the family) so a wrong callout never becomes NX write traffic:
+
+    - thread tables unreadable (no UGII_BASE_DIR / nothing parsed) ->
+      returns None, the create proceeds and NX validates as before (a
+      missing reference table must never block the create);
+    - unknown ``form`` family -> NX_BAD_THREAD_PARAMS naming the family
+      inventory, create NOT sent;
+    - callout not in ``form`` but spelled in other families ->
+      NX_BAD_THREAD_PARAMS listing each spelling with its table values
+      (fix the spelling or pass that family as form=), create NOT sent;
+    - callout spelled nowhere -> NX_BAD_THREAD_PARAMS pointing at
+      nx_list_thread_callouts, create NOT sent;
+    - callout resolved in ``form`` -> dict with the RAW table strings
+      (major/minor stay in the family's own unit - NX reads its own table
+      natively at create time, nothing converts here) plus a ``caution``
+      line when OTHER families spell the same callout with DIFFERING
+      parsed diameters (the 49 班 live case: M30_X_3.5 = Metric minor
+      26.158 vs GB193 26.211, both legitimate - NX will silently use
+      form='s values, so the caution names the alternatives instead of
+      letting the choice stay invisible).
+
+    Non-numeric diameters never gate the create (the values echo raw;
+    NX is the authority on its own table)."""
+    try:
+        tables = _load_thread_tables(base_dir or None)
+    except NXToolError:
+        return None
+    target = str(callout or "").strip()
+    wanted = str(form or "").strip()
+    if wanted not in tables:
+        avail = ", ".join("%s(%d)" % (f, len(i.get("entries") or []))
+                          for f, i in tables.items())
+        raise NXToolError(
+            "NX_BAD_THREAD_PARAMS",
+            "unknown thread-table family %r (form=) - available families:"
+            " %s - the create was NOT sent to NX" % (wanted, avail))
+
+    def _entry(fam: str) -> dict | None:
+        for e in tables[fam].get("entries") or []:
+            if str(e.get("callout", "")) == target:
+                return e
+        return None
+
+    entry = _entry(wanted)
+    others: list[tuple[str, dict]] = []
+    for fam in tables:
+        if fam != wanted:
+            e = _entry(fam)
+            if e is not None:
+                others.append((fam, e))
+    if entry is None:
+        if others:
+            det = "; ".join(
+                "%s(major=%s minor=%s)" % (f, e.get("major"), e.get("minor"))
+                for f, e in others)
+            raise NXToolError(
+                "NX_BAD_THREAD_PARAMS",
+                "callout %r is not in thread-table family %r"
+                " (character-exact match required) but IS spelled in %s -"
+                " fix the spelling (nx_list_thread_callouts form=%s) or"
+                " pass that family as form= - the create was NOT sent to"
+                " NX" % (target, wanted, det, wanted))
+        raise NXToolError(
+            "NX_BAD_THREAD_PARAMS",
+            "callout %r is in no thread-table family (character-exact"
+            " match required) - enumerate the valid designations with"
+            " nx_list_thread_callouts - the create was NOT sent to NX"
+            % target)
+
+    def _diam(e: dict) -> tuple[float, float] | None:
+        try:
+            return (float(e["major"]), float(e["minor"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    d0 = _diam(entry)
+    diff = []
+    for f, e in others:
+        d = _diam(e)
+        if d0 is None or d is None or \
+                abs(d[0] - d0[0]) > 1e-9 or abs(d[1] - d0[1]) > 1e-9:
+            diff.append("%s(major=%s minor=%s)" % (f, e.get("major"),
+                                                   e.get("minor")))
+    caution = ""
+    if diff:
+        caution = ("note: callout %r is also spelled in %s with DIFFERING"
+                   " table values - NX will use form=%s (major=%s minor=%s)"
+                   % (target, ", ".join(diff), wanted,
+                      entry.get("major"), entry.get("minor")))
+    return {
+        "callout": target,
+        "family": wanted,
+        "table_unit": str(tables[wanted].get("unit", "")),
+        "major": entry.get("major"),
+        "minor": entry.get("minor"),
+        "caution": caution,
+    }
+
+
 def _join_thread_rows(rows: list[dict[str, Any]],
                       tables: dict[str, dict]) -> tuple[list[dict[str, Any]], int]:
     """Add hand/full_thread/tap_drill/shaft_dia/table_unit/matched to raw
@@ -2205,14 +2312,21 @@ def _tap_group_message(rows: list[dict[str, Any]], group_by: str) -> str:
 
 
 def _write_tap_csv(path: str, rows: list[dict[str, Any]],
-                   group_by: str = "") -> str:
+                   group_by: str = "", subtotal: bool = False) -> str:
     """Write the 攻丝孔位清单 as CSV (utf-8-sig so Excel opens it).
 
     ``group_by="op"`` (shift 47) reorders the rows by the hole-wall op tag -
     the CSV stays one flat filterable table, the 工序 column carries the
-    group and no renumbers inside it."""
+    group and no renumbers inside it. Shift 50 adds the opt-in
+    ``subtotal=True``: one plain 小计 row after each group's data rows
+    (same _tap_subtotal_row cells as the xlsx section rows) for the
+    print-and-read drilling card - data-row numbering skips the subtotal
+    rows, and the default stays off because the flat filterable table IS
+    the CSV's reason to exist (the 49 班 trade-off, resolved as opt-in)."""
     if group_by == "op":
-        rows = [r for _, grp in _group_dimension_rows(rows, "op") for r in grp]
+        groups = _group_dimension_rows(rows, "op")
+    else:
+        groups = [("", rows)]
     out_abs = os.path.abspath(path)
     outdir = os.path.dirname(out_abs)
     if outdir:
@@ -2220,11 +2334,19 @@ def _write_tap_csv(path: str, rows: list[dict[str, Any]],
     with open(out_abs, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
         writer.writerow(_TAP_MAP_HEADER)
-        for i, t in enumerate(rows, start=1):
-            writer.writerow(_tap_row_values(i, t))
-    return "exported %d tapped-hole row(s) to %s; %s%s" % (
+        i = 0
+        for key, grp in groups:
+            for t in grp:
+                i += 1
+                writer.writerow(_tap_row_values(i, t))
+            if subtotal and group_by == "op":
+                writer.writerow(_tap_subtotal_row(key, grp))
+    msg = "exported %d tapped-hole row(s) to %s; %s%s" % (
         len(rows), out_abs, _tap_map_summary(rows),
         _tap_group_message(rows, group_by))
+    if subtotal and group_by == "op":
+        msg += "; 小计 row after each group (count + spec mix)"
+    return msg
 
 
 def _tap_subtotal_row(key: str, grp: list[dict[str, Any]]) -> list[object]:
@@ -6794,6 +6916,7 @@ def create_certified_server(
         internal: bool = False,
         num_starts: int = 1,
         method: str = "Cut",
+        base_dir: str = "",
     ) -> SymbThreadResult:
         """Create a model-side symbolic thread (符号螺纹, GB/T 4459.1) on an
         ANALYTIC cylindrical face - SOLVED 2026-11-19 after 15 days (shift 43).
@@ -6846,8 +6969,34 @@ def create_certified_server(
         drawing-side representation stays nx_draw_thread (GB/T 4459.1
         lines/arcs on views); this tool adds the real model feature the GUI
         would create.
+
+        Shift 50 callout 表值预校验: BEFORE any NX traffic the callout is
+        checked against the parsed thread tables (the same data NX reads,
+        character-exact within form='s family) - a miss errors immediately
+        with table-driven guidance instead of NX's terse "Invalid thread
+        table entry.": an unknown form= names the family inventory; a
+        callout spelled only in OTHER families names each spelling with its
+        table values (44 班 live: GB193 spells M6_X_1.0, Metric spells
+        M6_X_1 - fix the spelling or pass that family as form=); a callout
+        spelled nowhere points at nx_list_thread_callouts. A resolved
+        callout that other families ALSO spell with differing table values
+        (49 班 live: M30_X_3.5 = Metric minor 26.158 vs GB193 26.211, both
+        legitimate) succeeds but the message carries a caution line naming
+        the alternatives - NX will use form='s values, and that choice must
+        not stay invisible; the resolved table values always join the
+        response message (family/unit/major/minor). When the thread tables
+        are unreadable (base_dir= wrong / no UGII_BASE_DIR) the pre-check
+        silently downgrades and NX validates the callout as before - a
+        missing reference table never blocks the create. base_dir=
+        overrides the table root for the pre-check only (same source as
+        nx_list_thread_callouts); it never reaches NX.
         """
-        return SymbThreadResult(
+        try:
+            pre = _check_symb_thread_callout(callout, form, base_dir)
+        except NXToolError as error:
+            raise MCPToolError(
+                json.dumps(error.as_dict(), ensure_ascii=False)) from error
+        result = SymbThreadResult(
             **await call(
                 "nx_create_symb_thread",
                 {
@@ -6865,6 +7014,17 @@ def create_certified_server(
                 },
             )
         )
+        if pre is not None:
+            # 50 班表值联动回显：解出的族/单位/直径进消息（应用的表值
+            # 永远可见），跨族异值追加 caution——绝不静默选族
+            note = ("callout table: family %s (%s table) major %s minor %s"
+                    % (pre["family"], pre["table_unit"] or "?",
+                       pre["major"], pre["minor"]))
+            if pre["caution"]:
+                note += "; " + pre["caution"]
+            result = result.model_copy(
+                update={"message": "%s; %s" % (result.message, note)})
+        return result
 
     @mcp.tool()
     async def nx_list_thread_callouts(
@@ -7112,6 +7272,7 @@ def create_certified_server(
         base_dir: str = "",
         group_by: Literal["", "op"] = "",
         fmt: Literal["csv", "xlsx"] = "csv",
+        subtotal: bool = False,
     ) -> ExportResult:
         """Export the tapped-hole position sheet (攻丝孔位清单) - CSV or
         Excel.
@@ -7140,6 +7301,16 @@ def create_certified_server(
         group_by="op" before any wall is tagged still works - every row
         lands in the unassigned section and the message says so.
 
+        Subtotal rows (shift 50): the xlsx already appends one plain 小计
+        row after each group's data rows when group_by="op" (shift 49) -
+        hole count + per-callout spec mix. subtotal=True opts the CSV into
+        the same 小计 rows for the print-and-read drilling card; the
+        default stays False because the flat filterable table IS the CSV's
+        reason to exist (the 49 班 trade-off, resolved opt-in - filterers
+        get a clean table, printers pass subtotal=True). subtotal= without
+        group_by="op" is rejected NX_BAD_TOOL_PARAMS (there is nothing to
+        subtotal - never a silent no-op).
+
         孔匹配=否 rows (host face not in the wall scan) export with empty
         position/depth cells and are counted in the message - verify those
         positions by hand; 表匹配=否 rows (manual thread, missed the
@@ -7155,6 +7326,14 @@ def create_certified_server(
         resolved = resolve_path(path)
         if fmt == "xlsx":
             resolved = _normalize_xlsx_path(resolved)
+        if subtotal and group_by != "op":
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    "subtotal= applies to group_by=op only - pass"
+                    ' group_by="op" (the 小计 rows are per-op) or drop'
+                    " subtotal; the flat table stays filterable",
+                ).as_dict(), ensure_ascii=False))
         data = await _build_tap_rows(call, base_dir)
         scan_msg = data["message"]
         if data["internal"] + data["external"] == 0:
@@ -7184,8 +7363,12 @@ def create_certified_server(
                 )
             )
         writer = _write_tap_xlsx if fmt == "xlsx" else _write_tap_csv
-        message = await asyncio.to_thread(
-            writer, resolved, data["rows"], group_by)
+        if fmt == "xlsx":
+            message = await asyncio.to_thread(
+                writer, resolved, data["rows"], group_by)
+        else:
+            message = await asyncio.to_thread(
+                writer, resolved, data["rows"], group_by, subtotal)
         message = "%s; %s" % (message, scan_msg)
         return ExportResult(status="success", path=resolved, message=message)
 
