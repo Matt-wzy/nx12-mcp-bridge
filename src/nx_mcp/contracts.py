@@ -1105,6 +1105,57 @@ class ThreadCalloutListResult(BaseModel):
     message: str = ""
 
 
+class ThreadSpecQueryRow(BaseModel):
+    """One reverse-lookup hit of nx_query_thread_callouts (规格反向查询).
+
+    major/minor/pitch/tap_drill/shaft/depth are the RAW table strings in the
+    family's own unit (mm on thd_metric.dat, in on thd_english.dat) - the
+    exact values NX reads for that callout. major_mm/minor_mm/pitch_mm are
+    the parsed floats in MODEL mm (inch-table entries converted x25.4,
+    converted_in=True says so) - the numbers the match itself compared.
+    taper carries the canonical 1:16 for tapered families (GB1415 ZM / NPT)
+    and None for parallel ones, mirroring nx_draw_thread's callout=
+    resolution. family is the form= value nx_create_symb_thread takes;
+    callout is the character-exact spelling nx_draw_thread takes."""
+    model_config = ConfigDict(extra="forbid")
+
+    callout: str
+    family: str
+    unit: str
+    major: str
+    minor: str
+    pitch: str
+    tap_drill: str = ""
+    shaft: str = ""
+    depth: str = ""
+    major_mm: float | None = None
+    minor_mm: float | None = None
+    pitch_mm: float | None = None
+    taper: float | None = None
+    converted_in: bool = False
+
+
+class ThreadSpecQueryResult(BaseModel):
+    """Result of nx_query_thread_callouts: all thread-table callouts whose
+    parsed major diameter (and optionally pitch) matches the query, across
+    EVERY family - the reverse of nx_list_thread_callouts' per-family
+    enumeration (the 工艺工程师 thinks "M30×1.5", not "a Metric-family
+    member"). forms always carries the whole family inventory; total/families
+    _matched count the hits; zero hits is a legitimate answer (rows empty,
+    message points at nx_list_thread_callouts for spelling discovery)."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    query_major: float = 0.0
+    query_pitch: float = 0.0
+    query_q: str = ""
+    families_matched: int = 0
+    total: int = 0
+    forms: list[ThreadFormInfo] = Field(default_factory=list)
+    rows: list[ThreadSpecQueryRow] = Field(default_factory=list)
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 

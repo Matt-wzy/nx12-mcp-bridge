@@ -79,6 +79,8 @@ from nx_mcp.contracts import (
     ThreadCalloutListResult,
     ThreadCalloutRow,
     ThreadFormInfo,
+    ThreadSpecQueryResult,
+    ThreadSpecQueryRow,
     ThreadListResult,
     ThreadRow,
     TapHoleMapResult,
@@ -1997,6 +1999,94 @@ def _check_symb_thread_callout(callout: str, form: str,
     }
 
 
+def _query_thread_specs(tables: dict[str, dict], major: float,
+                        pitch: float = 0.0, q: str = "") -> dict[str, Any]:
+    """Shift 51 规格反向查询: all thread-table callouts whose parsed major
+    diameter - and optionally pitch - matches the query, across EVERY family
+    (the reverse of nx_list_thread_callouts' per-family enumeration). The
+    工艺工程师 thinks "M30×1.5"; which family spells that how is the answer,
+    not the input.
+
+    Matching happens in MODEL mm: inch-table entries (thd_english.dat)
+    convert x25.4 before comparing, the same convention
+    _resolve_thread_callout applies for nx_draw_thread's callout=. The
+    comparison is parsed-float based with a 1e-6 mm window (table values
+    are exact decimals; the window only absorbs float noise from the
+    inch conversion). An off-nominal table major legitimately does NOT
+    match (live table: GB193 M30_X_6 stores major=30.500, M300_X_24
+    stores 301.000) - spellings for those are found via q= or
+    nx_list_thread_callouts instead. Entries whose major does not parse
+    are skipped and COUNTED (never silently mixed into the result).
+
+    Returns {"rows", "total", "families_matched", "skipped"} with rows in
+    file order (thd_metric.dat families first, thd_english.dat after;
+    entries in table order): each row keeps the RAW table strings (the
+    values NX reads) plus parsed model-mm major/minor/pitch and the
+    family's canonical taper (1:16 for GB1415/NPT, None otherwise)."""
+    target_major = float(major)
+    target_pitch = float(pitch or 0.0)
+    needle = str(q or "").strip().lower()
+    rows: list[dict[str, Any]] = []
+    families_matched: list[str] = []
+    skipped = 0
+    for fam, info in tables.items():
+        unit = str(info.get("unit", ""))
+        to_mm = _INCH_TO_MM if unit == "in" else 1.0
+        tapered = fam in _TAPERED_THREAD_FAMILIES
+        fam_hit = False
+        for e in info.get("entries") or []:
+            if needle and needle not in str(e.get("callout", "")).lower():
+                continue
+            try:
+                e_major = float(e["major"])
+            except (KeyError, TypeError, ValueError):
+                # non-numeric major: can never answer a numeric query -
+                # counted in the message, never silently dropped
+                skipped += 1
+                continue
+            e_mm = e_major * to_mm
+            if abs(e_mm - target_major) > 1e-6:
+                continue
+            minor_mm: float | None = None
+            try:
+                minor_mm = float(e["minor"]) * to_mm
+            except (KeyError, TypeError, ValueError):
+                pass
+            pitch_mm: float | None = None
+            try:
+                pitch_mm = float(e["pitch"]) * to_mm
+            except (KeyError, TypeError, ValueError):
+                pass
+            if target_pitch > 0.0:
+                if pitch_mm is None or abs(pitch_mm - target_pitch) > 1e-6:
+                    continue
+            fam_hit = True
+            rows.append({
+                "callout": str(e.get("callout", "")),
+                "family": fam,
+                "unit": unit,
+                "major": str(e.get("major", "")),
+                "minor": str(e.get("minor", "")),
+                "pitch": str(e.get("pitch", "")),
+                "tap_drill": str(e.get("tap_drill", "")),
+                "shaft": str(e.get("shaft", "")),
+                "depth": str(e.get("depth", "")),
+                "major_mm": e_mm,
+                "minor_mm": minor_mm,
+                "pitch_mm": pitch_mm,
+                "taper": _THREAD_TAPER_CANONICAL if tapered else None,
+                "converted_in": to_mm != 1.0,
+            })
+        if fam_hit:
+            families_matched.append(fam)
+    return {
+        "rows": rows,
+        "total": len(rows),
+        "families_matched": len(families_matched),
+        "skipped": skipped,
+    }
+
+
 def _join_thread_rows(rows: list[dict[str, Any]],
                       tables: dict[str, dict]) -> tuple[list[dict[str, Any]], int]:
     """Add hand/full_thread/tap_drill/shaft_dia/table_unit/matched to raw
@@ -2872,6 +2962,9 @@ CERTIFIED_TOOL_NAMES = {
     # form=即表段名；零 NX 流量纯 Python——callout 合法值可编程枚举，
     # 配套 docs/螺纹表callout清单.md）
     "nx_list_thread_callouts",
+    # 螺纹规格反向查询（51 班：按公称大径[+螺距]跨全族反查拼写与表值，
+    # 同一数据源零 NX 流量——工艺员问"M30×1.5"不是"Metric 族成员"）
+    "nx_query_thread_callouts",
     # 模型侧螺纹清单（45 班：C# nx_list_threads 对每个特征 ask
     # UF_MODL_ask_symb_thread_parms——43 班 ask-back 路线的扫描面；Python
     # 侧按 (form, callout) 精确联接 44 班螺纹表出攻丝底孔/杆径，未命中
@@ -7107,6 +7200,114 @@ def create_certified_server(
             forms=forms,
             entries=rows,
             total=len(rows),
+            message=message,
+        )
+
+    @mcp.tool()
+    async def nx_query_thread_callouts(
+        major: float,
+        pitch: float = 0.0,
+        q: str = "",
+        base_dir: str = "",
+    ) -> ThreadSpecQueryResult:
+        """Reverse-lookup the NX thread table by nominal size (螺纹规格反向
+        查询, shift 51) - the sibling of nx_list_thread_callouts.
+
+        nx_list_thread_callouts enumerates ONE family (form=); this tool asks
+        the question the other way round: "I need an M30x1.5 thread - which
+        callout spellings exist for that, in which families, with which table
+        values?" The 工艺工程师 thinks in nominal designations (M30, M30x1.5,
+        ZM10), not in NX's family strings, and the live NX12 zh table proves
+        spelling differs per family (GB193 spells coarse M6 "M6_X_1.0",
+        Metric spells it "M6_X_1" - same thread, different strings), so
+        picking callout=/form= blind is exactly what this prevents. Zero NX
+        traffic - the thd_*.dat tables are parsed directly, the same data NX
+        itself reads.
+
+        major= is the nominal major diameter in MODEL mm (required). Every
+        table entry whose parsed major matches within 1e-6 mm is returned -
+        across ALL families; entries in thd_english.dat convert x25.4 first
+        (row says converted_in=True). pitch= (optional, model mm, >0)
+        narrows to that pitch: 30/1.5 -> the M30_X_1.5 rows only. q=
+        (optional) is a case-insensitive substring filter on the callout on
+        top (q="NPT" keeps only pipe-thread rows). Off-nominal table majors
+        legitimately do NOT match: the live table stores M30_X_6 as
+        major=30.500 and M300_X_24 as 301.000 - find those spellings via q=
+        or nx_list_thread_callouts instead. Rows keep the RAW table strings
+        (callout/major/minor/pitch/tap_drill/shaft/depth in the family's own
+        unit - the very values NX reads) plus parsed model-mm
+        major_mm/minor_mm/pitch_mm and the family's canonical taper (1:16
+        for GB1415 ZM / NPT, None for parallel families) - the same fields
+        nx_draw_thread's callout= resolution applies. Entries whose major
+        column does not parse are skipped and counted in the message, never
+        silently dropped.
+
+        forms always carries the full family inventory (name + unit + file +
+        entry count). Zero hits is a legitimate answer (rows empty; the
+        message points at nx_list_thread_callouts for spelling discovery).
+        Unknown install root (no UGII_BASE_DIR / base_dir wrong) is
+        NX_NO_THREAD_TABLE. Feed a hit straight into nx_draw_thread
+        (callout=<spelling> [family=<family>]) or nx_create_symb_thread
+        (form=<family> callout=<spelling>); tap_drill on mm rows is the
+        攻丝底孔 for the drilling op before tapping.
+        """
+        if not (major > 0.0):
+            err = NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "major= must be a positive nominal diameter in mm, got %r"
+                % major)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from err
+        if pitch and pitch < 0.0:
+            err = NXToolError(
+                "NX_BAD_TOOL_PARAMS",
+                "pitch= must be >= 0 (0 = any pitch), got %r" % pitch)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from err
+        try:
+            tables = _load_thread_tables(base_dir or None)
+        except NXToolError as error:
+            raise MCPToolError(
+                json.dumps(error.as_dict(), ensure_ascii=False)
+            ) from error
+        found = _query_thread_specs(tables, major, pitch, q)
+        forms = [
+            ThreadFormInfo(
+                form=name,
+                unit=info["unit"],
+                file=info["file"],
+                count=len(info["entries"]),
+            )
+            for name, info in tables.items()
+        ]
+        message = ("queried major=%s%s: %d callout(s) across %d of %d"
+                   " thread-table famil%s"
+                   % (major,
+                      " pitch=%s" % pitch if pitch else "",
+                      found["total"], found["families_matched"], len(forms),
+                      "y" if found["families_matched"] == 1 else "ies"))
+        if q.strip():
+            message += " (q=%s)" % q
+        if found["skipped"]:
+            message += ("; %d row(s) skipped (non-numeric major column)"
+                        % found["skipped"])
+        if found["total"]:
+            message += (" - pass callout=<spelling> [family=<family>] to"
+                        " nx_draw_thread, or form=<family>"
+                        " callout=<spelling> to nx_create_symb_thread")
+        else:
+            message += (" - no table entry carries that major (off-nominal"
+                        " table values like M30_X_6 major=30.500 do not"
+                        " match); enumerate spellings per family with"
+                        " nx_list_thread_callouts")
+        return ThreadSpecQueryResult(
+            query_major=major,
+            query_pitch=pitch,
+            query_q=q,
+            families_matched=found["families_matched"],
+            total=found["total"],
+            forms=forms,
+            rows=[ThreadSpecQueryRow(**r) for r in found["rows"]],
             message=message,
         )
 

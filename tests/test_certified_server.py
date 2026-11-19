@@ -4989,6 +4989,199 @@ async def test_draw_thread_callout_family_unknown_and_miss(tmp_path: Path):
     assert bridge.calls == []  # both rejected before any NX traffic
 
 
+# ---- 规格反向查询 (nx_query_thread_callouts, shift 51) ------------------------
+#
+# The reverse of nx_list_thread_callouts: the 工艺工程师 asks "M30x1.5"
+# (nominal size) and the answer is WHICH callout spellings exist across ALL
+# families with which table values. Matching happens in model mm - inch
+# tables convert x25.4 first; off-nominal table majors (live: M30_X_6
+# stores 30.500) legitimately do not match the nominal 30.
+
+_QUERY_METRIC_DAT = """Metric,0
+M30_X_3.5      30.000   26.158   3.50   27.1584   29.522   72.000
+M30_X_1.5      30.000   28.344   1.50   28.7822   29.732   72.000
+M6_X_1         6.000    4.891    1.00   5.188     5.795    24.000
+
+GB193,0
+M30_X_3.5      30.000   26.211   3.50   26.211    30.000   10.000
+M30_X_1.5      30.000   28.376   1.50   28.376    30.000   10.000
+M30_X_6        30.500   23.500   6.00   24.3000   30.000   60.000
+M300_X_24      301.000  273.000  26.00  275.3000  300.000  600.000
+
+GB1415,0
+ZM10           10.000   8.700    1.00   8.700     10.000   10.000
+"""
+
+_QUERY_INCH_DAT = """NPT,1
+1/8-NPT        0.4050   0.3339   0.0370  0.3339   0.4050   0.3924
+1/16-NPT       0.3125   0.2416   0.0370  0.2416   0.3125   0.3896
+"""
+
+_QUERY_BADNUM_DAT = """Bad,0
+BAD_ROW        abc      1.0      2.0     3.0      4.0      5.0
+"""
+
+
+def _make_query_tables(tmp_path: Path, metric: str, english: str = "") -> Path:
+    return _make_thread_tables_raw(tmp_path, metric, english)
+
+
+def test_query_thread_specs_helper_cross_family(tmp_path: Path):
+    # major=30 hits both mm families' M30 rows; off-nominal M30_X_6
+    # (table major 30.500) and M300_X_24 (301.000) stay out
+    from nx_mcp.certified import _load_thread_tables, _query_thread_specs
+
+    tables = _load_thread_tables(str(_make_query_tables(
+        tmp_path, _QUERY_METRIC_DAT, _QUERY_INCH_DAT)))
+    found = _query_thread_specs(tables, 30.0)
+    assert found["total"] == 4
+    assert found["families_matched"] == 2
+    assert found["skipped"] == 0
+    # file order: thd_metric.dat families first (Metric before GB193),
+    # entries in table order
+    assert [(r["family"], r["callout"]) for r in found["rows"]] == [
+        ("Metric", "M30_X_3.5"), ("Metric", "M30_X_1.5"),
+        ("GB193", "M30_X_3.5"), ("GB193", "M30_X_1.5")]
+    # raw table values echo per family - the 49 班 live divergence is
+    # visible, never silently unified
+    m = next(r for r in found["rows"] if r["family"] == "Metric")
+    g = next(r for r in found["rows"] if r["family"] == "GB193"
+             and r["callout"] == "M30_X_3.5")
+    assert m["minor"] == "26.158" and g["minor"] == "26.211"
+    assert m["unit"] == "mm" and m["converted_in"] is False
+    assert m["major_mm"] == pytest.approx(30.0, abs=1e-9)
+    assert m["minor_mm"] == pytest.approx(26.158, abs=1e-9)
+    assert m["pitch_mm"] == pytest.approx(3.5, abs=1e-9)
+    assert m["taper"] is None  # parallel family
+
+
+def test_query_thread_specs_helper_pitch_and_q(tmp_path: Path):
+    from nx_mcp.certified import _load_thread_tables, _query_thread_specs
+
+    tables = _load_thread_tables(str(_make_query_tables(
+        tmp_path, _QUERY_METRIC_DAT, _QUERY_INCH_DAT)))
+    fine = _query_thread_specs(tables, 30.0, pitch=1.5)
+    assert fine["total"] == 2
+    assert all(r["callout"] == "M30_X_1.5" for r in fine["rows"])
+    # pitch that no M30 row carries -> zero hits, not an error
+    none = _query_thread_specs(tables, 30.0, pitch=4.0)
+    assert none["total"] == 0 and none["rows"] == []
+    # q= narrows by spelling on top of the numeric match
+    qd = _query_thread_specs(tables, 30.0, q="1.5")
+    assert qd["total"] == 2
+    assert all("1.5" in r["callout"] for r in qd["rows"])
+
+
+def test_query_thread_specs_helper_inch_converted(tmp_path: Path):
+    # NPT rows live in thd_english.dat (in): 1/8-NPT major 0.4050 in
+    # converts to model mm before matching - query 10.287 hits it
+    from nx_mcp.certified import _load_thread_tables, _query_thread_specs
+
+    tables = _load_thread_tables(str(_make_query_tables(
+        tmp_path, _QUERY_METRIC_DAT, _QUERY_INCH_DAT)))
+    found = _query_thread_specs(tables, 10.287)
+    assert found["total"] == 1
+    row = found["rows"][0]
+    assert row["callout"] == "1/8-NPT" and row["family"] == "NPT"
+    assert row["unit"] == "in" and row["converted_in"] is True
+    assert row["major"] == "0.4050"  # raw table string echoes unchanged
+    assert row["major_mm"] == pytest.approx(10.287, abs=1e-6)
+    assert row["taper"] == pytest.approx(1.0 / 16.0)  # canonical 1:16
+    # ZM10 (10.000 mm) does NOT collide with 10.287
+    assert all(r["family"] != "GB1415" for r in found["rows"])
+
+
+def test_query_thread_specs_helper_skips_nonnumeric(tmp_path: Path):
+    from nx_mcp.certified import _load_thread_tables, _query_thread_specs
+
+    tables = _load_thread_tables(str(_make_query_tables(
+        tmp_path, _QUERY_METRIC_DAT + "\n" + _QUERY_BADNUM_DAT)))
+    found = _query_thread_specs(tables, 30.0)
+    assert found["total"] == 4
+    assert found["skipped"] == 1  # counted in the message, never dropped
+
+
+@pytest.mark.asyncio
+async def test_query_thread_callouts_tool_contract(tmp_path: Path):
+    base = _make_query_tables(tmp_path, _QUERY_METRIC_DAT, _QUERY_INCH_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_callouts",
+            {"major": 30.0, "pitch": 1.5, "base_dir": str(base)})
+
+    assert result.is_error is False
+    assert bridge.calls == []  # pure table query - zero NX traffic
+    sc = result.structured_content
+    assert sc["query_major"] == 30.0 and sc["query_pitch"] == 1.5
+    assert sc["total"] == 2 and sc["families_matched"] == 2
+    assert len(sc["forms"]) == 4  # whole inventory rides along
+    assert sc["rows"][0]["callout"] == "M30_X_1.5"
+    assert "callout=<spelling>" in sc["message"]  # next-step guidance
+
+
+@pytest.mark.asyncio
+async def test_query_thread_callouts_zero_and_errors(tmp_path: Path,
+                                                     monkeypatch):
+    base = _make_query_tables(tmp_path, _QUERY_METRIC_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        zero = await client.call_tool(
+            "nx_query_thread_callouts",
+            {"major": 29.9, "base_dir": str(base)})
+        bad_major = await client.call_tool(
+            "nx_query_thread_callouts", {"major": 0.0})
+        bad_pitch = await client.call_tool(
+            "nx_query_thread_callouts", {"major": 30.0, "pitch": -1.0})
+        monkeypatch.delenv("UGII_BASE_DIR", raising=False)
+        no_tables = await client.call_tool(
+            "nx_query_thread_callouts", {"major": 30.0})
+
+    assert zero.is_error is False  # zero hits is an answer, not an error
+    sc = zero.structured_content
+    assert sc["total"] == 0 and sc["rows"] == []
+    assert "nx_list_thread_callouts" in sc["message"]
+    assert bad_major.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in bad_major.content[0].text
+    assert "positive" in bad_major.content[0].text
+    assert bad_pitch.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in bad_pitch.content[0].text
+    assert no_tables.is_error is True
+    assert "NX_NO_THREAD_TABLE" in no_tables.content[0].text
+    assert bridge.calls == []  # rejected/served entirely Python-side
+
+
+@pytest.mark.skipif(not Path(os.environ.get("UGII_BASE_DIR", "")).is_dir(),
+                    reason="NX install not present")
+@pytest.mark.asyncio
+async def test_query_thread_callouts_real_nx_tables():
+    # live NX12 (zh) install: the nominal M30 query hits 14 rows across 5
+    # families (Metric/GB193 M30_* PLUS the aero GJB3.x MJ30_* spellings -
+    # real-table fact the first version of this test didn't know), keeps
+    # the 49 班-pinned cross-family divergence visible (Metric minor 26.158
+    # vs GB193 26.211 for M30_X_3.5), and the off-nominal M30_X_6 row
+    # (table major 30.500) stays out of the nominal-30 result
+    from nx_mcp.certified import _load_thread_tables, _query_thread_specs
+
+    tables = _load_thread_tables()
+    found = _query_thread_specs(tables, 30.0)
+    callouts = {(r["family"], r["callout"]) for r in found["rows"]}
+    assert ("GB193", "M30_X_3.5") in callouts
+    assert ("Metric", "M30_X_3.5") in callouts
+    assert ("GJB3.4", "MJ30_X_1.5") in callouts
+    assert ("GJB3.2", "MJ30_X_2.0") in callouts
+    assert ("GB193", "M30_X_6") not in callouts  # table major 30.500
+    assert found["total"] == 14 and found["families_matched"] == 5
+    fine = _query_thread_specs(tables, 30.0, pitch=1.5)
+    assert {(r["family"], r["callout"]) for r in fine["rows"]} == \
+        {("GB193", "M30_X_1.5"), ("Metric", "M30_X_1.5"),
+         ("GJB3.4", "MJ30_X_1.5"), ("GJB3.3", "MJ30_X_1.5")}
+
+
 # ---- 下料规格/材料定额清单 (nx_export_stock_list, shift 44) ------------------
 
 def _bbox_bridge_rows():
