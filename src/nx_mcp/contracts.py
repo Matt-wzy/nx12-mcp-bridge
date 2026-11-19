@@ -841,7 +841,14 @@ class DrawThreadResult(BaseModel):
     ``leader_mid`` (2026-11-13 第二十四班): sheet point where the label
     note's leader arrow landed when ``llead`` was requested - the
     thread-end line midpoint (side rep) or the 3/4 arc mid-span point
-    (end rep, 2026-11-14 第二十五班); None otherwise."""
+    (end rep, 2026-11-14 第二十五班); None otherwise.
+
+    Thread-table extras (2026-11-20 第四十九班, 牙型公称联动): when the
+    thread was named via ``callout=`` the response echoes ``callout``
+    (the designation), ``callout_family`` (the table family that matched)
+    and ``callout_table_unit`` ("mm"/"in" - in-table entries were
+    converted x25.4 to model mm); all empty when major=/minor= were
+    passed explicitly. The message spells the resolved diameters."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -867,6 +874,9 @@ class DrawThreadResult(BaseModel):
     label: str = ""
     label_pos: list[float] = Field(default_factory=list)
     leader_mid: list[float] | None = None
+    callout: str = ""
+    callout_family: str = ""
+    callout_table_unit: str = ""
     message: str = ""
 
 

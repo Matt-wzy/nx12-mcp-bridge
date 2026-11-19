@@ -1778,6 +1778,118 @@ def _thread_table_join(tables: dict[str, dict], form: str, callout: str):
     return None
 
 
+# Families whose callout rows are TAPERED pipe threads - callout= auto-fills
+# the canonical 1:16 taper for these (shift 49 牙型公称联动); every other
+# family resolves a parallel thread. GB1415 = 米制锥螺纹 ZM, NPT = American
+# Standard Taper. The taper RATIO is unit-free (1:16 in/in == 1:16 mm/mm),
+# so one constant serves both table units.
+_TAPERED_THREAD_FAMILIES = ("GB1415", "NPT")
+_THREAD_TAPER_CANONICAL = 1.0 / 16.0
+_INCH_TO_MM = 25.4
+
+
+def _resolve_thread_callout(callout: str,
+                            base_dir: str | None = None,
+                            family: str = "") -> dict[str, Any]:
+    """Resolve one thread designation against the NX thread tables (shift 49
+    牙型公称联动): the designation is matched CHARACTER-EXACT — with no
+    ``family`` given, across ALL families (the 工艺工程师 thinks "M30_X_3.5",
+    not "a Metric-family member").
+
+    Returns {"callout", "family", "table_unit", "major", "minor", "taper",
+    "converted_in"} with major/minor in MODEL mm: inch-table entries
+    (thd_english.dat, e.g. NPT) convert x25.4 and ``table_unit`` names the
+    source unit (inch-modeled parts pass explicit major=/minor= instead).
+    Tapered families (GB1415 ZM / NPT) carry the canonical 1:16 in
+    ``taper``; parallel families None.
+
+    Ambiguity is never resolved silently: the same callout spelled in
+    several families must agree on the diameters or the lookup errors
+    naming every candidate AND pointing at ``family=`` — live 49 班 pinned
+    the real case on the NX12 zh install (Metric major=30.000 minor=26.158
+    vs GB193 major=30.000 minor=26.211 for M30_X_3.5: the Machinery's-
+    Handbook-derived column vs the GB column genuinely differ, both are
+    legitimate table values, and picking one silently would draw the wrong
+    line). An explicit ``family=`` scopes the lookup to one family and
+    always resolves. The agreement check compares parsed floats, not raw
+    strings (families format the same value differently)."""
+    tables = _load_thread_tables(base_dir or None)
+    target = str(callout or "").strip()
+    wanted_family = str(family or "").strip()
+    if wanted_family and wanted_family not in tables:
+        avail = ", ".join("%s(%d)" % (f, len(i.get("entries") or []))
+                          for f, i in tables.items())
+        raise NXToolError(
+            "NX_BAD_THREAD_PARAMS",
+            "unknown thread-table family %r - available families: %s"
+            % (wanted_family, avail))
+    hits: list[tuple[str, dict, dict]] = []
+    for fam, info in tables.items():
+        if wanted_family and fam != wanted_family:
+            continue
+        for e in info.get("entries") or []:
+            if str(e.get("callout", "")) == target:
+                hits.append((fam, info, e))
+    if not hits:
+        if wanted_family:
+            raise NXToolError(
+                "NX_BAD_THREAD_PARAMS",
+                "callout %r is not in thread-table family %r"
+                " (character-exact match required) - enumerate the valid"
+                " designations with nx_list_thread_callouts"
+                % (target, wanted_family))
+        raise NXToolError(
+            "NX_BAD_THREAD_PARAMS",
+            "callout %r is not in the NX thread table (character-exact"
+            " match required) - enumerate the valid designations with"
+            " nx_list_thread_callouts" % target)
+
+    def _diam(e: dict) -> tuple[float, float] | None:
+        try:
+            return (float(e["major"]), float(e["minor"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    fam, info, entry = hits[0]
+    d0 = _diam(entry)
+    for fam2, _info, e2 in hits[1:]:
+        d2 = _diam(e2)
+        if d0 is None or d2 is None or \
+                abs(d2[0] - d0[0]) > 1e-9 or abs(d2[1] - d0[1]) > 1e-9:
+            names = ", ".join(
+                "%s(major=%s minor=%s)" % (f, x.get("major"), x.get("minor"))
+                for f, _i, x in hits)
+            raise NXToolError(
+                "NX_BAD_THREAD_PARAMS",
+                "callout %r is spelled in several thread-table families"
+                " with DIFFERING diameters - %s; pass family=<name> to pin"
+                " the family you mean (or explicit major=/minor=)"
+                % (target, names))
+    if d0 is None:
+        raise NXToolError(
+            "NX_BAD_THREAD_PARAMS",
+            "thread-table entry %r carries non-numeric diameters"
+            " (major=%r minor=%r) - pass explicit major=/minor="
+            % (target, entry.get("major"), entry.get("minor")))
+    major, minor = d0
+    converted = False
+    if str(info.get("unit", "")) == "in":
+        major *= _INCH_TO_MM
+        minor *= _INCH_TO_MM
+        converted = True
+    taper = (_THREAD_TAPER_CANONICAL
+             if fam in _TAPERED_THREAD_FAMILIES else None)
+    return {
+        "callout": target,
+        "family": fam,
+        "table_unit": str(info.get("unit", "")),
+        "major": major,
+        "minor": minor,
+        "taper": taper,
+        "converted_in": converted,
+    }
+
+
 def _join_thread_rows(rows: list[dict[str, Any]],
                       tables: dict[str, dict]) -> tuple[list[dict[str, Any]], int]:
     """Add hand/full_thread/tap_drill/shaft_dia/table_unit/matched to raw
@@ -2115,6 +2227,26 @@ def _write_tap_csv(path: str, rows: list[dict[str, Any]],
         _tap_group_message(rows, group_by))
 
 
+def _tap_subtotal_row(key: str, grp: list[dict[str, Any]]) -> list[object]:
+    """One 攻丝孔位 xlsx subtotal row after a group's data rows (shift 49).
+
+    no=小计, 规格代号="N 孔: M20_X_2.5 x2 / M6_X_1 x1" (per-callout
+    distribution), 工序=the group key - the per-op drilling card reads the
+    hole count and the spec mix without counting rows. Plain styling (the
+    bold section row above stays the only structural row); the CSV stays
+    one flat filterable table, so subtotals are xlsx-only."""
+    counts: dict[str, int] = {}
+    for t in grp:
+        c = str(t.get("callout", "") or "").strip() or "(无规格)"
+        counts[c] = counts.get(c, 0) + 1
+    dist = " / ".join("%s x%d" % (c, n) for c, n in sorted(counts.items()))
+    row: list[object] = [""] * len(_TAP_MAP_HEADER)
+    row[0] = "小计"
+    row[3] = "%d 孔: %s" % (len(grp), dist)
+    row[15] = "op=%s" % (key if key else "unassigned")
+    return row
+
+
 def _write_tap_xlsx(path: str, rows: list[dict[str, Any]],
                     group_by: str = "") -> str:
     """Write the 攻丝孔位清单 as a real .xlsx via the shared writer - one
@@ -2122,7 +2254,10 @@ def _write_tap_xlsx(path: str, rows: list[dict[str, Any]],
 
     With ``group_by="op"`` (shift 47) one bold section row per 工序 group
     instead - the per-op drilling card, unassigned rows last (孔匹配=否 rows
-    have no wall to carry a tag, so they always land there)."""
+    have no wall to carry a tag, so they always land there). Shift 49 adds
+    a plain 小计 row after each group's data rows (hole count + per-callout
+    spec mix in 规格代号) so the card is readable without counting."""
+    subtotal_note = ""
     if group_by == "op":
         out_rows: list[list[object]] = []
         bold_rows: set[int] = set()
@@ -2133,19 +2268,21 @@ def _write_tap_xlsx(path: str, rows: list[dict[str, Any]],
             out_rows.append([label])
             out_rows.extend(
                 _tap_row_values(i, t) for i, t in enumerate(grp, start=1))
+            out_rows.append(_tap_subtotal_row(key, grp))
         out_abs = _write_table_xlsx(
             path, "攻丝孔位", _TAP_MAP_HEADER, out_rows,
             widths=_TAP_MAP_WIDTHS, freeze_header=False, bold_rows=bold_rows,
         )
+        subtotal_note = "; 小计 row after each group (count + spec mix)"
     else:
         out_abs = _write_table_xlsx(
             path, "攻丝孔位", _TAP_MAP_HEADER,
             [_tap_row_values(i, t) for i, t in enumerate(rows, start=1)],
             widths=_TAP_MAP_WIDTHS,
         )
-    return "exported %d tapped-hole row(s) to %s (xlsx); %s%s" % (
+    return "exported %d tapped-hole row(s) to %s (xlsx); %s%s%s" % (
         len(rows), out_abs, _tap_map_summary(rows),
-        _tap_group_message(rows, group_by))
+        _tap_group_message(rows, group_by), subtotal_note)
 
 
 async def _build_tap_rows(call, base_dir: str = "") -> dict[str, Any]:
@@ -3441,12 +3578,12 @@ def create_certified_server(
     @mcp.tool()
     async def nx_draw_thread(
         view: str,
-        major: Annotated[float, Field(gt=0, allow_inf_nan=False)],
-        minor: Annotated[float, Field(gt=0, allow_inf_nan=False)],
         len: Annotated[float, Field(gt=0, allow_inf_nan=False)],
         from_x: Annotated[float, Field(allow_inf_nan=False)],
         from_y: Annotated[float, Field(allow_inf_nan=False)],
         from_z: Annotated[float, Field(allow_inf_nan=False)],
+        major: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+        minor: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
         internal: bool = False,
         gap: Literal["ne", "nw", "sw", "se"] = "ne",
         chamfer: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
@@ -3458,6 +3595,9 @@ def create_certified_server(
         ly: Annotated[float | None, Field(allow_inf_nan=False)] = None,
         lfont: Annotated[str | None, Field(min_length=1, max_length=60)] = None,
         llead: bool = False,
+        callout: Annotated[str | None, Field(min_length=1, max_length=80)] = None,
+        family: Annotated[str | None, Field(min_length=1, max_length=60)] = None,
+        base_dir: Annotated[str | None, Field(min_length=1, max_length=500)] = None,
     ) -> DrawThreadResult:
         """Draw a GB/T 4459.1 thread representation (符号螺纹图纸侧伪表示).
 
@@ -3480,11 +3620,39 @@ def create_certified_server(
 
         ``major``/``minor`` are the thread diameters in model units
         (external: silhouettes at major, lines at minor; internal: the
-        reverse). ``len`` is the thread length (model units). ``from_x/y/z``
+        reverse) - pass them explicitly, or name the thread with
+        ``callout=`` (thread-table designation, next paragraph).
+        ``len`` is the thread length (model units). ``from_x/y/z``
         is the thread START point - a point ON the cylinder axis at the
         free end face (model coordinates); the thread extends INTO the
         cylinder from there. ``chamfer`` insets the thin lines by that
         model length (倒角区不画小径线 per GB/T).
+
+        Thread-table designation (牙型公称联动, 2026-11-20 第四十九班):
+        ``callout=`` names a thread-table designation - the same strings
+        nx_list_thread_callouts enumerates, e.g. "M30_X_3.5" (Metric/
+        GB193), "Tr40_X_7" (GB5796 梯形), "ZM10" (GB1415 米制锥), "1/8-NPT"
+        - and the tool resolves major/minor from the NX thread table
+        itself. With no ``family=`` the designation is matched
+        character-exact across ALL families and they must agree on the
+        diameters - when they differ the lookup errors naming every
+        candidate and pointing at ``family=`` (live 49 班 pinned the real
+        case: M30_X_3.5 is Metric minor=26.158 vs GB193 minor=26.211 - the
+        Machinery's-Handbook column vs the GB column, both legitimate;
+        NEVER a silent pick). ``family=`` scopes the lookup to one family
+        and always resolves. ``callout=`` and explicit ``major=``/
+        ``minor=`` are mutually exclusive (either one names the
+        diameters). Tapered families (GB1415 ZM, NPT) auto-fill
+        ``taper=`` = the canonical 1:16 - a different explicit taper= is
+        rejected, and blind= is therefore unavailable for them (same
+        settled-convention rule as before). Entries from the inch table
+        (NPT) convert x25.4 to model mm - the ``callout_table_unit``
+        response echo names the source unit; inch-modeled parts should
+        pass explicit major=/minor= instead. The response echoes
+        ``callout``/``callout_family``/``callout_table_unit`` and the
+        message spells the resolved diameters. ``base_dir`` overrides the
+        NX install root for the table lookup (defaults to UGII_BASE_DIR,
+        same hook as nx_list_thread_callouts).
 
         Blind internal threads (盲孔内螺纹, 2026-11-13 第二十二班):
         ``blind=True`` (internal only) draws the untapped drill-hole
@@ -3551,6 +3719,46 @@ def create_certified_server(
         sheet curves: ``tags`` lists them for nx_delete_drawing_object,
         and they survive save/reopen. The thread does NOT move with the
         view (same limitation as nx_draw_line)."""
+        resolved: dict[str, Any] | None = None
+        if callout is not None:
+            if major is not None or minor is not None:
+                raise MCPToolError(json.dumps(
+                    NXToolError(
+                        "NX_BAD_THREAD_PARAMS",
+                        "pass EITHER callout= OR explicit major=/minor= -"
+                        " callout= resolves the diameters from the NX"
+                        " thread table and they must not be double-specified",
+                    ).as_dict(), ensure_ascii=False))
+            try:
+                resolved = _resolve_thread_callout(callout, base_dir,
+                                                   family or "")
+            except NXToolError as error:
+                raise MCPToolError(
+                    json.dumps(error.as_dict(), ensure_ascii=False)) from error
+            major = resolved["major"]
+            minor = resolved["minor"]
+            if resolved["taper"] is not None:
+                if taper is not None and \
+                        abs(taper - resolved["taper"]) > 1e-9:
+                    raise MCPToolError(json.dumps(
+                        NXToolError(
+                            "NX_BAD_THREAD_PARAMS",
+                            "callout %r is a tapered thread family (%s,"
+                            " canonical taper 1:16) - drop taper= (it"
+                            " auto-fills %g)"
+                            % (resolved["callout"], resolved["family"],
+                               resolved["taper"]),
+                        ).as_dict(), ensure_ascii=False))
+                taper = resolved["taper"]
+        elif major is None or minor is None:
+            raise MCPToolError(json.dumps(
+                NXToolError(
+                    "NX_BAD_THREAD_PARAMS",
+                    "major= and minor= are required - or name the thread"
+                    " with callout= (a thread-table designation such as"
+                    " M30_X_3.5 / ZM10 / 1/8-NPT, resolved via"
+                    " nx_list_thread_callouts)",
+                ).as_dict(), ensure_ascii=False))
         if blind and not internal:
             raise MCPToolError(json.dumps(
                 NXToolError(
@@ -3611,18 +3819,32 @@ def create_certified_server(
                     "llead= requires label= (it pins the label note's"
                     " leader to the thread-end line drawn by this rep)",
                 ).as_dict(), ensure_ascii=False))
-        return DrawThreadResult(
-            **await call(
-                "nx_draw_thread",
-                {"view": view.strip(), "major": major, "minor": minor,
-                 "len": len, "from_x": from_x, "from_y": from_y,
-                 "from_z": from_z, "internal": internal, "gap": gap,
-                 "chamfer": chamfer if chamfer is not None else 0.0,
-                 "taper": taper,
-                 "blind": blind, "drill": drill, "label": label,
-                 "lx": lx, "ly": ly, "lfont": lfont, "llead": llead},
-            )
+        data = await call(
+            "nx_draw_thread",
+            {"view": view.strip(), "major": major, "minor": minor,
+             "len": len, "from_x": from_x, "from_y": from_y,
+             "from_z": from_z, "internal": internal, "gap": gap,
+             "chamfer": chamfer if chamfer is not None else 0.0,
+             "taper": taper,
+             "blind": blind, "drill": drill, "label": label,
+             "lx": lx, "ly": ly, "lfont": lfont, "llead": llead},
         )
+        if resolved is not None:
+            # 牙型公称联动回显（shift 49）：解析来源与解出的直径进
+            # 响应与消息，应用的值永远可见（绝不静默换算）
+            data["callout"] = resolved["callout"]
+            data["callout_family"] = resolved["family"]
+            data["callout_table_unit"] = resolved["table_unit"]
+            unit_note = ("%s table x25.4 -> mm" % resolved["table_unit"]
+                         if resolved["converted_in"]
+                         else "%s table" % resolved["table_unit"])
+            note = "; callout %s -> family %s (%s): major %g / minor %g" % (
+                resolved["callout"], resolved["family"], unit_note,
+                major, minor)
+            if resolved["taper"] is not None:
+                note += " + taper 1:16 auto-filled"
+            data["message"] = (data.get("message") or "") + note
+        return DrawThreadResult(**data)
 
     @mcp.tool()
     async def nx_list_feature_exps(

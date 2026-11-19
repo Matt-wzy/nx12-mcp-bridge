@@ -4463,6 +4463,371 @@ async def test_thread_callouts_real_nx_tables():
     assert tables["NPT"]["entries"][0]["callout"].endswith("-NPT")
 
 
+# ---- nx_draw_thread callout= 牙型公称联动 (shift 49) -------------------------
+
+def _make_thread_tables_raw(tmp_path: Path, metric: str,
+                            english: str = "") -> Path:
+    ugii = tmp_path / "ugii"
+    ugii.mkdir(exist_ok=True)
+    (ugii / "thd_metric.dat").write_text(metric, encoding="utf-8")
+    if english:
+        (ugii / "thd_english.dat").write_text(english, encoding="utf-8")
+    return tmp_path
+
+
+_CALLOUT_TAPER_DAT = """# taper + inch fixture
+Metric,0
+M30_X_3.5      30.000   26.158   3.50   27.158   29.522   72.000
+
+GB1415,0
+ZM10    10.000  8.700   1.00    8.700   10.000  10.000
+"""
+
+_CALLOUT_INCH_DAT = """NPT,1
+1/8-NPT         0.4050   0.3339  0.0370  0.3339  0.4050  0.3924
+"""
+
+_CALLOUT_AMBIG_SAME_DAT = """Metric,0
+M6_X_1          6.000    4.891   1.00    5.188    5.795   24.000
+
+GB193T,0
+M6_X_1          6.0      4.891   1.00    5.188    5.795   24.000
+"""
+
+_CALLOUT_AMBIG_DIFF_DAT = """Metric,0
+M6_X_1          6.000    4.891   1.00    5.188    5.795   24.000
+
+WrongT,0
+M6_X_1          6.000    4.917   1.00    5.188    5.795   24.000
+"""
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_resolves_metric(tmp_path: Path):
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT,
+                                   _CALLOUT_INCH_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 35.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "callout": "M30_X_3.5", "base_dir": str(base)},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["major"] == 30.0
+    assert params["minor"] == 26.158
+    assert params["taper"] is None  # Metric is a parallel family
+    sc = result.structured_content
+    assert sc["callout"] == "M30_X_3.5"
+    assert sc["callout_family"] == "Metric"
+    assert sc["callout_table_unit"] == "mm"
+    assert "major 30 / minor 26.158" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_rejects_double_spec(tmp_path: Path):
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 35.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "major": 30.0, "callout": "M30_X_3.5", "base_dir": str(base)},
+        )
+
+    assert result.is_error is True
+    assert "NX_BAD_THREAD_PARAMS" in result.content[0].text
+    assert "EITHER callout= OR" in result.content[0].text
+    assert bridge.calls == []  # rejected before any NX traffic
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_missing_diameters_error():
+    # neither callout= nor explicit major=/minor= -> the body names both
+    # routes in the error
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 35.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0, "minor": 26.0},
+        )
+
+    assert result.is_error is True
+    assert "callout=" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_unknown(tmp_path: Path):
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 35.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "callout": "M99_X_9", "base_dir": str(base)},
+        )
+
+    assert result.is_error is True
+    assert "not in the NX thread table" in result.content[0].text
+    assert "nx_list_thread_callouts" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_missing_tables(tmp_path: Path,
+                                                  monkeypatch):
+    monkeypatch.delenv("UGII_BASE_DIR", raising=False)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 35.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 80.0,
+             "callout": "M30_X_3.5"},
+        )
+
+    assert result.is_error is True
+    assert "NX_NO_THREAD_TABLE" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_taper_autofills(tmp_path: Path):
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 12.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0,
+             "callout": "ZM10", "base_dir": str(base)},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["major"] == 10.0
+    assert params["minor"] == 8.7
+    assert params["taper"] == pytest.approx(1.0 / 16.0)
+    sc = result.structured_content
+    assert sc["callout_family"] == "GB1415"
+    assert "taper 1:16 auto-filled" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_taper_conflict_rejected(tmp_path: Path):
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 12.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0,
+             "callout": "ZM10", "taper": 0.05, "base_dir": str(base)},
+        )
+
+    assert result.is_error is True
+    assert "canonical taper 1:16" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_taper_equal_accepted(tmp_path: Path):
+    # an explicit taper= matching the family canonical value is fine
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 12.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0,
+             "callout": "ZM10", "taper": 0.0625, "base_dir": str(base)},
+        )
+
+    assert result.is_error is False
+    assert bridge.calls[0][1]["taper"] == pytest.approx(0.0625)
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_taper_blind_rejected(tmp_path: Path):
+    # blind= + a tapered family callout: the auto-filled taper hits the
+    # settled-convention rule (no drill-bottom convention for tapered
+    # tap holes) - the caller must see WHY even without passing taper=
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 12.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0,
+             "callout": "ZM10", "internal": True, "blind": True,
+             "base_dir": str(base)},
+        )
+
+    assert result.is_error is True
+    assert "blind= with taper=" in result.content[0].text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_inch_converted(tmp_path: Path):
+    # NPT entries live in the inch table: x25.4 to model mm, echoed
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT,
+                                   _CALLOUT_INCH_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 10.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 30.0,
+             "callout": "1/8-NPT", "base_dir": str(base)},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["major"] == pytest.approx(0.4050 * 25.4)
+    assert params["minor"] == pytest.approx(0.3339 * 25.4)
+    assert params["taper"] == pytest.approx(1.0 / 16.0)
+    sc = result.structured_content
+    assert sc["callout_table_unit"] == "in"
+    assert "x25.4" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_ambiguous_same_values_resolves(
+        tmp_path: Path):
+    # Metric + GB193T both spell M6_X_1 with equal diameters (formatting
+    # differs, floats agree) -> one resolution, first family named
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_AMBIG_SAME_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 20.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 50.0,
+             "callout": "M6_X_1", "base_dir": str(base)},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["major"] == 6.0
+    assert params["minor"] == 4.891
+    sc = result.structured_content
+    assert sc["callout_family"] == "Metric"
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_ambiguous_differing_rejected(
+        tmp_path: Path):
+    # the same callout with DIFFERING diameters in two families is never
+    # a silent pick - the error names every candidate AND points at family=
+    # (live 49 班: M30_X_3.5 is Metric 26.158 vs GB193 26.211 on the real
+    # NX12 zh install - both legitimate table values)
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_AMBIG_DIFF_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 20.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 50.0,
+             "callout": "M6_X_1", "base_dir": str(base)},
+        )
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "DIFFERING diameters" in text
+    assert "Metric(major=6.000 minor=4.891)" in text
+    assert "WrongT(major=6.000 minor=4.917)" in text
+    assert "family=<name>" in text
+    assert bridge.calls == []
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_family_pins_ambiguity(tmp_path: Path):
+    # family= scopes the character-exact lookup to one family and always
+    # resolves - the honest route when families spell the same callout
+    # with different diameters (shift 49, live-pinned)
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_AMBIG_DIFF_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 20.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 50.0,
+             "callout": "M6_X_1", "family": "WrongT",
+             "base_dir": str(base)},
+        )
+
+    assert result.is_error is False
+    params = bridge.calls[0][1]
+    assert params["major"] == 6.0
+    assert params["minor"] == 4.917
+    sc = result.structured_content
+    assert sc["callout_family"] == "WrongT"
+
+
+@pytest.mark.asyncio
+async def test_draw_thread_callout_family_unknown_and_miss(tmp_path: Path):
+    # unknown family name lists the inventory; a family-scoped miss names
+    # the family it searched
+    base = _make_thread_tables_raw(tmp_path, _CALLOUT_TAPER_DAT)
+    bridge = RecordingBridge(_draw_thread_bridge_response())
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        bad_fam = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 12.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0,
+             "callout": "ZM10", "family": "GB1915",
+             "base_dir": str(base)})
+        miss = await client.call_tool(
+            "nx_draw_thread",
+            {"view": "ORTHO@2", "len": 12.0,
+             "from_x": 0.0, "from_y": 0.0, "from_z": 40.0,
+             "callout": "M30_X_3.5", "family": "GB1415",
+             "base_dir": str(base)})
+
+    assert bad_fam.is_error is True
+    assert "available families" in bad_fam.content[0].text
+    assert "GB1415(1)" in bad_fam.content[0].text
+    assert miss.is_error is True
+    assert "not in thread-table family 'GB1415'" in miss.content[0].text
+    assert bridge.calls == []  # both rejected before any NX traffic
+
+
 # ---- 下料规格/材料定额清单 (nx_export_stock_list, shift 44) ------------------
 
 def _bbox_bridge_rows():
@@ -5181,6 +5546,67 @@ async def test_export_tap_hole_map_xlsx_group_by_op(tmp_path: Path):
     assert "frozen" not in sheet
     assert "grouped by op: 2 tagged in 2 group(s)" in \
         result.structured_content["message"]
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_xlsx_group_subtotal_rows(tmp_path: Path):
+    # shift 49 小计行：每组数据行后一条（no=小计、规格代号=孔数+规格分布、
+    # 工序=组键），普通字重（段行才是结构行）；消息点名小计行
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), holes=_tap_group_holes())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_op.csv", "group_by": "op", "fmt": "xlsx",
+             "base_dir": str(base)})
+
+    assert result.is_error is False
+    with zipfile.ZipFile(tmp_path / "tap_op.xlsx") as zf:
+        sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    assert "小计" in sheet
+    assert "1 孔: M6_X_1.0 x1" in sheet        # op10 组
+    assert "1 孔: M30_X_1.0 x1" in sheet       # op20 组
+    assert "1 孔: CUSTOM_X_2 x1" in sheet      # 未分配组（手工螺纹）
+    assert "op=10</c>" in sheet or ">op=10<" in sheet   # 工序列带组键
+    assert "小计 row after each group" in \
+        result.structured_content["message"]
+
+
+def test_tap_subtotal_row_shape():
+    # 单元级：19 列定形，no/规格代号/工序三格有值，其余空
+    from nx_mcp.certified import _TAP_MAP_HEADER, _tap_subtotal_row
+
+    row = _tap_subtotal_row("10", [
+        {"callout": "M20_X_2.5"}, {"callout": "M6_X_1"},
+        {"callout": "M20_X_2.5"}])
+    assert len(row) == len(_TAP_MAP_HEADER)
+    assert row[0] == "小计"
+    assert row[3] == "3 孔: M20_X_2.5 x2 / M6_X_1 x1"  # 计数降序按名排序
+    assert row[15] == "op=10"
+    assert row[1] == "" and row[6] == "" and row[18] == ""
+    # 空 callout 行兜底点名，不静默
+    row2 = _tap_subtotal_row("", [{"callout": ""}])
+    assert row2[3] == "1 孔: (无规格) x1"
+    assert row2[15] == "op=unassigned"
+
+
+@pytest.mark.asyncio
+async def test_export_tap_hole_map_csv_group_no_subtotal(tmp_path: Path):
+    # CSV 保持平表可筛选——绝不出小计行（xlsx-only 特性）
+    base = _make_thread_tables(tmp_path)
+    bridge = TapBridge(_tap_thread_rows(), holes=_tap_group_holes())
+    server = create_server(bridge, Workspace(tmp_path))
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_export_tap_hole_map",
+            {"path": "tap_op.csv", "group_by": "op", "base_dir": str(base)})
+
+    assert result.is_error is False
+    with open(tmp_path / "tap_op.csv", "rb") as fh:
+        text = fh.read().decode("utf-8-sig")
+    assert "小计" not in text
+    assert "小计" not in result.structured_content["message"]
 
 
 def test_tap_row_values_unmatched_cells():
