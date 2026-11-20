@@ -6577,3 +6577,94 @@ async def test_query_fit_tolerance_ks_hole_contract():
     assert sc["pair"]["kind"] == "transition"
     assert (sc["pair"]["ymax_um"], sc["pair"]["ymin_um"]) == (6, -28)
     assert "过渡配合" in sc["message"]
+
+
+# ---- 键槽查询 (nx_query_keyway, shift 54) -------------------------------
+
+@pytest.mark.asyncio
+async def test_query_keyway_contract_zero_traffic():
+    # 纯 Python 查表（fit/thread 查询同款）：桥零调用，NX 不在运行也可用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_keyway", {"d": 25.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["segment"] == ">22~30"
+    assert sc["key_b"] == 8.0 and sc["key_h"] == 7.0
+    assert (sc["t1_mm"], sc["t2_mm"]) == (4.0, 3.3)
+    assert sc["t1_tol"] == "+0.2/0"
+    assert sc["conn_cn"] == "正常联结"
+    assert sc["shaft_zone"]["code"] == "N9"
+    assert (sc["shaft_zone"]["upper_um"], sc["shaft_zone"]["lower_um"]) == (0, -36)
+    assert sc["hub_zone"]["code"] == "JS9"
+    assert (sc["hub_zone"]["upper_um"], sc["hub_zone"]["lower_um"]) == (18, -18)
+    assert sc["key_mark"] == "GB/T 1096 键 8×7×L"
+    assert sc["removal_thread"] == "M3"
+    assert len(sc["length_series"]) == 36
+    assert sc["coverage"]  # 覆盖包络随行
+    assert "d−t1" in sc["message"] and "d+t2" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_keyway_tight_contract():
+    # conn=tight：轴/毂均 P9（b=8 -> -15/-51，教材 -0.042 勘误规避）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_keyway", {"d": 25.0, "conn": "tight"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["conn_cn"] == "紧密联结"
+    assert sc["shaft_zone"]["code"] == "P9" and sc["hub_zone"]["code"] == "P9"
+    assert (sc["shaft_zone"]["upper_um"], sc["shaft_zone"]["lower_um"]) == (-15, -51)
+
+
+@pytest.mark.asyncio
+async def test_query_keyway_not_in_table_envelope():
+    # 覆盖之外显式 NX_KEYWAY_NOT_IN_TABLE（绝不硬造），消息点名包络
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_keyway", {"d": 300.0})
+
+    assert result.is_error is True
+    assert "NX_KEYWAY_NOT_IN_TABLE" in result.content[0].text
+    assert "6~230" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_keyway_bad_conn_envelope():
+    # conn 未知值显式拒绝，错误文本即操作指引（三种合法值随行）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_keyway", {"d": 25.0, "conn": "xxx"})
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "normal" in result.content[0].text
+    assert "tight" in result.content[0].text
+    assert "loose" in result.content[0].text

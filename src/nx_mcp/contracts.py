@@ -1226,6 +1226,70 @@ class FitQueryResult(BaseModel):
     message: str = ""
 
 
+class KeywayZone(BaseModel):
+    """One keyway slot-width tolerance zone of nx_query_keyway.
+
+    All five letters (H9/N9/JS9/P9/D10) are hole-side zones applied to
+    the slot width b (ES/EI, sign preserved, μm and mm side by side like
+    FitLimitRow). fundamental names the derivation (JS9=+-IT9/2, D10=D+
+    IT10, P9=-ei(p), N9 ES=0 above IT9, <=3mm grade-independent) - the
+    zones are DERIVED from GB/T 1800.1 at size b, not transcribed, so
+    the textbook's JS9/P9 print errata (shift 54) cannot leak in."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = ""
+    part: Literal["shaft", "hub"] = "shaft"
+    upper_um: float = 0.0
+    lower_um: float = 0.0
+    upper_mm: float = 0.0
+    lower_mm: float = 0.0
+    max_limit_mm: float = 0.0
+    min_limit_mm: float = 0.0
+    fundamental: str = ""
+
+
+class KeywayQueryResult(BaseModel):
+    """Result of nx_query_keyway: GB/T 1095-2003 keyway section for one
+    shaft diameter (键槽查询, shift 54) - pure-Python sibling of
+    nx_query_fit_tolerance (zero NX traffic, works without NX running).
+
+    Rows carry the key cross-section (b*h), groove depths t1/t2 with
+    their +tol bands, the d-t1 / d+t2 drawing-annotation values, root
+    radius r, the connection's shaft/hub slot-width zones, the GB/T
+    1096 key marking with h8/h11 key tolerances, the standard length
+    series and the removal thread (附录A) for long keys. The embedded
+    table is DELIBERATELY narrow (shaft d 6~230 -> b 2~50); anything
+    outside raises NX_KEYWAY_NOT_IN_TABLE instead of guessing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    query_d: float = 0.0
+    query_conn: str = ""
+    segment: str = ""
+    key_b: float = 0.0
+    key_h: float = 0.0
+    t1_mm: float = 0.0
+    t2_mm: float = 0.0
+    t1_tol: str = ""
+    t2_tol: str = ""
+    dt1_mm: float = 0.0
+    dt2_mm: float = 0.0
+    r_min: float = 0.0
+    r_max: float = 0.0
+    conn_cn: str = ""
+    shaft_zone: KeywayZone = Field(default_factory=KeywayZone)
+    hub_zone: KeywayZone = Field(default_factory=KeywayZone)
+    key_mark: str = ""
+    key_b_tol: str = ""
+    key_h_tol: str = ""
+    length_series: list[float] = Field(default_factory=list)
+    removal_thread: str = ""
+    coverage: str = ""
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 

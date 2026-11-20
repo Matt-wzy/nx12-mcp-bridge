@@ -100,9 +100,12 @@ from nx_mcp.contracts import (
     FitLimitRow,
     FitPairSummary,
     FitQueryResult,
+    KeywayQueryResult,
+    KeywayZone,
     WcsFrameResult,
 )
 from nx_mcp.fit_tables import FitQueryError, query_fit
+from nx_mcp.keyway_tables import query_keyway
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3023,6 +3026,9 @@ CERTIFIED_TOOL_NAMES = {
     "nx_list_view_curves",
     # 配合公差查询（GB/T 1800.1 内嵌参考表，纯 Python 零 NX 流量）
     "nx_query_fit_tolerance",
+    # 平键键槽查询（GB/T 1095-2003/1096-2003 内嵌参考表，槽宽公差带由
+    # GB/T 1800 在键宽处推导——54 班，纯 Python 零 NX 流量）
+    "nx_query_keyway",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7490,6 +7496,80 @@ def create_certified_server(
             it_um=result["it_um"],
             rows=[FitLimitRow(**r) for r in result["rows"]],
             pair=(FitPairSummary(**result["pair"]) if result["pair"] else None),
+            coverage=result["coverage"],
+            message=result["message"],
+        )
+
+    @mcp.tool()
+    async def nx_query_keyway(d: float, conn: str = "normal") -> KeywayQueryResult:
+        """Look up the GB/T 1095-2003 keyway section for one shaft
+        diameter (键槽查询, shift 54) - the pure-Python sibling of
+        nx_query_fit_tolerance. ZERO NX traffic: works without NX
+        running and never touches the bridge.
+
+        The question it answers: "shaft Ø25 gets a key - which b*h,
+        how deep are the grooves, which tolerance zones does the slot
+        width carry, and how is the key marked?" - the numbers a
+        工艺工程师 needs BEFORE planning the milling/slotting op (or to
+        check an existing drawing). d= is the shaft (or hub bore)
+        nominal diameter in mm; conn= picks the connection:
+          - "normal"  正常联结 (default): shaft slot N9 / hub slot JS9
+          - "tight"   紧密联结: shaft AND hub slot P9
+          - "loose"   松联结 (sliding/guide keys): shaft H9 / hub D10
+        Each result carries: key cross-section b*h, groove depths t1/t2
+        with their +tol bands AND the drawing-annotation values
+        d-t1 / d+t2 (轴槽深用 d−t1 或 t1 标注，轮毂槽深用 d+t2 标注),
+        root radius r, both slot-width zones (ES/EI in um and mm with
+        limits of size), the GB/T 1096 key marking (键 b*h*L with the
+        standard length series to pick L from, L<=10*b), key
+        tolerances (width h8, height h11) and the removal thread
+        (附录A 起键螺孔, b>=8).
+
+        The slot-width zones are DERIVED from GB/T 1800.1 at size b
+        (H9=+IT9/0, JS9=+-IT9/2, N9 ES=0 above IT9, P9=-ei(p), D10=D+
+        IT10) reusing the fit_tables IT/p data - NOT transcribed, which
+        keeps them clear of the textbook print errata this route
+        exposed (附表12's JS9 column is shifted one segment up:
+        b=12~18 prints +-0.026, correct is +-0.0215; b=8~10 P9 prints
+        -0.042, correct is -0.051 - both confirmed against
+        mechtool.cn/164580 and IT arithmetic; N9/P9/H9/D10 textbook
+        columns match the derivation exactly).
+
+        The embedded table is DELIBERATELY narrow: shaft d 6~230 (20
+        segments -> key b 2~50, the classic textbook d mapping; the
+        2003 standard itself dropped the d column - >230 keys b 56~100
+        have no authoritative d mapping to embed). Anything else raises
+        NX_KEYWAY_NOT_IN_TABLE naming the envelope instead of guessing.
+        This tool informs the process sheet - the drawing itself is
+        annotated by NX (nx_create_dimension etc.)."""
+        try:
+            result = query_keyway(float(d), str(conn or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return KeywayQueryResult(
+            query_d=result["query_d"],
+            query_conn=result["query_conn"],
+            segment=result["segment"],
+            key_b=result["key_b"],
+            key_h=result["key_h"],
+            t1_mm=result["t1_mm"],
+            t2_mm=result["t2_mm"],
+            t1_tol=result["t1_tol"],
+            t2_tol=result["t2_tol"],
+            dt1_mm=result["dt1_mm"],
+            dt2_mm=result["dt2_mm"],
+            r_min=result["r_min"],
+            r_max=result["r_max"],
+            conn_cn=result["conn_cn"],
+            shaft_zone=KeywayZone(**result["shaft_zone"]),
+            hub_zone=KeywayZone(**result["hub_zone"]),
+            key_mark=result["key_mark"],
+            key_b_tol=result["key_b_tol"],
+            key_h_tol=result["key_h_tol"],
+            length_series=result["length_series"],
+            removal_thread=result["removal_thread"],
             coverage=result["coverage"],
             message=result["message"],
         )
