@@ -6668,3 +6668,95 @@ async def test_query_keyway_bad_conn_envelope():
     assert "normal" in result.content[0].text
     assert "tight" in result.content[0].text
     assert "loose" in result.content[0].text
+
+
+# ---- 中心孔查询 (nx_query_center_hole, shift 55) -------------------------
+
+@pytest.mark.asyncio
+async def test_query_center_hole_contract_zero_traffic():
+    # 纯 Python 查表（fit/thread/keyway 查询同款）：桥零调用，NX 不在
+    # 运行也可用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_center_hole", {"d": 4.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["query_kind"] == "A" and sc["type_cn"] == "不带护锥"
+    assert sc["d_nominal"] == 4.0 and sc["thread"] == ""
+    assert sc["bracketed"] is False
+    cols = {c["name"]: c["value_mm"] for c in sc["columns"]}
+    assert (cols["D"], cols["l2"], cols["t"]) == (8.5, 3.90, 3.5)
+    # GB/T 4459.5-1999 标注对（可以保留 -> A 型 D=4/D1=8.5）
+    assert sc["marking"] == "A4/8.5"
+    assert len(sc["d_list"]) == 14
+    assert sc["coverage"]
+    assert "GB/T 145-2001" in sc["message"]
+    assert "要求保留" in "".join(sc["notes"])
+
+
+@pytest.mark.asyncio
+async def test_query_center_hole_c_thread_contract():
+    # C 型：d=8 -> M8（螺纹孔口 D1/60°锥大端 D2/120°护锥大端 D3/l/l1）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_center_hole", {"d": 8.0, "kind": "C"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["query_kind"] == "C" and sc["thread"] == "M8"
+    cols = {c["name"]: c["value_mm"] for c in sc["columns"]}
+    assert (cols["D1"], cols["D2"], cols["D3"], cols["l"], cols["l1"]) == (
+        8.4, 12.2, 13.2, 6.0, 3.3)
+    # C 型标记格式无源不硬造（留空 + 指路 4459.5）
+    assert sc["marking"] == ""
+    assert "GB/T 4459.5" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_center_hole_not_in_table_envelope():
+    # 覆盖之外显式 NX_CENTER_HOLE_NOT_IN_TABLE（绝不硬造），消息点名系列
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_center_hole", {"d": 15.0})
+
+    assert result.is_error is True
+    assert "NX_CENTER_HOLE_NOT_IN_TABLE" in result.content[0].text
+    assert "0.5~10" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_center_hole_bad_kind_envelope():
+    # kind 未知值显式拒绝，错误文本即操作指引（四种合法型式随行）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_center_hole", {"d": 4.0, "kind": "X"})
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    for letter in ("A", "B", "C", "R"):
+        assert letter in result.content[0].text

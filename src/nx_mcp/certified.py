@@ -100,12 +100,15 @@ from nx_mcp.contracts import (
     FitLimitRow,
     FitPairSummary,
     FitQueryResult,
+    CenterHoleColumn,
+    CenterHoleQueryResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
 )
 from nx_mcp.fit_tables import FitQueryError, query_fit
 from nx_mcp.keyway_tables import query_keyway
+from nx_mcp.center_hole_tables import query_center_hole
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3029,6 +3032,9 @@ CERTIFIED_TOOL_NAMES = {
     # 平键键槽查询（GB/T 1095-2003/1096-2003 内嵌参考表，槽宽公差带由
     # GB/T 1800 在键宽处推导——54 班，纯 Python 零 NX 流量）
     "nx_query_keyway",
+    # 中心孔查询（GB/T 145-2001 内嵌参考表 A/B/C/R 四型，GB/T 4459.5
+    # 标注对——55 班，纯 Python 零 NX 流量）
+    "nx_query_center_hole",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7570,6 +7576,67 @@ def create_certified_server(
             key_h_tol=result["key_h_tol"],
             length_series=result["length_series"],
             removal_thread=result["removal_thread"],
+            coverage=result["coverage"],
+            message=result["message"],
+        )
+
+    @mcp.tool()
+    async def nx_query_center_hole(d: float, kind: str = "A") -> CenterHoleQueryResult:
+        """Look up one GB/T 145-2001 center hole row (中心孔查询, shift
+        55) - the pure-Python sibling of nx_query_keyway. ZERO NX
+        traffic: works without NX running and never touches the bridge.
+
+        The question it answers: "the shaft end needs center holes -
+        what are the dimensions of the A-type d=4 center hole (cone
+        mouth D, cone length l2, depth reference t), how is it
+        annotated on the drawing, and which type fits which retention
+        requirement?" - the numbers a 工艺工程师 needs BEFORE planning
+        the center-drilling op (or to check an existing drawing).
+        d= is the EXACT nominal in mm (bore d for A/B/R, thread
+        nominal for C: 8 -> M8); kind= picks the type:
+          - "A"  不带护锥 (default): d 0.5~10, columns D/l2/t
+          - "B"  带护锥: d 1~10, columns D1/D2/l2/t (D1=60 deg cone
+            large end, same values as A's D; D2=120 deg guard cone)
+          - "C"  带螺纹: M3~M24, columns D1/D2/D3/l/l1 (motor rotors /
+            ends that need hoisting; DIN 332-2 counterpart)
+          - "R"  弧形: d 1~10, columns D/l_min/r_max/r_min (precision /
+            regrinding-consistent location; r matches the R-type center
+            drill GB/T 6078.3)
+        Columns keep each type's OWN figure names (never flattened:
+        B's D2 is the guard cone while C's D2 is the 60 deg cone).
+        marking= carries the GB/T 4459.5-1999 annotation pair
+        "<type><d>/<large end>" for the source-verified A/B examples
+        (A4/8.5, A1.6/3.35, B2.5/8 per 教材表7-11 + mechtool); C/R
+        formats are NOT guessed (empty + pointer to GB/T 4459.5).
+        Retention guidance rides along in notes: 要求保留 -> B 型 /
+        可以保留 -> A 型 / 不允许保留 -> A 型 (GB/T 4459.5-1999).
+
+        The data is double/triple-sourced (164580 + 机械工程师设计手册
+        merged matrix + R-drill GB/T 6078.3 arbitration + 60 deg cone
+        geometric identities); one source typo (A d=0.8 l2) was
+        arbitrated to 0.78 by the cone identity. The embedded rows are
+        DELIBERATELY exact-nominal: anything else (d=4.1, d=15, M8.5)
+        raises NX_CENTER_HOLE_NOT_IN_TABLE naming the series instead of
+        guessing. This tool informs the process sheet - the drawing
+        itself is annotated by NX (nx_create_note / nx_create_dimension)."""
+        try:
+            result = query_center_hole(str(kind or ""), float(d))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return CenterHoleQueryResult(
+            status=result["status"],
+            query_kind=result["query_kind"],
+            type_cn=result["type_cn"],
+            query_d=result["query_d"],
+            d_nominal=result["d_nominal"],
+            thread=result["thread"],
+            bracketed=result["bracketed"],
+            columns=[CenterHoleColumn(**c) for c in result["columns"]],
+            marking=result["marking"],
+            notes=result["notes"],
+            d_list=result["d_list"],
             coverage=result["coverage"],
             message=result["message"],
         )

@@ -1290,6 +1290,53 @@ class KeywayQueryResult(BaseModel):
     message: str = ""
 
 
+class CenterHoleColumn(BaseModel):
+    """One dimension column of a GB/T 145-2001 center hole row.
+
+    Column names follow each type's own figure (shift 55, inkcad fig145
+    archive): A: D/l2/t, B: D1/D2/l2/t, C: D1/D2/D3/l/l1, R:
+    D/l_min/r_max/r_min - NOT flattened across types, because the same
+    letter means different features per type (B D2 = 120 deg guard,
+    C D2 = 60 deg cone)."""
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = ""
+    value_mm: float = 0.0
+    note: str = ""
+
+
+class CenterHoleQueryResult(BaseModel):
+    """Result of nx_query_center_hole: one GB/T 145-2001 center hole row
+    (中心孔查询, shift 55) - pure-Python sibling of nx_query_keyway /
+    nx_query_fit_tolerance (zero NX traffic, works without NX running).
+
+    kind= picks the type (A 不带护锥 / B 带护锥 / C 带螺纹 / R 弧形);
+    d= is the exact nominal (bore d for A/B/R, thread nominal for C,
+    8 -> M8). Columns carry the type's own dimensions; marking is the
+    GB/T 4459.5-1999 annotation pair (d/large-end, verified for the A/B
+    examples only - C/R stay empty rather than guessing). bracketed
+    rows flag the standard's "bracketed sizes to be avoided" note; the
+    kind's full nominal series rides along in d_list. Outside the
+    embedded rows raises NX_CENTER_HOLE_NOT_IN_TABLE instead of
+    guessing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    query_kind: str = ""
+    type_cn: str = ""
+    query_d: float = 0.0
+    d_nominal: float = 0.0
+    thread: str = ""
+    bracketed: bool = False
+    columns: list[CenterHoleColumn] = Field(default_factory=list)
+    marking: str = ""
+    notes: list[str] = Field(default_factory=list)
+    d_list: list[float] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 
