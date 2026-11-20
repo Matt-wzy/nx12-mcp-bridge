@@ -6539,6 +6539,7 @@ async def test_query_fit_tolerance_not_in_table_envelope():
 
 @pytest.mark.asyncio
 async def test_query_fit_tolerance_bad_params_envelope():
+    # J6：孔字母仍未覆盖（53 班后 K~S 已入表，J/T 照旧显式拒绝）
     class BoomBridge:
         async def call(self, method: str, params: dict):
             raise AssertionError("bridge must not be called")
@@ -6547,7 +6548,32 @@ async def test_query_fit_tolerance_bad_params_envelope():
 
     async with Client(server) as client:
         result = await client.call_tool(
-            "nx_query_fit_tolerance", {"nominal": 25.0, "fit": "K6"})
+            "nx_query_fit_tolerance", {"nominal": 25.0, "fit": "J6"})
 
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_fit_tolerance_ks_hole_contract():
+    # 53 班：孔侧 K~S 入表（Δ 特殊规则）。N7@25 = -7/-28 与 NX ISO 回显
+    # 逐位对账（work/test_fitks_probe_20261121.py），桥仍零调用。
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_fit_tolerance", {"nominal": 25.0, "fit": "N7/h6"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert [r["code"] for r in sc["rows"]] == ["N7", "h6"]
+    hole, shaft = sc["rows"]
+    assert hole["role"] == "hole"
+    assert (hole["upper_um"], hole["lower_um"]) == (-7, -28)
+    assert sc["pair"]["kind"] == "transition"
+    assert (sc["pair"]["ymax_um"], sc["pair"]["ymin_um"]) == (6, -28)
+    assert "过渡配合" in sc["message"]

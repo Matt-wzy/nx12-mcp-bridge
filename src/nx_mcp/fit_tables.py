@@ -5,21 +5,37 @@ nx_query_fit_tolerance 的数据与计算层（纯 Python，零 NX 流量，NX �
 NX_FIT_NOT_IN_TABLE 并点名覆盖包络，绝不硬造（与 51 班"答案集必须可
 解释"同款纪律——配合数值错了比查不到更危险）。
 
-覆盖包络（v1）：
+覆盖包络（v2，53 班）：
 - IT 标准公差 IT1~IT18：公称 0 < D ≤ 500 mm（13 个主分段，标准值）。
-- 孔侧：H（EI=0 基准）、JS（±IT/2）——基孔制工作集合，0~500。
+- 孔侧：H（EI=0 基准）、JS（±IT/2）0~500；K/M/N/P/R/S 0~120——
+  K/M/N 等级 3~8、P/R/S 等级 3~7 走**特殊规则** ES=-ei(同名轴)+Δ
+  （Δ=ITn−IT(n−1)，由内嵌 IT 表直接推导，非独立数据）；K/N ≥9 特例
+  ES=0、M ≥9 =−ei(m)、P/R/S ≥8 =−ei（一般规则，标准表直列值）；
+  等级 1~2 不在表（Δ 未列），显式拒绝。
 - 轴侧：h（es=0 基准）、js（±IT/2）0~500；c/d/e/f/g（间隙系列）0~120；
-  k/m/n/p/r/s（过渡/过盈工作集合）18~50；t/u 24~50。
-- k 的基本偏差分级（IT4~IT7 一组）——本表仅收 k4~k7，其余等级显式
-  拒绝（绝不把一个等级的值套到另一等级）。
+  k/m/n 0~120（**主段落**，与 IT 分段同界——中间段落仅 a~c 与 r~zc 使用，
+  k/m/n 不用）；k 的基本偏差分级（IT4~IT7 一组）——本表仅收 k4~k7；
+  p/r/s 0~120（细分段落，r/s 逐中间段落变值、p 恰与主段落同值）；
+  t/u 24~50。
 
-数值来源：GB/T 1800.1-2009（ISO 286-1）标准表值。**基孔制 H/JS 侧已
-与 NX 自己的 ISO 表逐位对账**（NX12 只对基孔制代号计算真实表偏差——
-loader FitCalcEcho 的能力边界，2026-11-14 live 探明；52 班 live 探针
-Ø25 H7/H8/H9 对账）；轴侧为标准表值，由教科书经典值单测钉死
-（Ø25 g6 -0.007/-0.020、Ø25 s6 +0.035/+0.048 等）。**图面标注永远以
-NX 为准**（nx_create_*_dimension fit_code= / nx_set_dimension_fit）——
-本工具回答的是"这个配合会标成什么数/间隙还是过盈"，不是绘图。
+数值来源：GB/T 1800.1-2009（ISO 286-1）标准表值（GB/T 1800.3-1998
+表 5-11/5-12 逐字核对）。**H/JS 与孔侧 K/M/N/P/R/S 已与 NX 自己的 ISO
+表回显逐位对账**（NX12 对孔侧单代号计算真实表偏差；53 班前置探针
+work/test_fitks_probe_20261121.py：Ø25×21 代号 + Ø40×6 代号，
+26/27 calc= 逐位命中，1 处 MISMATCH 系探针期望表笔误非 NX 值错；
+K9 回显 calc=none 属 NX 能力边界，标准值 ES=0 由表 5-12 >IT8 列钉死）。
+轴侧为标准表值，由教科书经典值单测钉死。
+**图面标注永远以 NX 为准**（nx_create_*_dimension fit_code= /
+nx_set_dimension_fit）——本工具回答的是"这个配合会标成什么数/间隙还是
+过盈"，不是绘图。
+
+⚠ 53 班勘误（P0 数据修复）：45/52 班的 n 列错录为 [10,10,12,12]（即
+>6~10=+10 与 >10~18=+12 的值错位套到 18~50 段）——标准轴 n 主段落为
+10~18=+12、18~30=+15、30~50=+17、50~80=+20、80~120=+23。错值期间
+n6@25 误报 +23/+10（真值 +28/+15）、n6@50 误报 +28/+12（真值 +33/+17）。
+双重仲裁：教材 表 5-11 逐字核对 + NX 回显（N7@25 calc=-7/-28、
+N7@40=-8/-33 反推 n 基 -15/-17 实锤）。已部署使用面只有
+nx_query_fit_tolerance（52 班），无其它消费者。
 
 分段语义：GB/T 1800 用 ">18~30"（D>18 且 D≤30）——边界值落在上段
 （30 属于 >24~30 段，不属于 >30~40 段）。
@@ -71,15 +87,21 @@ _SHAFT_NEG = {
     "f": [-6, -10, -13, -16, -16, -20, -20, -25, -25, -30, -30, -36, -36],
     "g": [-2, -4, -5, -6, -6, -7, -7, -9, -9, -10, -10, -12, -12],
 }
-# 过渡/过盈工作集合轴字母的 ei（正值，μm）——18~50 四个细分段
-_FINE_POS = [(18, 24), (24, 30), (30, 40), (40, 50)]
+# 过渡/过盈系列轴字母 k/m/n：主段落值（中间段落仅 a~c 与 r~zc 使用，
+# k/m/n 与 IT 主分段同界）——0~120 前 8 个 IT 主分段
+_MAIN_120 = _SEGMENTS_IT[:8]
+_SHAFT_POS_MAIN = {
+    # ⚠ 53 班勘误：旧表 n 的 18~50 错录 [10,10,12,12]（>6~10/+10 与
+    # >10~18/+12 错位）；正确主段落值见下，双重仲裁见模块 docstring。
+    "k": [0, 1, 1, 1, 2, 2, 2, 3],   # 仅 k4~k7（k 的基本偏差分级，k≥8 不在本表）
+    "m": [2, 4, 6, 7, 8, 9, 11, 13],
+    "n": [4, 8, 10, 12, 15, 17, 20, 23],
+}
+# 过盈系列 p/r/s：细分段落（r/s 逐中间段落变值；p 恰与主段落同值）0~120
 _SHAFT_POS = {
-    "k": [2, 2, 2, 2],        # 仅 k4~k7（k 的基本偏差分级，k≥8 不在本表）
-    "m": [8, 8, 9, 9],
-    "n": [10, 10, 12, 12],
-    "p": [22, 22, 26, 26],
-    "r": [28, 28, 34, 34],
-    "s": [35, 35, 43, 43],
+    "p": [6, 12, 15, 18, 18, 22, 22, 26, 26, 32, 32, 37, 37],
+    "r": [10, 15, 19, 23, 23, 28, 28, 34, 34, 41, 43, 51, 54],
+    "s": [14, 19, 23, 28, 28, 35, 35, 43, 43, 53, 59, 71, 79],
 }
 # t/u 从 24 起（18~24 段不在本表，显式不覆盖）
 _FINE_TU = [(24, 30), (30, 40), (40, 50)]
@@ -88,8 +110,15 @@ _SHAFT_TU = {
     "u": [54, 60, 70],
 }
 
-_COVERAGE = ("hole H, JS (0-500); shaft h, js (0-500), c/d/e/f/g (0-120),"
-             " k/m/n/p/r/s (18-50), t/u (24-50); IT1-IT18 (0-500)")
+# 孔侧 K~S 的 Δ 特殊规则等级上限（GB/T 1800.1：K/M/N ≤IT8、P~ZC ≤IT7；
+# Δ=ITn−IT(n−1) 由内嵌 IT 表直接推导，无需独立数据表）
+_HOLE_DELTA_BAND = {"K": 8, "M": 8, "N": 8, "P": 7, "R": 7, "S": 7}
+
+_COVERAGE = ("hole H, JS (0-500), K/M/N, P/R/S (0-120: grades 3-8 (K/M/N)"
+             " / 3-7 (P/R/S) special rule ES=-ei+Δ, K/N >=IT9 ES=0,"
+             " M >=IT9 =-ei(m), P/R/S >=IT8 =-ei); shaft h, js (0-500),"
+             " c/d/e/f/g (0-120), k/m/n (0-120, k IT4-IT7 only), p/r/s"
+             " (0-120), t/u (24-50); IT1-IT18 (0-500)")
 
 
 def _segment_of(nominal: float, segments) -> tuple[int, float, float]:
@@ -150,8 +179,56 @@ def _parse_part(part: str, side_hint: str) -> tuple[str, int]:
     return letters, grade
 
 
-def _letter_dev(nominal: float, letters: str, grade: int) -> tuple[float, float, str, float]:
-    """(upper_dev_um, lower_dev_um, segment_label, it_um) for one letter+grade.
+def _hole_ks_dev(nominal: float, letters: str, grade: int) -> tuple[float, float, str, float, str]:
+    """Hole-side K/M/N/P/R/S: the Δ special rule (grades 3~IT8 for K/M/N,
+    3~IT7 for P/R/S: ES = -ei(same-letter shaft) + Δ, Δ = ITn - ITn-1)
+    above the band the general rule / standard special cases apply:
+    K/N >=IT9: ES=0; M >=IT9: ES=-ei(m); P/R/S >=IT8: ES=-ei (direct).
+    Grades 1~2 are not carried (Δ starts at IT3 in the standard)."""
+    band = _HOLE_DELTA_BAND[letters]
+    base_letter = letters.lower()
+    if base_letter in _SHAFT_POS_MAIN:
+        segs, vals = _MAIN_120, _SHAFT_POS_MAIN[base_letter]
+    else:
+        segs, vals = _FINE_120, _SHAFT_POS[base_letter]
+    seg, _, _ = _segment_of(nominal, segs)
+    seg_lbl = _segment_label(*segs[seg])
+    base = float(vals[seg])
+    it = it_grade_um(nominal, grade)
+    if grade <= 2:
+        raise FitQueryError(
+            "NX_BAD_TOOL_PARAMS",
+            "%s%d: the hole deviation for grades 1~2 is not in the embedded"
+            " table (the Δ special rule starts at grade 3, Δ=ITn-ITn-1;"
+            " grades 3~%d use the special rule) - not guessed, consult"
+            " GB/T 1800.1" % (letters, grade, band))
+    if nominal <= 3:
+        # ≤3mm：K/M/N/P/R/S 的基本偏差与公差等级无关（GB/T 1800.3-1998
+        # 表 5-12 首行直列＝-ei(同名轴)：K 0 / M -2 / N -4 / P -6 /
+        # R -10 / S -14；Δ 表在该段全零，同名配合等价在此段不成立，
+        # "N>IT8 ES=0" 特例也仅限 >3~500mm——一律 -ei 全段正确）。
+        # 区宽仍随等级（EI=ES-ITn）；0.0-base 避免 K 的 -0.0 渲染。
+        return (0.0 - base, 0.0 - base - it, seg_lbl, it,
+                "ES=-%.0fμm（%s 表值，≤3mm 等级无关）" % (base, base_letter))
+    if grade <= band:
+        delta = it - it_grade_um(nominal, grade - 1)
+        es = -base + delta
+        return (es, es - it, seg_lbl, it,
+                "ES=-ei(%s=%+.0fμm)+Δ=IT%d-IT%d=%gμm（特殊规则）"
+                % (base_letter, base, grade, grade - 1, delta))
+    if letters in ("K", "N"):
+        return (0.0, -it, seg_lbl, it,
+                "ES=0（%s>IT%d 特例，标准表直列）" % (letters, band))
+    if letters == "M":
+        return (-base, -base - it, seg_lbl, it,
+                "ES=-ei(m=%+.0fμm)（一般规则）" % base)
+    return (-base, -base - it, seg_lbl, it,
+            "ES=-%.0fμm（%s 表值）" % (base, base_letter))
+
+
+def _letter_dev(nominal: float, letters: str, grade: int) -> tuple[float, float, str, float, str]:
+    """(upper_dev_um, lower_dev_um, segment_label, it_um, fundamental_source)
+    for one letter+grade.
 
     Hole rows: upper=ES, lower=EI. Shaft rows: upper=es, lower=ei."""
     it = it_grade_um(nominal, grade)
@@ -159,40 +236,52 @@ def _letter_dev(nominal: float, letters: str, grade: int) -> tuple[float, float,
         raise FitQueryError("NX_BAD_TOOL_PARAMS", "IT is handled by the IT query path")
     # ---- hole side ----
     if letters == "H":
-        return it, 0.0, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it
+        return (it, 0.0, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it,
+                "EI=0（H 基准）")
     if letters == "JS":
         half = it / 2.0
-        return half, -half, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it
+        return (half, -half, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it,
+                "EI=ES 对称（JS ±IT/2）")
+    if letters in _HOLE_DELTA_BAND:
+        return _hole_ks_dev(nominal, letters, grade)
     if letters[0].isupper():
         raise FitQueryError(
             "NX_BAD_TOOL_PARAMS",
             "hole letter %r is not in the embedded table (hole side covers"
-            " H, JS only - K/M/N/P... hole deviations are grade-banded, not"
-            " guessed); coverage: %s" % (letters, _COVERAGE))
+            " H, JS, K, M, N, P, R, S only); coverage: %s" % (letters, _COVERAGE))
     # ---- shaft side ----
     if letters == "h":
-        return 0.0, -it, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it
+        return (0.0, -it, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it,
+                "es=0（h 基准）")
     if letters == "js":
         half = it / 2.0
-        return half, -half, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it
+        return (half, -half, _segment_label(*_segment_of(nominal, _SEGMENTS_IT)[1:]), it,
+                "es=-ei 对称（js ±IT/2）")
     if letters in _SHAFT_NEG:
         seg, _, _ = _segment_of(nominal, _FINE_120)
         es = float(_SHAFT_NEG[letters][seg])
-        return es, es - it, _segment_label(*_FINE_120[seg]), it
-    if letters in _SHAFT_POS or letters in _SHAFT_TU:
+        return (es, es - it, _segment_label(*_FINE_120[seg]), it,
+                "es=-%.0fμm（%s 表值）" % (abs(es), letters))
+    if letters in _SHAFT_POS_MAIN:
         if letters == "k" and not (4 <= grade <= 7):
             raise FitQueryError(
                 "NX_BAD_TOOL_PARAMS",
                 "k's fundamental deviation is grade-banded (IT4-IT7 group)"
                 " - this table carries k4~k7 only, higher grades are not"
                 " guessed")
+        seg, _, _ = _segment_of(nominal, _MAIN_120)
+        ei = float(_SHAFT_POS_MAIN[letters][seg])
+        return (ei + it, ei, _segment_label(*_MAIN_120[seg]), it,
+                "ei=+%.0fμm（%s 表值，主段落）" % (ei, letters))
+    if letters in _SHAFT_POS or letters in _SHAFT_TU:
         if letters in _SHAFT_POS:
-            vals, fine_segs = _SHAFT_POS, _FINE_POS
+            vals, fine_segs = _SHAFT_POS, _FINE_120
         else:
             vals, fine_segs = _SHAFT_TU, _FINE_TU
         seg, _, _ = _segment_of(nominal, fine_segs)
         ei = float(vals[letters][seg])
-        return ei + it, ei, _segment_label(*fine_segs[seg]), it
+        return (ei + it, ei, _segment_label(*fine_segs[seg]), it,
+                "ei=+%.0fμm（%s 表值）" % (ei, letters))
     raise FitQueryError(
         "NX_BAD_TOOL_PARAMS",
         "shaft letter %r is not in the embedded table; coverage: %s"
@@ -259,19 +348,9 @@ def query_fit(nominal: float, fit: str) -> dict:
         shaft_l, shaft_g = None, None
 
     def _row(letters, grade, role):
-        up_um, lo_um, seg_lbl, it = _letter_dev(nominal, letters, grade)
+        up_um, lo_um, seg_lbl, it, fund = _letter_dev(nominal, letters, grade)
         up_mm, lo_mm = up_um / 1000.0, lo_um / 1000.0
         mx, mn = _limits(nominal, up_um, lo_um)
-        if role == "hole":
-            fund = ("EI=0（H 基准）" if letters == "H"
-                    else "EI=ES 对称（JS ±IT/2）")
-        elif letters in ("h", "js"):
-            fund = ("es=0（h 基准）" if letters == "h"
-                    else "es=-ei 对称（js ±IT/2）")
-        elif letters in _SHAFT_NEG:
-            fund = "es=-%.0fμm（%s 表值）" % (abs(up_um), letters)
-        else:
-            fund = "ei=+%.0fμm（%s 表值）" % (abs(lo_um), letters)
         return {
             "code": "%s%d" % (letters, grade),
             "role": role,

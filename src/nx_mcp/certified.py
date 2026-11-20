@@ -7440,6 +7440,7 @@ def create_certified_server(
         what NX just drew). fit= takes:
           - "H7" / "JS9"   hole side (UPPERCASE; H is the hole-basis zero,
                            JS is symmetric +-IT/2)
+          - "K7" / "N7"    hole K/M/N/P/R/S (shift 53: Δ special rule)
           - "g6" / "k6"    shaft side (lowercase; h is the shaft-basis
                            zero, js symmetric)
           - "H7/g6"        hole-basis PAIR -> rows + pair verdict
@@ -7449,19 +7450,32 @@ def create_certified_server(
 
         Each row carries IT value, upper/lower deviation (μm and mm side by
         side, sign preserved) and the resulting limits of size; the
-        fundamental field names where the base deviation came from. The
-        embedded table is DELIBERATELY narrow - H/JS (hole) and h/js 0-500,
-        c/d/e/f/g 0-120, k/m/n/p/r/s 18-50, t/u 24-50 (mm); anything else
-        raises NX_FIT_NOT_IN_TABLE naming the envelope instead of guessing
+        fundamental field names where the base deviation came from (K~S
+        hole rows name the Δ special rule: ES=-ei+Δ=ITn-ITn-1). The
+        embedded table is DELIBERATELY narrow (v2, shift 53) - hole H/JS
+        0-500 plus K/M/N/P/R/S 0-120 (grades 3-8 K/M/N / 3-7 P/R/S via
+        the Δ special rule ES=-ei+Δ with Δ=ITn-ITn-1 derived from the
+        embedded IT table; K/N >=IT9 ES=0, M >=IT9 =-ei(m), P/R/S >=IT8
+        =-ei, grades 1~2 refused, <=3mm grade-independent =-ei); shaft
+        h/js 0-500, c/d/e/f/g 0-120, k/m/n 0-120 (main segments), p/r/s
+        0-120 (fine segments), t/u 24-50 (mm). Anything else raises
+        NX_FIT_NOT_IN_TABLE naming the envelope instead of guessing
         (wrong fit numbers are worse than no numbers - consult GB/T 1800.1
         for the rest). k is grade-banded: k4~k7 only.
 
         Verification: the H/JS hole side is reconciled live against NX's
         own ISO-table echo (FitCalcEcho; NX12 computes real table
-        deviations for hole-basis codes only), the shaft side is pinned by
-        textbook-value unit tests. The DRAWING is still annotated by NX
-        (nx_create_*_dimension fit_code= / nx_set_dimension_fit) - this
-        tool informs, it does not draw.
+        deviations for hole-side codes only), and shift 53 extended that
+        reconciliation to hole K~S (26/27 codes exact in
+        work/test_fitks_probe_20261121.py; K9 echo=none is the NX border,
+        its ES=0 standard value is pinned by GB/T 1800.3-1998 表 5-12);
+        the shaft side is pinned by textbook-value unit tests. ⚠ shift 53
+        erratum: the shaft n column had been mistyped 10/12 for 18-50
+        (values of the >6~10 / >10~18 segments) - the standard main-segment
+        values are 18-30=+15, 30-50=+17 (n6@25 is +28/+15, was +23/+10).
+        The DRAWING is still annotated by NX (nx_create_*_dimension
+        fit_code= / nx_set_dimension_fit) - this tool informs, it does
+        not draw.
         """
         try:
             result = query_fit(float(nominal), str(fit or ""))
