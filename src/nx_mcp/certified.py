@@ -97,8 +97,12 @@ from nx_mcp.contracts import (
     OpImageRow,
     OpImagesResult,
     ViewCurveListResult,
+    FitLimitRow,
+    FitPairSummary,
+    FitQueryResult,
     WcsFrameResult,
 )
+from nx_mcp.fit_tables import FitQueryError, query_fit
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3017,6 +3021,8 @@ CERTIFIED_TOOL_NAMES = {
     "nx_create_cylindrical_dimension",
     # 视图直线曲线清单（上面 lines= 的寻址空间 + 自动配对拒绝时的调试面）
     "nx_list_view_curves",
+    # 配合公差查询（GB/T 1800.1 内嵌参考表，纯 Python 零 NX 流量）
+    "nx_query_fit_tolerance",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7419,6 +7425,59 @@ def create_certified_server(
             forms=forms,
             rows=[ThreadSpecQueryRow(**r) for r in found["rows"]],
             message=message,
+        )
+
+    @mcp.tool()
+    async def nx_query_fit_tolerance(nominal: float, fit: str) -> FitQueryResult:
+        """Look up GB/T 1800.1 (ISO 286-1) limit deviations for one nominal
+        size (配合公差查询, shift 52 task 2) - the pure-Python sibling of
+        nx_query_thread_callouts. ZERO NX traffic: works without NX running
+        and never touches the bridge.
+
+        The question it answers: "what will Ø25H7/g6 measure, is it a
+        clearance/transition/interference fit, and what are the extremes?"
+        - the numbers a 工艺工程师 needs BEFORE annotating (or to verify
+        what NX just drew). fit= takes:
+          - "H7" / "JS9"   hole side (UPPERCASE; H is the hole-basis zero,
+                           JS is symmetric +-IT/2)
+          - "g6" / "k6"    shaft side (lowercase; h is the shaft-basis
+                           zero, js symmetric)
+          - "H7/g6"        hole-basis PAIR -> rows + pair verdict
+                           (间隙/过渡/过盈 + 极限间隙/过盈)
+          - "IT7"          standard-tolerance-only query (it_um set, rows
+                           empty)
+
+        Each row carries IT value, upper/lower deviation (μm and mm side by
+        side, sign preserved) and the resulting limits of size; the
+        fundamental field names where the base deviation came from. The
+        embedded table is DELIBERATELY narrow - H/JS (hole) and h/js 0-500,
+        c/d/e/f/g 0-120, k/m/n/p/r/s 18-50, t/u 24-50 (mm); anything else
+        raises NX_FIT_NOT_IN_TABLE naming the envelope instead of guessing
+        (wrong fit numbers are worse than no numbers - consult GB/T 1800.1
+        for the rest). k is grade-banded: k4~k7 only.
+
+        Verification: the H/JS hole side is reconciled live against NX's
+        own ISO-table echo (FitCalcEcho; NX12 computes real table
+        deviations for hole-basis codes only), the shaft side is pinned by
+        textbook-value unit tests. The DRAWING is still annotated by NX
+        (nx_create_*_dimension fit_code= / nx_set_dimension_fit) - this
+        tool informs, it does not draw.
+        """
+        try:
+            result = query_fit(float(nominal), str(fit or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return FitQueryResult(
+            query_nominal=result["query_nominal"],
+            query_fit=result["query_fit"],
+            query_kind=result["query_kind"],
+            it_um=result["it_um"],
+            rows=[FitLimitRow(**r) for r in result["rows"]],
+            pair=(FitPairSummary(**result["pair"]) if result["pair"] else None),
+            coverage=result["coverage"],
+            message=result["message"],
         )
 
     @mcp.tool()

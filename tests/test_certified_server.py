@@ -6470,3 +6470,84 @@ async def test_list_view_curves_contract_passthrough():
     assert sc["view_origin"] == [-26.9, 0.0]
     method, params = calls[0]
     assert method == "nx_list_view_curves" and params == {"view_id": "0"}
+
+
+# ---- 配合公差查询 (nx_query_fit_tolerance, shift 52 task 2) -------------
+
+@pytest.mark.asyncio
+async def test_query_fit_tolerance_contract_zero_traffic():
+    # 纯 Python 查表（nx_query_thread_callouts 同款）：桥零调用，
+    # NX 不在运行也可用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_fit_tolerance", {"nominal": 25.0, "fit": "H7/g6"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["query_kind"] == "limits"
+    assert [r["code"] for r in sc["rows"]] == ["H7", "g6"]
+    hole, shaft = sc["rows"]
+    assert hole["role"] == "hole" and hole["upper_um"] == 21
+    assert shaft["role"] == "shaft" and shaft["lower_um"] == -20
+    assert sc["pair"]["kind"] == "clearance"
+    assert sc["pair"]["ymax_um"] == 41 and sc["pair"]["ymin_um"] == 7
+    assert "间隙配合" in sc["message"]
+    assert sc["coverage"]  # 覆盖包络随行
+
+
+@pytest.mark.asyncio
+async def test_query_fit_tolerance_it_only():
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_fit_tolerance", {"nominal": 25.0, "fit": "IT7"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["query_kind"] == "it" and sc["it_um"] == 21.0
+    assert sc["rows"] == [] and sc["pair"] is None
+
+
+@pytest.mark.asyncio
+async def test_query_fit_tolerance_not_in_table_envelope():
+    # 覆盖之外显式 NX_FIT_NOT_IN_TABLE（绝不硬造），消息点名包络与手册
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_fit_tolerance", {"nominal": 200.0, "fit": "g6"})
+
+    assert result.is_error is True
+    assert "NX_FIT_NOT_IN_TABLE" in result.content[0].text
+    assert "GB/T 1800.1" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_fit_tolerance_bad_params_envelope():
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_fit_tolerance", {"nominal": 25.0, "fit": "K6"})
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

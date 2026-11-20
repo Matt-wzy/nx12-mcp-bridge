@@ -1156,6 +1156,76 @@ class ThreadSpecQueryResult(BaseModel):
     message: str = ""
 
 
+class FitLimitRow(BaseModel):
+    """One limit-deviation row of nx_query_fit_tolerance (GB/T 1800.1).
+
+    Hole rows carry upper=ES / lower=EI; shaft rows carry upper=es /
+    lower=ei (sign preserved, μm and mm side by side like the thread
+    query's raw/parsed columns). max/min_limit_mm are the resulting
+    limits of size; fundamental names where the base deviation came
+    from (H/JS/h/js are derived, letters are table values)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = ""
+    role: Literal["hole", "shaft"] = "hole"
+    segment: str = ""
+    it_um: float = 0.0
+    upper_um: float = 0.0
+    lower_um: float = 0.0
+    upper_mm: float = 0.0
+    lower_mm: float = 0.0
+    max_limit_mm: float = 0.0
+    min_limit_mm: float = 0.0
+    fundamental: str = ""
+
+
+class FitPairSummary(BaseModel):
+    """Hole-basis pair verdict of nx_query_fit_tolerance.
+
+    ymin/ymax are the signed extreme values (EI-es / ES-ei, positive =
+    clearance): clearance fits quote them as min/max clearance,
+    interference fits as max/min interference, transition fits as max
+    clearance + max interference - note carries the labelled reading."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["clearance", "transition", "interference"] = "clearance"
+    kind_cn: str = ""
+    ymax_um: float = 0.0
+    ymin_um: float = 0.0
+    ymax_mm: float = 0.0
+    ymin_mm: float = 0.0
+    note: str = ""
+
+
+class FitQueryResult(BaseModel):
+    """Result of nx_query_fit_tolerance: GB/T 1800.1 limit deviations for
+    one nominal size (配合公差查询, shift 52 task 2) - the pure-Python
+    sibling of nx_query_thread_callouts (zero NX traffic, works without
+    NX running).
+
+    fit= takes H7 / g6 / JS9 (single letter+grade, case significant:
+    uppercase = hole, lowercase = shaft), H7/g6 (hole-basis pair -> pair
+    verdict) or IT7 (standard-tolerance-only query -> rows empty, it_um
+    set). The embedded table is DELIBERATELY narrow - anything outside
+    the envelope raises NX_FIT_NOT_IN_TABLE rather than guessing; the
+    drawing itself is still annotated by NX (fit_code= /
+    nx_set_dimension_fit), which remains the authority."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    query_nominal: float = 0.0
+    query_fit: str = ""
+    query_kind: Literal["limits", "it"] = "limits"
+    it_um: float | None = None
+    rows: list[FitLimitRow] = Field(default_factory=list)
+    pair: FitPairSummary | None = None
+    coverage: str = ""
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 
