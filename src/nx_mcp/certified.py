@@ -96,6 +96,7 @@ from nx_mcp.contracts import (
     OpFaceListResult,
     OpImageRow,
     OpImagesResult,
+    ViewCurveListResult,
     WcsFrameResult,
 )
 from nx_mcp.workspace import Workspace, WorkspaceViolation
@@ -3012,6 +3013,10 @@ CERTIFIED_TOOL_NAMES = {
     "nx_list_annotations",
     "nx_create_note",
     "nx_create_diameter_dimension",
+    # 圆柱式直径标注（截面图 GB/ISO 画法：两素线线性间距 + Ø 前缀）
+    "nx_create_cylindrical_dimension",
+    # 视图直线曲线清单（上面 lines= 的寻址空间 + 自动配对拒绝时的调试面）
+    "nx_list_view_curves",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -6968,6 +6973,12 @@ def create_certified_server(
         for cylindrical/circular features. edge_index is the 0-based index from
         nx_list_edges on the given body.
 
+        SECTION VIEWS (剖面图): prefer nx_create_cylindrical_dimension instead -
+        it dimensions the cylinder as a linear distance between the two
+        silhouette lines with a Ø prefix (GB/ISO section style), while this
+        tool draws a leader-style diameter callout. Keep this one for circles
+        seen as circles (drill holes in a face view) and non-section views.
+
         fit_code adds a GB/T 1800 limits-and-fits annotation instead of the
         bilateral tolerance (the shaft/bore fit callout process drawings need):
         "H7" hole-basis, "g6" shaft-basis (lowercase), "H7/g6" pair display.
@@ -6993,6 +7004,105 @@ def create_certified_server(
                     "fit_show": fit_show,
                     "dim_name": dim_name,
                 },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_create_cylindrical_dimension(
+        view_id: str = "",
+        body_id: str = "",
+        face_index: int = 0,
+        pos_x: float = 0.0,
+        pos_y: float = 0.0,
+        upper_tolerance: float = 0.1,
+        lower_tolerance: float = -0.1,
+        fit_code: str = "",
+        fit_show: Literal["symbols", "symbols_tol", "symbols_limits", "tol_only"] = "symbols",
+        dim_name: str = "MCP_CYLINDRICAL",
+        lines: str = "",
+    ) -> DimensionResult:
+        """Create a CYLINDRICAL diameter dimension (圆柱式) - the standard way
+        to dimension a diameter in a SECTION view (two silhouette lines, linear
+        distance, Ø prefix - GB/ISO style).
+
+        face_index is the 0-based index from nx_list_faces of the cylinder's
+        wall (the row whose type is Cylindrical). Pass -1 to dimension EVERY
+        cylindrical face of the body in one call (dims auto-staggered left of
+        the view; nudge with nx_move_annotation afterwards). The loader matches
+        the two silhouette curves itself by a view-wide scale consensus; when
+        matching fails it says so - then run nx_list_view_curves and retry a
+        single face with the explicit curve pair (lines=).
+
+        lines="i1,i2" overrides the automatic match with an explicit pair of
+        0-based indices from nx_list_view_curves (single-face mode only;
+        format and the batch conflict are rejected here before any NX
+        traffic).
+
+        Prefer this over nx_create_diameter_dimension whenever the view is a
+        section (hatched) view of a turned part; keep the diameter dimension
+        for circles seen as circles (drill holes in a face view).
+
+        fit_code adds a GB/T 1800 limits-and-fits annotation instead of the
+        bilateral tolerance: "H7" hole-basis, "g6" shaft-basis (lowercase),
+        "H7/g6" pair display; NX computes the deviations from its ISO tables
+        and echoes them in the response (verify against that, not
+        upper_tolerance). fit_show picks the display style, same as the
+        diameter dimension.
+        """
+        lines_v = str(lines or "").strip()
+        if lines_v:
+            if not re.match(r"^\d+,\d+$", lines_v):
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    'lines= must be "i1,i2" - two 0-based indices from'
+                    " nx_list_view_curves, got %r" % lines,
+                )
+                raise MCPToolError(
+                    json.dumps(err.as_dict(), ensure_ascii=False)) from err
+            if face_index == -1:
+                err = NXToolError(
+                    "NX_BAD_TOOL_PARAMS",
+                    "lines= override works in single-face mode only -"
+                    " pass a concrete face_index, not -1 (batch picks its"
+                    " own pairs by consensus)",
+                )
+                raise MCPToolError(
+                    json.dumps(err.as_dict(), ensure_ascii=False)) from err
+        return DimensionResult(
+            **await call(
+                "nx_create_cylindrical_dimension",
+                {
+                    "view_id": view_id,
+                    "body_id": body_id,
+                    "face_index": face_index,
+                    "pos_x": pos_x,
+                    "pos_y": pos_y,
+                    "upper_tolerance": upper_tolerance,
+                    "lower_tolerance": lower_tolerance,
+                    "fit_code": fit_code,
+                    "fit_show": fit_show,
+                    "dim_name": dim_name,
+                    "lines": lines_v,
+                },
+            )
+        )
+
+    @mcp.tool()
+    async def nx_list_view_curves(view_id: str = "") -> ViewCurveListResult:
+        """List the STRAIGHT curves visible in a drafting view (视图直线曲线
+        清单) - silhouettes, section edges, center lines - with sheet-space
+        endpoints (mm) and 0-based indices.
+
+        The addressing space behind nx_create_cylindrical_dimension
+        lines=<i1>,<i2>: when that tool's automatic silhouette matching
+        rejects, its error names this tool - list the view here, pick two
+        rows that span the cylinder (kind SilhouetteCurve first), and retry
+        a single face with the explicit pair. Read-only diagnostics, no
+        annotation is created.
+        """
+        return ViewCurveListResult(
+            **await call(
+                "nx_list_view_curves", {"view_id": str(view_id or "")}
             )
         )
 

@@ -768,7 +768,7 @@ class OperationResult(BaseModel):
 
 
 class DimensionResult(BaseModel):
-    """Created-dimension echo (nx_create_dimension / nx_create_diameter_dimension).
+    """Created-dimension echo (nx_create_dimension / nx_create_diameter_dimension / nx_create_cylindrical_dimension).
 
     The loader answers OkJson("dimension", jid, ...); the jid is the dimension's
     JournalIdentifier (session-scoped, same convention as other object ids) and
@@ -1650,6 +1650,43 @@ class OpFaceListResult(BaseModel):
     unregistered: int = 0
     op_values: list[str] = Field(default_factory=list)
     rows: list[OpFaceInfo] = Field(default_factory=list)
+    message: str = ""
+
+
+class ViewCurveRow(BaseModel):
+    """One straight curve of a drafting view (nx_list_view_curves row).
+
+    Sheet-space endpoints (x1,y1)->(x2,y2) in mm; index is the 0-based
+    addressing space of nx_create_cylindrical_dimension lines=<i1>,<i2>.
+    kind mirrors the NX DraftingCurve type (SilhouetteCurve / SectionCurve /
+    CenterLine / ...), so silhouette pairs can be told from section edges."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: int = 0
+    x1: float = 0.0
+    y1: float = 0.0
+    x2: float = 0.0
+    y2: float = 0.0
+    length: float = 0.0
+    kind: str = ""
+
+
+class ViewCurveListResult(BaseModel):
+    """Result of nx_list_view_curves: the straight curves visible in one
+    drafting view (shift 52 companion of nx_create_cylindrical_dimension).
+
+    Debugging surface for the cylindrical dimension's automatic silhouette
+    matching: when the loader rejects the consensus it names this tool - feed
+    two row indices back through lines=<i1>,<i2> (single-face mode)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    view_id: str = ""
+    count: int = 0
+    lines: list[ViewCurveRow] = Field(default_factory=list)
+    view_origin: list[float] = Field(default_factory=list)
     message: str = ""
 
 

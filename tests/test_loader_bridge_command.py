@@ -3036,3 +3036,76 @@ def test_adapt_asm_stock_rows():
     assert r1["body_count"] == 0 and r1["bodies"] == []
     assert r1["attrs"] == {}
     assert resp["message"] == "planning feed: 2 distinct prototype part(s)"
+
+
+# ---- 圆柱式直径标注 + 视图直线曲线清单 (shift 52) -----------------------
+
+def test_cylindrical_dimension_wire_baseline():
+    cmd = _command(
+        "nx_create_cylindrical_dimension",
+        {"view_id": "0", "body_id": "1", "face_index": -1,
+         "pos_x": 30.0, "pos_y": 20.0},
+    )
+    assert cmd == (
+        "nx_create_cylindrical_dimension 0 1 -1 30 20 0.1 -0.1 MCP_CYLINDRICAL"
+    )
+
+
+def test_cylindrical_dimension_wire_lines_override():
+    # lines= 手动素线对（nx_list_view_curves 下标）透传；无 fit 时直接
+    # 跟在 name 之后，C# 按前缀扫描选项 token，位置无关。
+    cmd = _command(
+        "nx_create_cylindrical_dimension",
+        {"view_id": "0", "body_id": "1", "face_index": 2,
+         "pos_x": 30.0, "pos_y": 20.0, "lines": "2,7"},
+    )
+    assert cmd.endswith(" MCP_CYLINDRICAL lines=2,7")
+
+
+def test_cylindrical_dimension_wire_lines_after_fit():
+    cmd = _command(
+        "nx_create_cylindrical_dimension",
+        {"view_id": "0", "body_id": "1", "face_index": 2,
+         "pos_x": 30.0, "pos_y": 20.0, "fit_code": "H7", "lines": "2,7"},
+    )
+    assert cmd.endswith(" fit=H7 lines=2,7")
+
+
+def test_list_view_curves_wire():
+    assert (
+        _command("nx_list_view_curves", {"view_id": "3"})
+        == "nx_list_view_curves 3"
+    )
+
+
+def test_adapt_list_view_curves_maps_rows():
+    from nx_mcp.loader_bridge import _adapt
+
+    adapted = _adapt(
+        "nx_list_view_curves",
+        {"view_id": "0"},
+        {
+            "ok": True,
+            "view": "VIEW_4",
+            "count": 2,
+            "lines": [
+                {"i": 0, "x1": 10.0, "y1": -15.0, "x2": 70.0, "y2": -15.0,
+                 "len": 60.0, "kind": "SilhouetteCurve"},
+                {"i": 1, "x1": 10.0, "y1": 15.0, "x2": 70.0, "y2": 15.0,
+                 "len": 60.0, "kind": "SilhouetteCurve"},
+            ],
+            "view_origin": [-26.9, 0.0],
+            # loader 裸 JSON 里的排障诊断直方图——不该漏进契约
+            "_uf_independent": 43,
+            "DraftingCurve": 43,
+        },
+    )
+    assert adapted["status"] == "success"
+    assert adapted["view_id"] == "VIEW_4"
+    assert adapted["count"] == 2
+    assert adapted["lines"][0]["index"] == 0
+    assert adapted["lines"][0]["x1"] == 10.0 and adapted["lines"][0]["y1"] == -15.0
+    assert adapted["lines"][0]["length"] == 60.0
+    assert adapted["lines"][0]["kind"] == "SilhouetteCurve"
+    assert adapted["view_origin"] == [-26.9, 0.0]
+    assert "_uf_independent" not in adapted and "DraftingCurve" not in adapted

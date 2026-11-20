@@ -6367,3 +6367,106 @@ async def test_export_assembly_stock_list_no_body_part_kept(tmp_path: Path):
     assert "ghost46.prt" in text
     assert "未取到实体" in text
     assert "1 part(s) had no solid body" in result.structured_content["message"]
+
+
+# ---- 圆柱式直径标注 + 视图直线曲线清单 (shift 52) -----------------------
+
+@pytest.mark.asyncio
+async def test_cylindrical_dimension_lines_passthrough():
+    bridge = RecordingBridge(
+        {"status": "success", "message": "created 1 cylindrical dim(s)",
+         "dimension": "DIM9"})
+    server = create_server(bridge)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_cylindrical_dimension",
+            {"view_id": "0", "body_id": "1", "face_index": 2,
+             "pos_x": 30.0, "pos_y": 20.0, "lines": "2,7"},
+        )
+
+    assert result.is_error is False
+    method, params = bridge.calls[0]
+    assert method == "nx_create_cylindrical_dimension"
+    assert params["lines"] == "2,7"
+    assert params["face_index"] == 2
+
+
+@pytest.mark.asyncio
+async def test_cylindrical_dimension_lines_bad_format_zero_traffic():
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_cylindrical_dimension",
+            {"view_id": "0", "body_id": "1", "face_index": 2,
+             "pos_x": 0.0, "pos_y": 0.0, "lines": "2;7"},
+        )
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "nx_list_view_curves" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_cylindrical_dimension_lines_with_batch_face_rejected_zero_traffic():
+    # lines= 是自动共识配对的逐面出路：face_index=-1（批量）自己挑对，
+    # 两者同给没有定义——参数闸在触碰 NX 之前拒绝。
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_create_cylindrical_dimension",
+            {"view_id": "0", "body_id": "1", "face_index": -1,
+             "pos_x": 0.0, "pos_y": 0.0, "lines": "2,7"},
+        )
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "single-face" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_list_view_curves_contract_passthrough():
+    calls: list[tuple[str, dict]] = []
+
+    class Bridge:
+        async def call(self, method: str, params: dict):
+            calls.append((method, params))
+            return {
+                "status": "success",
+                "view_id": "VIEW_4",
+                "count": 2,
+                "lines": [
+                    {"index": 0, "x1": 10.0, "y1": -15.0, "x2": 70.0,
+                     "y2": -15.0, "length": 60.0, "kind": "SilhouetteCurve"},
+                    {"index": 1, "x1": 10.0, "y1": 15.0, "x2": 70.0,
+                     "y2": 15.0, "length": 60.0, "kind": "SectionCurve"},
+                ],
+                "view_origin": [-26.9, 0.0],
+                "message": "2 straight curve(s) in view",
+            }
+
+    server = create_server(Bridge(), Workspace(Path(".")))
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_list_view_curves", {"view_id": "0"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["count"] == 2 and sc["view_id"] == "VIEW_4"
+    assert sc["lines"][0]["index"] == 0
+    assert sc["lines"][0]["kind"] == "SilhouetteCurve"
+    assert sc["lines"][1]["kind"] == "SectionCurve"
+    assert sc["view_origin"] == [-26.9, 0.0]
+    method, params = calls[0]
+    assert method == "nx_list_view_curves" and params == {"view_id": "0"}

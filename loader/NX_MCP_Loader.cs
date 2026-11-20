@@ -593,6 +593,10 @@ public static class NX_MCP_Loader
                 return CreateNote(parts);
             case "nx_create_diameter_dimension":
                 return CreateDiameterDimension(parts);
+            case "nx_create_cylindrical_dimension":
+                return CreateCylindricalDim(parts);
+            case "nx_list_view_curves":
+                return ListViewCurves(parts);
             case "nx_create_radius_dimension":
                 return CreateRadiusDimension(parts);
             case "nx_delete_annotation":
@@ -2368,6 +2372,645 @@ public static class NX_MCP_Loader
         catch (Exception e)
         {
             return ErrJson("create_diameter_dimension failed: " + e.Message);
+        }
+    }
+
+    // Straight curves visible in a drafting view. The section/silhouette
+    // geometry of a drafting view comes back as NXOpen.Drawings.DraftingCurve
+    // objects (NOT NXOpen.Line - caught live 2026-11-20: the NXOpen
+    // DraftingView.AskVisibleObjects() returned 43 DraftingCurve + 1 Body and
+    // zero Lines for a shaft section view). UF VIEW_ask_visible_objects is the
+    // enumeration route; geometry endpoints are derived by evaluating the
+    // curve via UF MODL_ask_curve_props at its parameter extremes (the param
+    // scale is corrected with the arc-length echo so it works whether or not
+    // the parameter is normalized).
+    private struct ViewCurveSpec
+    {
+        public DraftingCurve Obj;
+        public Point3d P0, P1;
+        public double Len;
+        public string Kind;
+    }
+
+    private static bool TryCurveSpec(DraftingCurve dc, out ViewCurveSpec s)
+    {
+        s = new ViewCurveSpec();
+        s.Obj = dc;
+        try
+        {
+            string kind = "";
+            try { kind = dc.GetDraftingCurveInfo().CurveType.ToString(); } catch { }
+            s.Kind = kind;
+            double L = dc.GetLength();
+            if (L < 1e-9) return false;
+
+            NXOpen.UF.UFSession uf = NXOpen.UF.UFSession.GetUFSession();
+            double[] pt = new double[3], tan = new double[3], nor = new double[3], bis = new double[3];
+            double alen = 0.0, curv = 0.0;
+
+            uf.Modl.AskCurveProps(dc.Tag, 1.0, pt, tan, nor, bis, out alen, out curv);
+            double s1 = Math.Abs(alen);
+            double k = (s1 > 1e-9) ? L / s1 : 1.0; // param ∝ arc length correction
+
+            double[] p0 = new double[3], p1 = new double[3], pm = new double[3];
+            uf.Modl.AskCurveProps(dc.Tag, 0.0, pt, tan, nor, bis, out alen, out curv);
+            p0[0] = pt[0]; p0[1] = pt[1]; p0[2] = pt[2];
+            uf.Modl.AskCurveProps(dc.Tag, 1.0 * k, pt, tan, nor, bis, out alen, out curv);
+            p1[0] = pt[0]; p1[1] = pt[1]; p1[2] = pt[2];
+            uf.Modl.AskCurveProps(dc.Tag, 0.5 * k, pt, tan, nor, bis, out alen, out curv);
+            pm[0] = pt[0]; pm[1] = pt[1]; pm[2] = pt[2];
+
+            // straight only: param midpoint must sit on the chord midpoint
+            double dev = Math.Sqrt(Math.Pow(pm[0] - (p0[0] + p1[0]) / 2.0, 2)
+                                 + Math.Pow(pm[1] - (p0[1] + p1[1]) / 2.0, 2)
+                                 + Math.Pow(pm[2] - (p0[2] + p1[2]) / 2.0, 2));
+            if (dev > 1e-3 * L) return false;
+
+            s.P0 = new Point3d(p0[0], p0[1], p0[2]);
+            s.P1 = new Point3d(p1[0], p1[1], p1[2]);
+            s.Len = L;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static void AddViewCurve(Tag t, List<ViewCurveSpec> res, HashSet<string> seen)
+    {
+        try
+        {
+            DraftingCurve dc = NXOpen.Utilities.NXObjectManager.Get(t) as DraftingCurve;
+            if (dc == null || !seen.Add(t.ToString())) return;
+            ViewCurveSpec s;
+            if (!TryCurveSpec(dc, out s)) return;
+            res.Add(s);
+        }
+        catch { }
+    }
+
+    private static List<ViewCurveSpec> ViewCurvesOf(DraftingView view)
+    {
+        List<ViewCurveSpec> res = new List<ViewCurveSpec>();
+        HashSet<string> seen = new HashSet<string>();
+        try
+        {
+            NXOpen.UF.UFSession ufv = NXOpen.UF.UFSession.GetUFSession();
+            int nInd = 0, nDep = 0;
+            Tag[] ind = null, dep = null;
+            ufv.View.AskVisibleObjects(view.Tag, out nInd, out ind, out nDep, out dep);
+            if (ind != null) foreach (Tag t in ind) AddViewCurve(t, res, seen);
+            if (dep != null) foreach (Tag t in dep) AddViewCurve(t, res, seen);
+        }
+        catch (Exception e) { Log("viewcurves UF warn: " + e.Message); }
+        if (res.Count == 0)
+        {
+            try
+            {
+                foreach (DisplayableObject dob in view.AskVisibleObjects())
+                {
+                    DraftingCurve dc = dob as DraftingCurve;
+                    if (dc == null || !seen.Add(dc.Tag.ToString())) continue;
+                    ViewCurveSpec s;
+                    if (!TryCurveSpec(dc, out s)) continue;
+                    res.Add(s);
+                }
+            }
+            catch (Exception e) { Log("viewcurves NXOpen warn: " + e.Message); }
+        }
+        return res;
+    }
+
+    // nx_create_cylindrical_dimension <view_id> <body_id> <face_index|-1=all> <pos_x> <pos_y> [upper=0.1] [lower=-0.1] [name]
+    //   + option tokens: fit=<code> [fitshow=...]   (same semantics as nx_create_diameter_dimension)
+    //                    lines=<i1>,<i2>            explicit view-curve pair (nx_list_view_curves indices),
+    //                                               single-face mode only - overrides automatic matching
+    // Cylindrical (圆柱式) diameter dimension - the SECTION-view form: a linear
+    // distance between the TWO silhouette lines with a Ø prefix (GB/ISO style,
+    // 图二), not a leader-style diameter callout.
+    // CREATION RECIPE - journal-verified 2026-11-20 (user-recorded C# journal,
+    // Desktop/test.cs): NX records the RAPID builder, not the legacy factory -
+    //   Dimensions.CreateRapidDimensionBuilder(null)
+    //   builder.Measurement.Method = MeasurementMethod.Cylindrical
+    //   builder.FirstAssociativity.SetValue(draftingCurve, baseView, pointOnCurve)
+    //   builder.SecondAssociativity.SetValue(draftingCurve, baseView, pointOnCurve)
+    //   builder.Origin.SetAssociativeOrigin(Drag) + Origin.SetValue(null,null,sheetPt)
+    //   builder.Commit()
+    // The legacy Dimensions.CreateCylindricalDimension(DimensionData, Point3d)
+    // route either crashes NX ("内存访问违例", single face association) or
+    // measures garbage (value=7.937 on any face, live 2026-11-20) - do not use.
+    // Curve objects: NXOpen.Drawings.DraftingCurve (section/silhouette curves of
+    // the view; enumerated via UF VIEW_ask_visible_objects, see ViewCurvesOf).
+    // PAIR MATCHING: the AI passes face_index; the loader derives radius R and
+    // axis length L from the face's boundary circles (UF ask_arc_data) and
+    // matches the parallel equal-length view-curve pair whose perpendicular
+    // separation implies the view scale s = sep/(2R). The TRUE scale is shared
+    // by every cylinder of the shaft, so the matcher runs over ALL cylindrical
+    // faces and the consensus scale (supported by the most distinct faces) wins
+    // - orientation-free and truncation-tolerant (the Ø100 silhouette measures
+    // 18.7 against a 20 mm axis because the R5 slot cuts into it).
+    // face_index=-1 creates one dim per cylindrical face in one call (batch,
+    // auto-staggered left of the view; the AI can nx_move_annotation after).
+    private static string CreateCylindricalDim(string[] parts)
+    {
+        if (parts.Length < 6)
+            return ErrJson("usage: nx_create_cylindrical_dimension <view_id> <body_id> <face_index|-1=all> <pos_x> <pos_y> [upper=0.1] [lower=-0.1] [name] [fit=...] [fitshow=...] [lines=<i1>,<i2>]");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewAnySheet(parts[1].Trim(), out sheet);
+            try { sheet.Open(); } catch { }
+
+            Body body = ResolveBody(parts[2].Trim());
+            Face[] faces = body.GetFaces();
+            int fi = int.Parse(parts[3], CultureInfo.InvariantCulture);
+            bool batch = (fi == -1);
+            if (!batch && (fi < 0 || fi >= faces.Length))
+                return ErrJson("face_index out of range: " + fi + " (have " + faces.Length + "; -1 = every cylindrical face)");
+
+            double posx = D(parts[4]);
+            double posy = D(parts[5]);
+            double upper = PlainArg(parts, 6).Length > 0 ? D(PlainArg(parts, 6)) : 0.1;
+            double lower = PlainArg(parts, 7).Length > 0 ? D(PlainArg(parts, 7)) : -0.1;
+            string dimName = PlainArg(parts, 8).Length > 0 ? PlainArg(parts, 8).Trim() : "MCP_CYLINDRICAL";
+
+            // Option tokens after the positionals: fit=<code> [fitshow=...] [lines=i1,i2]
+            FitToleranceOpts fit = new FitToleranceOpts();
+            string linesTok = "";
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string t = parts[i];
+                if (t.StartsWith("fit=", StringComparison.OrdinalIgnoreCase)) fit.Code = t.Substring(4).Trim();
+                else if (t.StartsWith("fitshow=", StringComparison.OrdinalIgnoreCase)) fit.Show = t.Substring(8).Trim();
+                else if (t.StartsWith("lines=", StringComparison.OrdinalIgnoreCase)) linesTok = t.Substring(6).Trim();
+            }
+            string fitErr = ValidateFitOpts(fit);
+            if (fitErr != null) return ErrJson("fit parse: " + fitErr);
+
+            // The view's straight curves (silhouettes, section edges) - the
+            // objects interactive cylindrical dims associate to.
+            List<ViewCurveSpec> vcurves = ViewCurvesOf(view);
+            if (vcurves.Count < 2)
+                return ErrJson("view has " + vcurves.Count + " straight curves; need 2 for a cylindrical dim");
+
+            // ---- candidate silhouette pairs for EVERY cylindrical face ----
+            // (the consensus scale needs votes from all of them, not only the
+            // requested one)
+            // axis symmetry reference: turned parts are symmetric about the
+            // view's Y center, and a cylinder's silhouette pair sits on
+            // OPPOSITE sides of it - same-side line pairs (e.g. two section
+            // edges stacked above the axis) are not silhouette pairs
+            double cMinY = double.MaxValue, cMaxY = double.MinValue;
+            foreach (ViewCurveSpec sp in vcurves)
+            {
+                cMinY = Math.Min(cMinY, Math.Min(sp.P0.Y, sp.P1.Y));
+                cMaxY = Math.Max(cMaxY, Math.Max(sp.P0.Y, sp.P1.Y));
+            }
+            double axisY = (cMinY + cMaxY) / 2.0;
+            List<int> cylFaces = new List<int>();
+            Dictionary<int, List<int[]>> cand = new Dictionary<int, List<int[]>>();
+            Dictionary<int, List<double>> candS = new Dictionary<int, List<double>>();
+            for (int f = 0; f < faces.Length; f++)
+            {
+                string ft = ""; try { ft = faces[f].SolidFaceType.ToString(); } catch { }
+                if (ft != "Cylindrical" && ft != "Cylinder") continue;
+                double rr, aa;
+                if (!FaceRadiusAxis(faces[f], out rr, out aa)) continue;
+                List<int[]> pc = new List<int[]>();
+                List<double> ps = new List<double>();
+                CollectSilhouettePairs(vcurves, rr, aa, axisY, pc, ps);
+                cylFaces.Add(f);
+                cand[f] = pc;
+                candS[f] = ps;
+            }
+            if (!batch && !cylFaces.Contains(fi))
+                return ErrJson("face " + fi + " is not a usable cylinder (no cylindrical type or no circular boundaries)"
+                    + " - cylindrical nx_list_faces indices: " + string.Join(",", cylFaces));
+            if (cylFaces.Count == 0)
+                return ErrJson("body has no cylindrical faces");
+
+            // ---- pick the pair per target face ----
+            Dictionary<int, int[]> chosen = new Dictionary<int, int[]>();
+            double consensusScale = -1.0;
+            if (linesTok.Length > 0)
+            {
+                if (batch)
+                    return ErrJson("lines= override works in single-face mode only");
+                string[] ls = linesTok.Split(',');
+                int li1, li2;
+                if (ls.Length != 2 || !int.TryParse(ls[0].Trim(), out li1) || !int.TryParse(ls[1].Trim(), out li2)
+                    || li1 < 0 || li1 >= vcurves.Count || li2 < 0 || li2 >= vcurves.Count)
+                    return ErrJson("lines= parse: need two 0-based indices < " + vcurves.Count + ", got '" + linesTok + "'");
+                chosen[fi] = new int[] { li1, li2 };
+            }
+            else
+            {
+                // consensus view scale: the scale value supported by candidate
+                // pairs of the most DISTINCT faces (1% relative bucket)
+                double bestS = -1.0;
+                int bestScore = -1;
+                foreach (int f in cylFaces)
+                    for (int c = 0; c < candS[f].Count; c++)
+                    {
+                        double s0 = candS[f][c];
+                        HashSet<int> voters = new HashSet<int>();
+                        foreach (int g in cylFaces)
+                            for (int d = 0; d < candS[g].Count; d++)
+                                if (Math.Abs(candS[g][d] - s0) <= 0.01 * s0) voters.Add(g);
+                        if (voters.Count > bestScore) { bestScore = voters.Count; bestS = s0; }
+                    }
+                if (bestS <= 0)
+                    return ErrJson("no candidate silhouette pairs in this view - pass lines=<i1>,<i2> from nx_list_view_curves");
+                string amb = "";
+                foreach (int f in cylFaces)
+                {
+                    List<int> at = new List<int>();
+                    for (int c = 0; c < candS[f].Count; c++)
+                        if (Math.Abs(candS[f][c] - bestS) <= 0.01 * bestS) at.Add(c);
+                    if (at.Count >= 1)
+                    {
+                        // a same-scale mixed pair (silhouette + section edge)
+                        // measures the SAME diameter, so any pick is benign;
+                        // prefer the silhouette+silhouette pair for style
+                        int pick = at[0];
+                        foreach (int c in at)
+                            if (vcurves[cand[f][c][0]].Kind == "SilhouetteCurve"
+                                && vcurves[cand[f][c][1]].Kind == "SilhouetteCurve") { pick = c; break; }
+                        chosen[f] = cand[f][pick];
+                    }
+                }
+                if (!batch && !chosen.ContainsKey(fi))
+                    return ErrJson("no unique silhouette pair for face " + fi + " at consensus scale " + F(bestS)
+                        + (amb.Length > 0 ? " (ambiguous: " + amb.Trim() + ")" : "")
+                        + " - pass lines=<i1>,<i2> from nx_list_view_curves to override");
+                consensusScale = bestS;
+            }
+
+            // ---- create (RapidDimensionBuilder recipe, see header) ----
+            List<string> echoes = new List<string>();
+            List<string> jids = new List<string>();
+            // batch placement: stagger left of the drawn geometry. Curve coords
+            // are VIEW-LOCAL and DraftingView.Origin is NOT the sheet anchor
+            // (live: it read (-26.9,0) for a centered view). Calibration:
+            //   scale  = the CONSENSUS scale (local mm per model mm - already
+            //            proven by every measured diameter)
+            //   offset = the view BORDER rectangle center (sheet coords,
+            //            UF_DRAW_ask_view_borders) aligned with the local
+            //            bbox center - verified live: local x=0 mapped to
+            //            sheet 176.4 and the Ø20 face sits at exactly that
+            //            sheet x in the exported PDF. The border is wider
+            //            than the geometry, so border EDGES are unusable;
+            //            the center still tracks the view placement.
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minY = double.MaxValue, maxY = double.MinValue;
+            foreach (ViewCurveSpec sp in vcurves)
+            {
+                minX = Math.Min(minX, Math.Min(sp.P0.X, sp.P1.X));
+                maxX = Math.Max(maxX, Math.Max(sp.P0.X, sp.P1.X));
+                minY = Math.Min(minY, Math.Min(sp.P0.Y, sp.P1.Y));
+                maxY = Math.Max(maxY, Math.Max(sp.P0.Y, sp.P1.Y));
+            }
+            double calScale = 1.0, calX0 = 0.0, calY0 = 0.0;
+            bool calibrated = false;
+            try
+            {
+                double[] brd = new double[4];
+                NXOpen.UF.UFSession.GetUFSession().Draw.AskViewBorders(view.Tag, brd);
+                if (brd[2] > brd[0] && brd[3] > brd[1] && maxX > minX && maxY > minY)
+                {
+                    double bcx = (brd[0] + brd[2]) / 2.0;
+                    double bcy = (brd[1] + brd[3]) / 2.0;
+                    double lcx = (minX + maxX) / 2.0;
+                    double lcy = (minY + maxY) / 2.0;
+                    // sheet = borderCenter + (local - localCenter) * scale
+                    calScale = 1.0; // replaced below with the consensus scale
+                    calX0 = bcx - lcx; // sheet = calX0 + local * calScale
+                    calY0 = bcy - lcy;
+                    calibrated = true;
+                }
+            }
+            catch (Exception ec) { Log("cyl border calib warn: " + ec.Message); }
+            if (calibrated && consensusScale > 0) calScale = consensusScale;
+            int k = 0;
+            // create for the TARGET faces only - candidates/consensus run over
+            // all cylindrical faces, but single mode must not touch others
+            // (live bug 2026-11-21: a single-face call created every face's dim)
+            List<int> targets = batch ? cylFaces : new List<int> { fi };
+            foreach (int f in targets)
+            {
+                if (!chosen.ContainsKey(f)) continue;
+                ViewCurveSpec sp1 = vcurves[chosen[f][0]];
+                ViewCurveSpec sp2 = vcurves[chosen[f][1]];
+                double ox = posx, oy = posy;
+                if (batch)
+                {
+                    if (calibrated)
+                    {
+                        // stagger just left of the GEOMETRY bounding box - the
+                        // view border rectangle is much wider than the drawn
+                        // geometry, which pushed the dims ~110 mm away with
+                        // page-long extension lines (live 2026-11-21)
+                        oy = calY0 + ((CylCurveMidY(sp1) + CylCurveMidY(sp2)) / 2.0) * calScale;
+                        ox = calX0 + minX * calScale - 12.0 - 28.0 * k;
+                    }
+                    else { ox = posx; oy = posy; }
+                    k++;
+                }
+
+                NXOpen.Annotations.Dimension dim = CommitCylDim(view, sp1, sp2, ox, oy);
+                string nm = batch ? (dimName + "_f" + f) : dimName;
+                try { dim.SetName(nm); } catch { }
+
+                // Same precision handling as the diameter dim: 2-decimal NOMINAL
+                // so mid-tolerance values (99.96, 80.05) are not rounded.
+                try
+                {
+                    dim.NominalDecimalPlaces = 2;
+                    dim.MetricNominalDecimalPlaces = 2;
+                }
+                catch (Exception ep) { Log("precision warn: " + ep.Message); }
+
+                string fitTxt = "";
+                if (fit.AnySet)
+                {
+                    string diag = ApplyFitTolerance(dim, fit);
+                    if (diag.StartsWith("fit parse:")) return ErrJson(diag);
+                    if (diag.Length > 0) Log("cylindrical fit warn: " + diag);
+                    fitTxt = FitEcho(dim);
+                }
+                else
+                {
+                    try
+                    {
+                        NXOpen.Annotations.ILinearTolerance ltObj = (NXOpen.Annotations.ILinearTolerance)dim;
+                        NXOpen.Annotations.LinearTolerance lt = ltObj.GetTolerance();
+                        lt.ToleranceType = NXOpen.Annotations.ToleranceType.BilateralTwoLines;
+                        lt.SetUpperToleranceMm(new NXOpen.Annotations.Value(upper, null, 0));
+                        lt.SetLowerToleranceMm(new NXOpen.Annotations.Value(lower, null, 0));
+                        ltObj.SetTolerance(lt);
+                    }
+                    catch (Exception et) { Log("cylindrical tolerance warn: " + et.Message); }
+
+                    // Tolerance decimals must be set AFTER the bilateral tolerance
+                    // is applied, otherwise the assignment resets them to 0.
+                    try
+                    {
+                        dim.ToleranceDecimalPlaces = 1;
+                        dim.MetricToleranceDecimalPlaces = 1;
+                    }
+                    catch (Exception ep) { Log("tol precision warn: " + ep.Message); }
+                }
+
+                try { ForceUpdateSheet(sheet); } catch { }
+
+                string jid = ""; try { jid = dim.JournalIdentifier; } catch { }
+                double computed = 0.0; try { computed = dim.ComputedSize; } catch { }
+                jids.Add(jid);
+                string line = "f" + f + " name=" + nm + " value=" + F(computed);
+                if (fitTxt.Length > 0) line += " " + fitTxt + FitCalcEcho(dim, fit.Code, upper, lower);
+                else line += " tol=+" + F(upper) + "/" + F(lower);
+                echoes.Add(line);
+            }
+            if (jids.Count == 0)
+                return ErrJson("nothing created: no face got a unique consensus-scale pair"
+                    + " - pass lines=<i1>,<i2> per face (single mode) or check the view");
+            string calInfo = "";
+            try
+            {
+                double[] brdX = new double[4];
+                NXOpen.UF.UFSession.GetUFSession().Draw.AskViewBorders(view.Tag, brdX);
+                calInfo = " brd=[" + F(brdX[0]) + "," + F(brdX[1]) + "," + F(brdX[2]) + "," + F(brdX[3]) + "]"
+                    + " local=[" + F(minX) + "," + F(minY) + "," + F(maxX) + "," + F(maxY) + "]"
+                    + " cal(s=" + F(calScale) + ",x0=" + F(calX0) + ",y0=" + F(calY0) + ",ok=" + calibrated + ")";
+            }
+            catch { }
+            return OkJson("dimension", string.Join(",", jids), "created " + jids.Count
+                + " cylindrical dim(s): " + string.Join(" | ", echoes) + calInfo);
+        }
+        catch (Exception e)
+        {
+            return ErrJson("create_cylindrical_dimension failed: " + e.Message);
+        }
+    }
+
+    // radius + axis length of a cylindrical face from its circular boundaries
+    // (an Edge cannot cast to NXOpen.Arc - CS0039, caught live 2026-11-20 - so
+    // UF ask_arc_data does the work; slot/seam edges are skipped)
+    private static bool FaceRadiusAxis(Face face, out double radius, out double axisLen)
+    {
+        radius = -1.0; axisLen = 0.0;
+        double c1x = 0, c1y = 0, c1z = 0;
+        bool hasC1 = false;
+        try
+        {
+            NXOpen.UF.UFSession ufs = NXOpen.UF.UFSession.GetUFSession();
+            foreach (Edge fe in face.GetEdges())
+            {
+                try
+                {
+                    NXOpen.UF.UFCurve.Arc ad;
+                    ufs.Curve.AskArcData(fe.Tag, out ad);
+                    if (radius < 0) radius = ad.radius;
+                    if (!hasC1)
+                    {
+                        c1x = ad.arc_center[0]; c1y = ad.arc_center[1]; c1z = ad.arc_center[2];
+                        hasC1 = true;
+                    }
+                    else
+                    {
+                        double dd = Math.Sqrt(Math.Pow(ad.arc_center[0] - c1x, 2)
+                                            + Math.Pow(ad.arc_center[1] - c1y, 2)
+                                            + Math.Pow(ad.arc_center[2] - c1z, 2));
+                        if (dd > axisLen) axisLen = dd;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return (radius > 0 && axisLen > 0 && hasC1);
+    }
+
+    // parallel + equal-length view-curve pairs whose separation implies a
+    // plausible view scale; the silhouette-length ceiling (silhouettes can
+    // only be SHORTER than the section, e.g. cut by slots) kills absurd scales
+    private static void CollectSilhouettePairs(List<ViewCurveSpec> vcurves,
+        double radius, double axisLen, double axisY, List<int[]> pairs, List<double> scales)
+    {
+        for (int i = 0; i < vcurves.Count; i++)
+            for (int j = i + 1; j < vcurves.Count; j++)
+            {
+                Point3d qa1 = vcurves[i].P0, qa2 = vcurves[i].P1;
+                Point3d qb1 = vcurves[j].P0, qb2 = vcurves[j].P1;
+                double v1x = qa2.X - qa1.X, v1y = qa2.Y - qa1.Y;
+                double v2x = qb2.X - qb1.X, v2y = qb2.Y - qb1.Y;
+                double l1 = Math.Sqrt(v1x * v1x + v1y * v1y);
+                double l2 = Math.Sqrt(v2x * v2x + v2y * v2y);
+                if (l1 < 1e-6 || l2 < 1e-6) continue;
+                double cross = Math.Abs(v1x * v2y - v1y * v2x) / (l1 * l2); // sin of angle
+                if (cross > 0.02) continue;                                  // parallel
+                if (Math.Abs(l1 - l2) > 0.02 * Math.Max(l1, l2)) continue;   // equal length
+                double mx = (qb1.X + qb2.X) / 2.0 - (qa1.X + qa2.X) / 2.0;
+                double my = (qb1.Y + qb2.Y) / 2.0 - (qa1.Y + qa2.Y) / 2.0;
+                double ux = -v1y / l1, uy = v1x / l1;                        // unit normal
+                double sep = Math.Abs(mx * ux + my * uy);
+                // axis symmetry: the pair must sit on OPPOSITE sides of the
+                // view's Y center (turned parts are symmetric about the axis)
+                double midYi = (qa1.Y + qa2.Y) / 2.0;
+                double midYj = (qb1.Y + qb2.Y) / 2.0;
+                if (Math.Abs((midYi - axisY) + (midYj - axisY)) > 0.05 * sep) continue;
+                double scale = sep / (2.0 * radius);
+                if (scale < 0.05 || scale > 20.0) continue;
+                if (l1 > axisLen * scale * 1.02 + 1e-6) continue;            // silhouette ceiling
+                pairs.Add(new int[] { i, j });
+                scales.Add(scale);
+            }
+    }
+
+    private static double CylCurveMidY(ViewCurveSpec sp)
+    {
+        return (sp.P0.Y + sp.P1.Y) / 2.0;
+    }
+
+    // ONE cylindrical dimension via the RapidDimensionBuilder recipe recorded
+    // by NX itself (2026-11-20 journal) - mirrors the user's interactive
+    // placement line by line (Measurement.Method=Cylindrical, two curve
+    // associativities with on-curve pick points, Drag origin at a sheet point)
+    private static NXOpen.Annotations.Dimension CommitCylDim(DraftingView view,
+        ViewCurveSpec sp1, ViewCurveSpec sp2, double posx, double posy)
+    {
+        Point3d mid1 = new Point3d((sp1.P0.X + sp1.P1.X) / 2.0, (sp1.P0.Y + sp1.P1.Y) / 2.0, (sp1.P0.Z + sp1.P1.Z) / 2.0);
+        Point3d mid2 = new Point3d((sp2.P0.X + sp2.P1.X) / 2.0, (sp2.P0.Y + sp2.P1.Y) / 2.0, (sp2.P0.Z + sp2.P1.Z) / 2.0);
+
+        NXOpen.Annotations.Dimension nullDim = null;
+        NXOpen.Annotations.RapidDimensionBuilder b = _part.Dimensions.CreateRapidDimensionBuilder(nullDim);
+
+        b.Origin.SetInferRelativeToGeometry(false);
+        b.Origin.Anchor = NXOpen.Annotations.OriginBuilder.AlignmentPosition.MidCenter;
+
+        b.Measurement.Method = NXOpen.Annotations.DimensionMeasurementBuilder.MeasurementMethod.Cylindrical;
+        b.Measurement.Direction = null;
+        b.Measurement.DirectionView = null;
+
+        b.FirstAssociativity.SetValue(sp1.Obj, view, mid1);
+        b.Measurement.PartOccurrence = null;
+        b.SecondAssociativity.SetValue(sp2.Obj, view, mid2);
+        b.Measurement.PartOccurrence = null;
+
+        b.Origin.Plane.PlaneMethod = NXOpen.Annotations.PlaneBuilder.PlaneMethodType.XyPlane;
+        b.Origin.SetInferRelativeToGeometry(false);
+
+        NXOpen.Annotations.Annotation.AssociativeOriginData ao = new NXOpen.Annotations.Annotation.AssociativeOriginData();
+        ao.OriginType = NXOpen.Annotations.AssociativeOriginType.Drag;
+        ao.View = null;
+        ao.ViewOfGeometry = null;
+        ao.PointOnGeometry = null;
+        ao.VertAnnotation = null;
+        ao.VertAlignmentPosition = NXOpen.Annotations.AlignmentPosition.TopLeft;
+        ao.HorizAnnotation = null;
+        ao.HorizAlignmentPosition = NXOpen.Annotations.AlignmentPosition.TopLeft;
+        ao.AlignedAnnotation = null;
+        ao.DimensionLine = 0;
+        ao.AssociatedView = null;
+        ao.AssociatedPoint = null;
+        ao.OffsetAnnotation = null;
+        ao.OffsetAlignmentPosition = NXOpen.Annotations.AlignmentPosition.TopLeft;
+        ao.XOffsetFactor = 0.0;
+        ao.YOffsetFactor = 0.0;
+        ao.StackAlignmentPosition = NXOpen.Annotations.StackAlignmentPosition.Above;
+        b.Origin.SetAssociativeOrigin(ao);
+
+        b.Origin.Origin.SetValue(null, null, new Point3d(posx, posy, 0.0));
+        b.Origin.SetInferRelativeToGeometry(false);
+
+        NXOpen.NXObject nobj = b.Commit();
+        b.Destroy();
+        return (NXOpen.Annotations.Dimension)nobj;
+    }
+
+    // nx_list_view_curves <view_id>
+    // Lists the STRAIGHT lines of a drafting view (silhouettes, section curves,
+    // center lines) in 0-based index order, with sheet-space endpoints. This is
+    // the addressing space behind nx_create_cylindrical_dimension lines=<i1>,<i2>
+    // and the debugging aid when the automatic silhouette matching rejects.
+    // Read-only, no annotation is created.
+    private static void CountType(Tag t, Dictionary<string, int> types)
+    {
+        try
+        {
+            NXOpen.TaggedObject o = NXOpen.Utilities.NXObjectManager.Get(t);
+            string tn = (o == null) ? "null" : o.GetType().Name;
+            if (types.ContainsKey(tn)) types[tn]++;
+            else types[tn] = 1;
+        }
+        catch { types["unresolvable"] = types.ContainsKey("unresolvable") ? types["unresolvable"] + 1 : 1; }
+    }
+
+    private static string ListViewCurves(string[] parts)
+    {
+        if (parts.Length < 2)
+            return ErrJson("usage: nx_list_view_curves <view_id>");
+        try
+        {
+            _session = Session.GetSession();
+            if (_part == null) return ErrJson("no active part; run nx_create_part first");
+
+            DrawingSheet sheet;
+            DraftingView view = ResolveViewAnySheet(parts[1].Trim(), out sheet);
+            try { sheet.Open(); } catch { }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"view\":\"").Append(Esc(view.JournalIdentifier)).Append("\",\"lines\":[");
+
+            // diagnostic: what does the view actually contain (type histogram
+            // over everything UF returns)? live debugging 2026-11-20.
+            Dictionary<string, int> types = new Dictionary<string, int>();
+            try
+            {
+                NXOpen.UF.UFSession ufd = NXOpen.UF.UFSession.GetUFSession();
+                int nI = 0, nD = 0; Tag[] tI = null, tD = null;
+                ufd.View.AskVisibleObjects(view.Tag, out nI, out tI, out nD, out tD);
+                sb.Insert(0, "");
+                types["_uf_independent"] = nI;
+                types["_uf_dependent"] = nD;
+                if (tI != null) foreach (Tag tt in tI) CountType(tt, types);
+                if (tD != null) foreach (Tag tt in tD) CountType(tt, types);
+            }
+            catch (Exception ex) { types["_uf_err"] = 1; Log("listviewcurves diag: " + ex.Message); }
+
+            int i = 0;
+            foreach (ViewCurveSpec sp in ViewCurvesOf(view))
+            {
+                double x1 = sp.P0.X, y1 = sp.P0.Y;
+                double x2 = sp.P1.X, y2 = sp.P1.Y;
+                if (i > 0) sb.Append(",");
+                sb.Append("{\"i\":").Append(i)
+                  .Append(",\"x1\":").Append(x1.ToString("0.###", CultureInfo.InvariantCulture))
+                  .Append(",\"y1\":").Append(y1.ToString("0.###", CultureInfo.InvariantCulture))
+                  .Append(",\"x2\":").Append(x2.ToString("0.###", CultureInfo.InvariantCulture))
+                  .Append(",\"y2\":").Append(y2.ToString("0.###", CultureInfo.InvariantCulture))
+                  .Append(",\"len\":").Append(sp.Len.ToString("0.###", CultureInfo.InvariantCulture));
+                if (sp.Kind.Length > 0) sb.Append(",\"kind\":\"").Append(sp.Kind).Append("\"");
+                sb.Append("}");
+                i++;
+            }
+            sb.Append("],\"count\":").Append(i);
+            try
+            {
+                sb.Append(",\"view_origin\":[")
+                  .Append(view.Origin.X.ToString("0.###", CultureInfo.InvariantCulture)).Append(",")
+                  .Append(view.Origin.Y.ToString("0.###", CultureInfo.InvariantCulture)).Append("]");
+            }
+            catch { }
+            foreach (KeyValuePair<string, int> kv in types)
+                sb.Append(",\"").Append(kv.Key).Append("\":").Append(kv.Value);
+            sb.Append("}");
+            return sb.ToString();
+        }
+        catch (Exception e)
+        {
+            return ErrJson("list_view_curves failed: " + e.Message);
         }
     }
 

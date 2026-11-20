@@ -493,6 +493,32 @@ def _command(method: str, params: dict[str, Any]) -> str | None:
             str(params.get("dim_name", "MCP_DIAMETER")),
             _fit_tokens(params),
         )
+    if method == "nx_create_cylindrical_dimension":
+        # 圆柱式直径标注（截面图）：挂圆柱面（nx_list_faces 下标），NX 在
+        # 该视图里解出两条素线，按线性间距加 Ø 前缀显示（GB/ISO 剖面画法）。
+        # 轴/盘类零件的剖面图直径一律用这个，替代直径引线式标注。
+        # lines=<i1>,<i2>：nx_list_view_curves 下标的手动素线对（仅单面
+        # 模式）——自动配对被共识尺度拒绝时按错误消息指引重试的出路；
+        # 格式校验在 MCP 工具层（零 NX 流量），这里只透传。
+        tok = _fit_tokens(params)
+        lines_v = str(params.get("lines", "") or "").strip()
+        if lines_v:
+            tok += " lines=" + lines_v
+        return "nx_create_cylindrical_dimension %s %s %s %s %s %s %s %s%s" % (
+            str(params.get("view_id", "")),
+            str(params.get("body_id", "")),
+            str(params.get("face_index", 0)),
+            _fmt(params.get("pos_x", 0.0)),
+            _fmt(params.get("pos_y", 0.0)),
+            _fmt(params.get("upper_tolerance", 0.1)),
+            _fmt(params.get("lower_tolerance", -0.1)),
+            str(params.get("dim_name", "MCP_CYLINDRICAL")),
+            tok,
+        )
+    if method == "nx_list_view_curves":
+        # 视图直线曲线清单（素线/剖面线/中心线，0 基下标）——上面 lines=
+        # 的寻址空间，也是自动素线配对拒绝时的调试面（只读，零写流量）。
+        return "nx_list_view_curves " + str(params.get("view_id", "")).strip()
     if method == "nx_create_radius_dimension":
         return "nx_create_radius_dimension %s %s %s %s %s %s" % (
             str(params.get("view_id", "")),
@@ -2127,7 +2153,7 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
     if method == "nx_update_views":
         return {"status": "success", "message": msg}
     if method in ("nx_create_dimension", "nx_create_diameter_dimension",
-                  "nx_set_dimension_fit"):
+                  "nx_create_cylindrical_dimension", "nx_set_dimension_fit"):
         # Loader echoes OkJson("dimension", jid, ...) - surface the jid so the
         # AI can reference the annotation it just created / just edited.
         # 2026-11-14 shift 27: diameter joins linear here; both flow into
@@ -2137,6 +2163,33 @@ def _adapt(method: str, params: dict[str, Any], resp: dict[str, Any]) -> dict[st
             "status": "success",
             "dimension": resp.get("dimension") or "",
             "message": msg,
+        }
+    if method == "nx_list_view_curves":
+        # 视图直线曲线清单（52 班）：C# 裸 JSON（ok/view/lines/count），
+        # 行下标 i 是 nx_create_cylindrical_dimension lines=<i1>,<i2> 的
+        # 寻址空间；_uf_* 类型直方图是 loader 侧排障诊断，留在原始响应
+        # 里不进 MCP 契约。
+        rows = []
+        for r in resp.get("lines") or []:
+            if isinstance(r, dict):
+                rows.append(
+                    {
+                        "index": int(r.get("i", 0)),
+                        "x1": float(r.get("x1", 0.0)),
+                        "y1": float(r.get("y1", 0.0)),
+                        "x2": float(r.get("x2", 0.0)),
+                        "y2": float(r.get("y2", 0.0)),
+                        "length": float(r.get("len", 0.0)),
+                        "kind": str(r.get("kind", "")),
+                    }
+                )
+        return {
+            "status": "success",
+            "view_id": str(resp.get("view", "")),
+            "count": int(resp.get("count", len(rows))),
+            "lines": rows,
+            "view_origin": [float(v) for v in (resp.get("view_origin") or [])],
+            "message": "%d straight curve(s) in view" % len(rows),
         }
     if method == "nx_mass_properties":
         bodies = []
