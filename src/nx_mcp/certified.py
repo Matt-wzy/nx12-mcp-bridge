@@ -106,6 +106,8 @@ from nx_mcp.contracts import (
     ReliefGrooveQueryResult,
     WoodruffRow,
     WoodruffQueryResult,
+    SplineRow,
+    SplineQueryResult,
     ThreadRunoutRow,
     ThreadUndercutRow,
     ThreadUndercutResolved,
@@ -120,6 +122,7 @@ from nx_mcp.center_hole_tables import query_center_hole
 from nx_mcp.relief_groove_tables import query_relief_groove
 from nx_mcp.woodruff_tables import query_woodruff
 from nx_mcp.thread_undercut_tables import query_thread_undercut
+from nx_mcp.spline_tables import query_spline
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3055,6 +3058,9 @@ CERTIFIED_TOOL_NAMES = {
     # 螺纹收尾/肩距/退刀槽查询（GB/T 3-1997 内嵌参考表四张——57 班，
     # 越程槽姊妹件/车螺纹工序查询面，纯 Python 零 NX 流量）
     "nx_query_thread_undercut",
+    # 矩形花键尺寸系列查询（GB/T 1144-2001 内嵌轻/中系列 15+20 行——
+    # 57 班之二，v1 尺寸系列面/公差带单源不硬造，纯 Python 零 NX 流量）
+    "nx_query_spline",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7862,6 +7868,70 @@ def create_certified_server(
                       if result["undercut"] is not None else None),
             resolved=(ThreadUndercutResolved(**result["resolved"])
                       if result["resolved"] is not None else None),
+            notes=result["notes"],
+            coverage=result["coverage"],
+            message=result["message"],
+        )
+
+    @mcp.tool()
+    async def nx_query_spline(d: float) -> SplineQueryResult:
+        """Look up the GB/T 1144-2001 rectangular-spline basic size
+        series rows for one exact-nominal minor diameter (矩形花键尺寸
+        系列查询, shift 57) - pure-Python sibling of the keyway query
+        family. ZERO NX traffic: works without NX running and never
+        touches the bridge.
+
+        The question it answers: "the drawing marks a 6x23x28x6
+        straight-sided spline - is minor diameter 23 the light or the
+        medium series, what are the chamfer/corner values, and what
+        are the d1/alpha reference values for generating-method
+        machining?" - the numbers a 工艺工程师 needs BEFORE planning
+        the spline broaching/milling op (or to sanity-check a
+        drawing).
+
+        d= is the EXACT nominal minor diameter in mm (series 11|13|16|
+        18|21|23|26|28|32|36|42|46|52|56|62|72|82|92|102|112; 1e-6
+        window, no fuzzy). Both series rows come back keyed by the
+        standard's N x d x D x B marking: light= is None below d=23
+        (the light series starts there) with an explicit note - never
+        a guessed row; medium= always resolves for a nominal d. Each
+        row carries the chamfer c / corner r (merged-cell spans
+        expanded per the two rowspan sources) and the d1min/alpha-min
+        reference values that apply to generating-method machining
+        ONLY (table note; None where the standard leaves them blank).
+
+        The data is triple-sourced (laparvalve flat transcription +
+        机械工程师设计手册 inkcad new05252 rowspan + 嘉立创FA手册
+        jlcfa rowspan; archives in work/tmp_spline/). Rows agree
+        cell-for-cell once the merged cells are expanded; three
+        laparvalve transcription defects were arbitrated by the two
+        rowspan sources: d=92 B is 14 (not 11 - the B series steps
+        12->14->16), d=72 medium d1min is 67.4 (not 67.7), d=56 light
+        B is 10 (not "l0" - an OCR artifact).
+
+        v1 deliberately embeds ONLY the size series: the tolerance-
+        zone selection (internal d/D/B, external sliding/tight/fixed)
+        and the position/symmetry tolerance tables stay in GB/T
+        1144-2001 - secondhand transcriptions disagree on the
+        precision-rows' semantics, and a wrong tolerance zone is worse
+        than a refused query (notes point to the standard; the marking
+        carries only the triple-sourced N x d x D x B spec, never a
+        guessed tolerance-code string). Non-nominal d raises
+        NX_SPLINE_NOT_IN_TABLE naming the series instead of guessing.
+        This tool informs the process sheet - the spline itself is
+        modeled/annotated by NX."""
+        try:
+            result = query_spline(float(d))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return SplineQueryResult(
+            status=result["status"],
+            query_d=result["query_d"],
+            light=(SplineRow(**result["light"])
+                   if result["light"] is not None else None),
+            medium=SplineRow(**result["medium"]),
             notes=result["notes"],
             coverage=result["coverage"],
             message=result["message"],

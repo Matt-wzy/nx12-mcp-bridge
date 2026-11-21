@@ -7091,3 +7091,76 @@ async def test_query_thread_undercut_bad_params_envelope():
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
     assert "0~500" in result.content[0].text
+
+
+# ---- 矩形花键尺寸系列查询 (nx_query_spline, shift 57 之二) ------------------
+
+@pytest.mark.asyncio
+async def test_query_spline_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；d=23 轻中两行全字段钉值
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spline", {"d": 23.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["query_d"] == 23.0
+    light = sc["light"]
+    assert (light["spec"], light["n_keys"], light["D_mm"], light["B_mm"],
+            light["c_mm"], light["r_mm"], light["d1_min_mm"],
+            light["a_min_mm"]) == ("6x23x26x6", 6, 26.0, 6.0, 0.2, 0.1,
+                                   22.0, 3.5)
+    medium = sc["medium"]
+    assert (medium["spec"], medium["D_mm"], medium["B_mm"],
+            medium["d1_min_mm"]) == ("6x23x28x6", 28.0, 6.0, 21.2)
+    assert "小径定心" in "".join(sc["notes"])
+    assert "GB/T 1144-2001" in sc["message"]
+    # 消息不携带公差带代号（v1 不硬造标记）
+    assert "H7" not in sc["message"] and "f7" not in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_spline_light_none_contract():
+    # d=13：轻系列无行（自 d=23 起）-> light=null + note 点名（不硬造）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spline", {"d": 13.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["light"] is None
+    assert sc["medium"]["spec"] == "6x13x16x3.5"
+    assert any("轻系列自 d=23 起" in n for n in sc["notes"])
+
+
+@pytest.mark.asyncio
+async def test_query_spline_not_in_table_envelope():
+    # 小径非公称（22）显式拒绝（绝不硬造），消息点名系列
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spline", {"d": 22.0})
+
+    assert result.is_error is True
+    assert "NX_SPLINE_NOT_IN_TABLE" in result.content[0].text
+    assert "112" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spline", {"d": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

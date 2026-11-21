@@ -1511,6 +1511,52 @@ class ThreadUndercutResolved(BaseModel):
     source: str = ""
 
 
+class SplineRow(BaseModel):
+    """One GB/T 1144-2001 basic-size-series row (矩形花键尺寸, shift 57).
+
+    spec is the N x d x D x B marking (键数×小径×大径×键宽); c/r are the
+    chamfer/corner values (merged cells expanded per the two rowspan
+    sources); d1_min/a_min are the reference values that apply to
+    generating-method machining ONLY (table note) - None where the
+    standard leaves them blank (light-series d below 23, medium d=11/
+    13)."""
+    model_config = ConfigDict(extra="forbid")
+
+    spec: str = ""
+    n_keys: int = 0
+    d_mm: float = 0.0
+    D_mm: float = 0.0
+    B_mm: float = 0.0
+    c_mm: float = 0.0
+    r_mm: float = 0.0
+    d1_min_mm: float | None = None
+    a_min_mm: float | None = None
+
+
+class SplineQueryResult(BaseModel):
+    """Result of nx_query_spline: the GB/T 1144-2001 basic size series
+    rows for one exact-nominal minor diameter (矩形花键尺寸系列查询,
+    shift 57) - pure-Python sibling of the keyway query family (zero NX
+    traffic, works without NX running).
+
+    d= is the exact-nominal minor diameter in mm (11~112 series, 1e-6
+    window). light= is None below d=23 (the light series starts there)
+    with an explicit note - never a guessed row; medium= always
+    resolves for nominal d. v1 deliberately embeds ONLY the size
+    series: tolerance-zone selection and position/symmetry tables stay
+    in the standard (single-source transcriptions disagree in the
+    precision rows - guessing is worse than refusing)."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    query_d: float = 0.0
+    light: SplineRow | None = None
+    medium: SplineRow = Field(default_factory=SplineRow)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽
