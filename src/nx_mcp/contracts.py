@@ -1656,6 +1656,44 @@ class GeoToleranceResult(BaseModel):
     message: str = ""
 
 
+class CounterboreResult(BaseModel):
+    """Result of nx_query_counterbore: one GB/T 152.3-1988
+    cylindrical-head counterbore row for a thread nominal + screw-head
+    family (圆柱头用沉孔查询, shift 59b) - the pure-Python query face
+    for drilling/counterboring ops on plates and fixture bodies (zero
+    NX traffic, works without NX running).
+
+    nominal= is the thread M size in mm (exact-nominal, 1e-6 window,
+    never fuzzy); head= picks the standard's table: socket (表1, GB 70
+    内六角圆柱头螺钉, 16 sizes M1.6~M36 - the CNC/fixture workhorse;
+    default) or cheese (表2, GB 65 开槽圆柱头螺钉 and GB/T 6190/6191
+    内六角花形圆柱头螺钉, 9 sizes M4~M20). The row carries d2 (沉孔
+    直径, counterbore diameter), t (沉孔深度, counterbore depth), d1
+    (通孔直径, the through-hole drill size) and d3 - the diameter the
+    standard's figure marks between the counterbore and the through
+    hole with NO verbal definition; d3 is "—" for small sizes and
+    comes back null with an explicit note - never a fabricated value.
+    d1/d2/t carry tolerance band H13 per the table note (pinned).
+    Non-nominal sizes raise NX_COUNTERBORE_NOT_IN_TABLE naming the
+    series; bad head or nominal<=0 raise NX_BAD_TOOL_PARAMS. The
+    GB/T 152.2 (90° countersink, 2014 current) and GB/T 152.4 (hex
+    bolt) siblings are named in notes as out of v1 scope."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    head: str = ""
+    head_cn: str = ""
+    table: int = 1
+    nominal: float = 0.0
+    d2_mm: float = 0.0
+    t_mm: float = 0.0
+    d3_mm: float | None = None
+    d1_mm: float = 0.0
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽

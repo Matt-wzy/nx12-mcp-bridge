@@ -7392,3 +7392,104 @@ async def test_query_geo_tolerance_envelopes():
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
     assert "圆跳动" in result.content[0].text
+
+
+# ---- 圆柱头用沉孔查询 (nx_query_counterbore, shift 59b) ---------------------
+
+@pytest.mark.asyncio
+async def test_query_counterbore_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；M6 socket 全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 6.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 1 and sc["head"] == "socket"
+    assert sc["nominal"] == 6.0
+    assert sc["d2_mm"] == 11.0 and sc["t_mm"] == 6.8
+    assert sc["d1_mm"] == 6.6 and sc["d3_mm"] is None
+    joined = "\n".join(sc["notes"])
+    assert "H13" in joined and "GB/T 152.2-2014" in joined
+    assert "GB/T 152.3-1988" in sc["message"] and "H13" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_counterbore_cheese_contract():
+    # 表2 cheese：M8 -> d2 15/t 6.0/d1 9.0；与表1 同规格 t 不同
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 8.0, "head": "cheese"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 2 and sc["head"] == "cheese"
+    assert sc["d2_mm"] == 15.0 and sc["t_mm"] == 6.0
+    assert sc["d1_mm"] == 9.0 and sc["d3_mm"] is None
+
+
+@pytest.mark.asyncio
+async def test_query_counterbore_d3_contract():
+    # M12 起 d3 有值（表1）：20/13.0/16/13.5
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 12.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert (sc["d2_mm"], sc["t_mm"], sc["d3_mm"],
+            sc["d1_mm"]) == (20.0, 13.0, 16.0, 13.5)
+
+
+@pytest.mark.asyncio
+async def test_query_counterbore_envelopes():
+    # 覆盖外 / 坏 head / nominal<=0 三面信封，全过桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 42.0})
+    assert result.is_error is True
+    assert "NX_COUNTERBORE_NOT_IN_TABLE" in result.content[0].text
+    assert "GB/T 152.3-1988" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 2.0, "head": "cheese"})
+    assert result.is_error is True
+    assert "NX_COUNTERBORE_NOT_IN_TABLE" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 6.0, "head": "hex"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_counterbore",
+                                        {"nominal": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

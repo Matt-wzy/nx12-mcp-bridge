@@ -114,6 +114,7 @@ from nx_mcp.contracts import (
     ThreadUndercutQueryResult,
     GeneralToleranceResult,
     GeoToleranceResult,
+    CounterboreResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -127,6 +128,7 @@ from nx_mcp.thread_undercut_tables import query_thread_undercut
 from nx_mcp.spline_tables import query_spline
 from nx_mcp.general_tolerance_tables import query_general_tolerance
 from nx_mcp.geo_tolerance_tables import query_geo_tolerance
+from nx_mcp.counterbore_tables import query_counterbore
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3074,6 +3076,11 @@ CERTIFIED_TOOL_NAMES = {
     # 面（GB/T 1804 管未注尺寸公差、GB/T 1184 管未注形位公差，图样
     # 标注成对出现），纯 Python 零 NX 流量）
     "nx_query_geo_tolerance",
+    # 圆柱头用沉孔查询（GB/T 152.3-1988 内嵌表1 GB70 内六角 16 规格
+    # +表2 GB65/6190/6191 9 规格——59 班之二，钻/锪工序查询面
+    # （openstd 官方确认现行；152.2 现行为 2014 版留 v2），纯
+    # Python 零 NX 流量）
+    "nx_query_counterbore",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8070,6 +8077,49 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return GeoToleranceResult(**result)
+
+    @mcp.tool()
+    async def nx_query_counterbore(
+        nominal: float, head: str = "socket"
+    ) -> CounterboreResult:
+        """Look up one GB/T 152.3-1988 cylindrical-head counterbore
+        row for a thread nominal + screw-head family (圆柱头用沉孔
+        查询, shift 59b) - the pure-Python query face for drilling and
+        counterboring ops (zero NX traffic, works without NX running).
+
+        The question it answers: the fixture plate or part carries an
+        M6 socket-head cap screw and the process engineer asks "how
+        big is the through hole, how big/deep is the counterbore?"
+        - the drill and counterbore numbers BEFORE programming the
+        drilling op.
+
+        nominal= is the thread M size in mm - pass 6 for M6 (exact
+        nominal, 1e-6 window, never fuzzy). head= picks the
+        standard's table: socket (表1, GB 70 内六角圆柱头螺钉, 16
+        sizes M1.6~M36 - the CNC/fixture workhorse, default) or
+        cheese (表2, GB 65 开槽圆柱头螺钉 and GB/T 6190/6191 内六角
+        花形圆柱头螺钉, 9 sizes M4~M20). The row carries d2 = 沉孔
+        直径 (counterbore diameter), t = 沉孔深度 (counterbore
+        depth), d1 = 通孔直径 (the through-hole drill size) and d3 -
+        the diameter the standard's figure marks between the
+        counterbore and the through hole, with NO verbal definition
+        in the standard; d3 prints as "—" for nominal < M12 and comes
+        back null with an explicit note - never a fabricated value.
+        d1/d2/t all carry tolerance band H13 per the table note.
+        Non-nominal sizes raise NX_COUNTERBORE_NOT_IN_TABLE naming
+        the exact series (表2 has no M1.6~M3; both tables stop at
+        M36/M20); bad head or nominal<=0 raise NX_BAD_TOOL_PARAMS.
+        The GB/T 152.2-2014 (90° countersink) and GB/T 152.4 (hex
+        bolt/nut counterbore) siblings are out of this tool's v1
+        scope and named in the notes. This tool informs the process
+        sheet - the actual holes are modeled/annotated by NX."""
+        try:
+            result = query_counterbore(float(nominal), str(head or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return CounterboreResult(**result)
 
     @mcp.tool()
     async def nx_list_threads(base_dir: str = "") -> ThreadListResult:
