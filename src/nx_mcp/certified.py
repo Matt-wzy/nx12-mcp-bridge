@@ -112,6 +112,7 @@ from nx_mcp.contracts import (
     ThreadUndercutRow,
     ThreadUndercutResolved,
     ThreadUndercutQueryResult,
+    GeneralToleranceResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -123,6 +124,7 @@ from nx_mcp.relief_groove_tables import query_relief_groove
 from nx_mcp.woodruff_tables import query_woodruff
 from nx_mcp.thread_undercut_tables import query_thread_undercut
 from nx_mcp.spline_tables import query_spline
+from nx_mcp.general_tolerance_tables import query_general_tolerance
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3061,6 +3063,10 @@ CERTIFIED_TOOL_NAMES = {
     # 矩形花键尺寸系列查询（GB/T 1144-2001 内嵌轻/中系列 15+20 行——
     # 57 班之二，v1 尺寸系列面/公差带单源不硬造，纯 Python 零 NX 流量）
     "nx_query_spline",
+    # 一般公差查询（GB/T 1804-2000 内嵌表1线性/表2倒圆倒角/表3角度
+    # ——58 班，未注公差查询面（与 fit_tolerance 注出公差面互补），
+    # 纯 Python 零 NX 流量）
+    "nx_query_general_tolerance",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7936,6 +7942,60 @@ def create_certified_server(
             coverage=result["coverage"],
             message=result["message"],
         )
+
+    @mcp.tool()
+    async def nx_query_general_tolerance(
+        size: float, table: int = 1, tol_class: str = "m"
+    ) -> GeneralToleranceResult:
+        """Look up one GB/T 1804-2000 general-tolerance cell for an
+        untoleranced dimension (一般公差/未注公差查询, shift 58) - the
+        pure-Python query face for "the drawing carries no tolerance on
+        this size" (the complement of nx_query_fit_tolerance, which
+        answers for dimensions that DO carry a fit code). ZERO NX
+        traffic: works without NX running and never touches the bridge.
+
+        The question it answers: the drawing says "GB/T 1804-m" (the
+        marking every shop floor uses) and the process/inspection engineer
+        asks "Ø30 untoleranced - how much deviation is allowed?"; or
+        "chamfer C2 untoleranced - what does the standard allow?"; or
+        "this angle has no tolerance - short leg 25 mm, what deviation
+        applies?" - the numbers BEFORE quoting/inspecting a part.
+
+        size= is the nominal size in mm - for table=1 (linear, default)
+        the nominal dimension; for table=2 the radius/chamfer-height
+        VALUE; for table=3 the angle's SHORTER LEG length (cone angles:
+        the cone generatrix length, per 5.2). tol_class= is one of
+        f(精密)/m(中等)/c(粗糙)/v(最粗), default m - the class the
+        drawing policy states. The standard prints symmetric deviations
+        only, so upper/lower carry +dev/-dev (mm for tables 1-2, decimal
+        degrees for table 3; table 3 also carries the exact dev_deg/
+        dev_min pair) and limit_upper/lower_mm = size ± dev for tables
+        1-2 (e.g. size=25 class m -> ±0.2 -> 25.200/24.800). The whole
+        segment row is echoed (row_mm / row_deg / row_display) so the
+        answer stays self-documenting.
+
+        Cells the standard prints as "—" come back as nulls with an
+        explicit note - never a fabricated value: 表1 has NO f value in
+        the >2000~4000 segment and NO v value in 0.5~3 (ISO 2768-1
+        identical); the note names the classes that DO carry values
+        there. 表2's f/m and c/v are printed merged cells (f==m, c==v);
+        its four-segment layout (0.5~3, >3~6, >6~30, >30) is GB's own
+        extension beyond ISO 2768-1's three segments - the >30 row is
+        arbitrated by the official GB original only. Boundary semantics
+        follow the standard's own segments ("0.5~3" includes both ends,
+        ">3~6" the segment it closes). Sizes outside a table's coverage
+        raise NX_GENERAL_TOL_NOT_IN_TABLE naming the envelope; bad
+        table/class or size<=0 raise NX_BAD_TOOL_PARAMS. This tool
+        informs the process/inspection sheet - the actual part geometry
+        is modeled/annotated by NX."""
+        try:
+            result = query_general_tolerance(
+                float(size), int(table), str(tol_class or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return GeneralToleranceResult(**result)
 
     @mcp.tool()
     async def nx_list_threads(base_dir: str = "") -> ThreadListResult:

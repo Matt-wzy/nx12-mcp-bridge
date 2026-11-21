@@ -1557,6 +1557,54 @@ class SplineQueryResult(BaseModel):
     message: str = ""
 
 
+class GeneralToleranceResult(BaseModel):
+    """Result of nx_query_general_tolerance: one GB/T 1804-2000
+    general-tolerance cell for a size + tolerance class (一般公差/未注
+    公差查询, shift 58) - the pure-Python query face for dimensions that
+    carry no individual tolerance indication (zero NX traffic, works
+    without NX running).
+
+    table= picks the standard's table (1 linear dimensions, 2
+    radius/chamfer, 3 angular); size= is the nominal size - for angles
+    the SHORTER LEG length (cone angles: the cone generatrix length);
+    tol_class= is f/m/c/v (default m, the common drawing policy, marked
+    "GB/T 1804-m" near the title block). The standard prints symmetric
+    deviations only: upper/lower carry +dev/-dev (mm for tables 1-2,
+    decimal degrees for table 3), limits = size ± dev for tables 1-2.
+    Cells the standard prints as "—" (表1 f >2000~4000, v 0.5~3) come
+    back null with an explicit note - never a fabricated value; the
+    whole segment row is echoed (row_mm / row_deg / row_display) so the
+    caller sees which classes DO carry values there. 表2 f/m and c/v
+    share merged cells (printed rowspan structure); 表2's >30 segment is
+    GB's own extension beyond ISO 2768-1's three segments."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    table: int = 1
+    table_cn: str = ""
+    query_size: float = 0.0
+    tol_class: str = ""
+    class_cn: str = ""
+    segment: str = ""
+    deviation: str = ""
+    upper_mm: float | None = None
+    lower_mm: float | None = None
+    tolerance_mm: float | None = None
+    limit_upper_mm: float | None = None
+    limit_lower_mm: float | None = None
+    upper_deg: float | None = None
+    lower_deg: float | None = None
+    tolerance_deg: float | None = None
+    dev_deg: int | None = None
+    dev_min: int | None = None
+    row_display: dict[str, str] = Field(default_factory=dict)
+    row_mm: dict[str, float | None] | None = None
+    row_deg: dict[str, float] | None = None
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽

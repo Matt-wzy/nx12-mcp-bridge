@@ -7164,3 +7164,113 @@ async def test_query_spline_not_in_table_envelope():
         result = await client.call_tool("nx_query_spline", {"d": 0.0})
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 一般公差查询 (nx_query_general_tolerance, shift 58) --------------------
+
+@pytest.mark.asyncio
+async def test_query_general_tolerance_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；size=25 缺省 m 级全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 25.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 1 and sc["table_cn"] == "线性尺寸"
+    assert sc["segment"] == ">6~30"
+    assert sc["tol_class"] == "m" and sc["class_cn"] == "中等 m"
+    assert sc["deviation"] == "±0.2"
+    assert sc["upper_mm"] == 0.2 and sc["lower_mm"] == -0.2
+    assert sc["tolerance_mm"] == 0.4
+    assert sc["limit_upper_mm"] == 25.2 and sc["limit_lower_mm"] == 24.8
+    assert sc["row_mm"] == {"f": 0.1, "m": 0.2, "c": 0.5, "v": 1.0}
+    assert "GB/T 1804-m" in "\n".join(sc["notes"])
+    assert "GB/T 1804-2000" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_general_tolerance_empty_cell_contract():
+    # f 级 >2000~4000 分段标准印"—"：置空 + note 点名，行内 m/c/v 照回
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 3000.0, "tol_class": "f"})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["segment"] == ">2000~4000"
+    assert sc["deviation"] == "-" and sc["upper_mm"] is None
+    assert sc["row_mm"] == {"f": None, "m": 2.0, "c": 4.0, "v": 8.0}
+    assert any("绝不编造" in n for n in sc["notes"])
+
+
+@pytest.mark.asyncio
+async def test_query_general_tolerance_angle_contract():
+    # 表3 角度尺寸：短边 30 mm 属 >10~50，m 级 ±30′（(0,30) 精确对）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 30.0, "table": 3})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 3 and sc["table_cn"] == "角度尺寸"
+    assert sc["segment"] == ">10~50"
+    assert sc["deviation"] == "±30′"
+    assert sc["dev_deg"] == 0 and sc["dev_min"] == 30
+    assert sc["upper_deg"] == pytest.approx(0.5, rel=1e-9)
+    assert sc["row_display"]["f"] == "±30′" and sc["row_display"]["c"] == "±1°"
+    assert sc["row_mm"] is None and sc["row_deg"]["v"] == pytest.approx(2.0)
+
+
+@pytest.mark.asyncio
+async def test_query_general_tolerance_envelopes():
+    # 覆盖外 / 坏等级 / 坏表号 / size<=0 四面信封，全过桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 5000.0})
+    assert result.is_error is True
+    assert "NX_GENERAL_TOL_NOT_IN_TABLE" in result.content[0].text
+    assert "0.5~4000" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 25.0, "tol_class": "x"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 25.0, "table": 4})
+    assert result.is_error is True
+    assert "线性尺寸" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_general_tolerance",
+                                        {"size": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
