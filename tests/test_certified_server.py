@@ -6864,3 +6864,92 @@ async def test_query_relief_groove_bad_params_envelope():
     assert result.is_error is True
     for letter in ("A", "B", "C", "D", "E", "F"):
         assert letter in result.content[0].text
+
+
+# ---- 半圆键查询 (nx_query_woodruff, shift 56) -------------------------------
+
+@pytest.mark.asyncio
+async def test_query_woodruff_contract_zero_traffic():
+    # 纯 Python 查表（fit/keyway/center_hole/relief 查询同款）：桥零调用，
+    # NX 不在运行也可用；b=5 同宽 3 行全回
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_woodruff", {"b": 5.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["query_b"] == 5.0 and len(sc["rows"]) == 3
+    specs = [r["spec_normal"] for r in sc["rows"]]
+    assert specs == ["5×6.5×16", "5×7.5×19", "5×9×22"]
+    row = sc["rows"][0]
+    assert row["spec_flat"] == "5×5.2×19" and row["d1_flat_mm"] == 19.0
+    assert (row["t1_mm"], row["t1_tol"], row["t2_mm"], row["t2_tol"]) == (
+        4.5, "+0.2/0", 2.3, "+0.1/0")
+    assert (row["r_min"], row["r_max"]) == (0.16, 0.25)
+    # 槽宽公差带推导值随行（GB/T 1800.1 在 b 处）
+    assert row["zone_n9_shaft"]["upper_mm"] == 0.0
+    assert row["zone_n9_shaft"]["lower_mm"] == -0.030
+    assert row["zone_d10_hub"]["upper_mm"] == 0.078
+    assert row["key_mark"] == "GB/T 1099.1 键 5×6.5×16"
+    assert row["key_b_tol"] == "0/-0.025"
+    assert "GB/T 1184-1996" in "".join(sc["notes"])
+    assert "GB/T 1098-2003" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_woodruff_b3_two_rows_contract():
+    # b=3 两行（3×5×13 / 3×6.5×16）；h=5 归 h12 −0.12 段（官方分格线钉死）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_woodruff", {"b": 3.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert [r["spec_normal"] for r in sc["rows"]] == ["3×5×13", "3×6.5×16"]
+    assert sc["rows"][0]["key_h_tol"] == "h12 0/-0.12"
+    assert sc["rows"][1]["key_h_tol"] == "h12 0/-0.15"
+    assert "同宽 2 行" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_woodruff_not_in_table_envelope():
+    # 覆盖外显式 NX_WOODRUFF_NOT_IN_TABLE（绝不硬造），消息点名系列
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_woodruff", {"b": 12.0})
+
+    assert result.is_error is True
+    assert "NX_WOODRUFF_NOT_IN_TABLE" in result.content[0].text
+    assert "1|1.5|2|2.5|3|4|5|6|8|10" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_woodruff_bad_b_envelope():
+    # d/b≤0 显式拒绝（NX_BAD_TOOL_PARAMS）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_woodruff", {"b": 0.0})
+
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

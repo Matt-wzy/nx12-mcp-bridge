@@ -1388,6 +1388,71 @@ class ReliefGrooveQueryResult(BaseModel):
     message: str = ""
 
 
+class WoodruffRow(BaseModel):
+    """One GB/T 1098-2003 woodruff-keyway row (shift 56).
+
+    spec_normal is the normal-type key GB/T 1099.1 b*h*d1, spec_flat the
+    flat-type GB/T 1099.2 b*h*d1 (smaller h, occasionally a different
+    d1 - e.g. 5x6.5x16 vs 5x5.2x19, both sources agree); both types
+    share the keyway (t1/t2/r). The five slot-width zones are DERIVED
+    from GB/T 1800.1 at size b via the shift-54 machinery (never
+    transcribed); t1/t2 tolerance bands are pinned per the two sources'
+    printed rowspan structure. Key tolerances come from the official
+    GB/T 1099.1 scan (b width tolerance is one merged 0/-0.025 column -
+    NOT banded h9; h/D h12 bands agree with the IT12 identity on all
+    32 cells, column ownership pinned by the official cell borders)."""
+    model_config = ConfigDict(extra="forbid")
+
+    spec_normal: str = ""
+    spec_flat: str = ""
+    b_mm: float = 0.0
+    h_mm: float = 0.0
+    d1_mm: float = 0.0
+    h_flat_mm: float = 0.0
+    d1_flat_mm: float = 0.0
+    t1_mm: float = 0.0
+    t1_tol: str = ""
+    t2_mm: float = 0.0
+    t2_tol: str = ""
+    r_min: float = 0.0
+    r_max: float = 0.0
+    zone_n9_shaft: KeywayZone = Field(default_factory=KeywayZone)
+    zone_js9_hub: KeywayZone = Field(default_factory=KeywayZone)
+    zone_p9_shaft: KeywayZone = Field(default_factory=KeywayZone)
+    zone_p9_hub: KeywayZone = Field(default_factory=KeywayZone)
+    zone_h9_shaft: KeywayZone = Field(default_factory=KeywayZone)
+    zone_d10_hub: KeywayZone = Field(default_factory=KeywayZone)
+    key_mark: str = ""
+    key_b_tol: str = ""
+    key_h_tol: str = ""
+    key_d1_tol: str = ""
+    chamfer_min: float = 0.0
+    chamfer_max: float = 0.0
+
+
+class WoodruffQueryResult(BaseModel):
+    """Result of nx_query_woodruff: all GB/T 1098-2003 woodruff keyway
+    rows for one exact-nominal key width b (半圆键查询, shift 56) - pure-
+    Python sibling of nx_query_keyway (zero NX traffic, works without NX
+    running).
+
+    The 2003 revision dropped the shaft-diameter column (like GB/T
+    1095), so the query face is the key width b (1~10 exact nominal,
+    1e-6 window); same-width rows come back together (b=2/3/4/6 have
+    two rows, b=5 three) and the row is picked by the drawing's key
+    spec - no unsourced d->row guessing. Non-nominal b raises
+    NX_WOODRUFF_NOT_IN_TABLE naming the series instead of guessing."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    query_b: float = 0.0
+    b_list: list[float] = Field(default_factory=list)
+    rows: list[WoodruffRow] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 

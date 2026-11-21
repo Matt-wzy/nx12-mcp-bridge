@@ -104,6 +104,8 @@ from nx_mcp.contracts import (
     CenterHoleQueryResult,
     ReliefGrooveColumn,
     ReliefGrooveQueryResult,
+    WoodruffRow,
+    WoodruffQueryResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -112,6 +114,7 @@ from nx_mcp.fit_tables import FitQueryError, query_fit
 from nx_mcp.keyway_tables import query_keyway
 from nx_mcp.center_hole_tables import query_center_hole
 from nx_mcp.relief_groove_tables import query_relief_groove
+from nx_mcp.woodruff_tables import query_woodruff
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3041,6 +3044,9 @@ CERTIFIED_TOOL_NAMES = {
     # 砂轮越程槽查询（GB/T 6403.5-2008 内嵌参考表五张，图1 a~f 六型式
     # ——56 班，轴工艺结构查询套装收口件，纯 Python 零 NX 流量）
     "nx_query_relief_groove",
+    # 半圆键（月牙键）键槽查询（GB/T 1098-2003/1099.1-2003 内嵌参考表
+    # 16 行——56 班，键槽查询姊妹面，纯 Python 零 NX 流量）
+    "nx_query_woodruff",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7715,6 +7721,68 @@ def create_certified_server(
             query_d=result["query_d"],
             d_segment=result["d_segment"],
             columns=[ReliefGrooveColumn(**c) for c in result["columns"]],
+            notes=result["notes"],
+            coverage=result["coverage"],
+            message=result["message"],
+        )
+
+    @mcp.tool()
+    async def nx_query_woodruff(b: float) -> WoodruffQueryResult:
+        """Look up all GB/T 1098-2003 woodruff keyway rows for one key
+        width (半圆键/月牙键槽查询, shift 56) - the pure-Python sibling
+        of nx_query_keyway. ZERO NX traffic: works without NX running
+        and never touches the bridge.
+
+        The question it answers: "the drawing calls for a woodruff key
+        6x10x25 - how deep is the shaft slot (t1) and the hub slot
+        (t2), what tolerance zones does the slot width carry (normal
+        N9/JS9, tight P9, loose H9/D10), what bottom radius, and how is
+        the key blank marked?" - the numbers a 工艺工程师 needs BEFORE
+        planning the woodruff slotting op (or to check a drawing).
+
+        b= is the EXACT nominal key width in mm (1|1.5|2|2.5|3|4|5|6|8|
+        10; 1e-6 window, no fuzzy). The 2003 revision DROPPED the
+        shaft-diameter column (like GB/T 1095), so rows are selected by
+        key width and SAME-WIDTH ROWS ALL COME BACK (b=2/3/4/6 two
+        rows, b=5 three): pick the row by the drawing's key spec (or a
+        design-handbook d mapping) - the tool never guesses a row from
+        an unsourced d mapping.
+
+        Each row carries: the normal-type key spec b*h*d1 (GB/T 1099.1,
+        official-PDF-verified 16/16) and the flat-type spec (GB/T 1099.2
+        - occasionally a different d1, e.g. 5x6.5x16 vs 5x5.2x19, both
+        keyway sources agree); slot depths t1/t2 with their +tol bands
+        (pinned per the two sources' printed rowspan structure - t2=2.8
+        legitimately appears in both the +0.1 and +0.2 bands); bottom
+        radius r min/max (164580 prints min/max transposed - arbitrated
+        to the handbook order by min<max logic); the five slot-width
+        zones DERIVED from GB/T 1800.1 at size b via the shift-54
+        machinery (normal 轴N9/毂JS9, tight 轴毂P9, loose 轴H9/毂D10 -
+        same letter set as GB/T 1095, all 15 printed band values
+        cross-checked); the key marking GB/T 1099.1 键 b*h*d1 (sourced
+        example; flat-type marking format not sourced, spec label only);
+        key tolerances from the official scan (b width one merged
+        0/-0.025 column - NOT banded h9; h and d1 h12-banded, all 32
+        band cells agree with the IT12 identity, column ownership
+        pinned by the official cell borders); chamfer s min/max.
+        Notes ride along: slot symmetry tolerance per GB/T 1184-1996
+        grade 7~9 (nominal = key width b); the (d-t1)/(d+t2) annotation
+        rule ((d-t1) deviations negated). Non-nominal b raises
+        NX_WOODRUFF_NOT_IN_TABLE naming the series instead of guessing.
+        This tool informs the process sheet - the slot itself is
+        modeled/annotated by NX (sketch-circle + nx_extrude subtract /
+        nx_create_dimension)."""
+        try:
+            result = query_woodruff(float(b))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return WoodruffQueryResult(
+            status=result["status"],
+            query_b=result["query_b"],
+            b_list=result["b_list"],
+            rows=[WoodruffRow(**r) for r in result["rows"]],
             notes=result["notes"],
             coverage=result["coverage"],
             message=result["message"],
