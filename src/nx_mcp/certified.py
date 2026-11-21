@@ -113,6 +113,7 @@ from nx_mcp.contracts import (
     ThreadUndercutResolved,
     ThreadUndercutQueryResult,
     GeneralToleranceResult,
+    GeoToleranceResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -125,6 +126,7 @@ from nx_mcp.woodruff_tables import query_woodruff
 from nx_mcp.thread_undercut_tables import query_thread_undercut
 from nx_mcp.spline_tables import query_spline
 from nx_mcp.general_tolerance_tables import query_general_tolerance
+from nx_mcp.geo_tolerance_tables import query_geo_tolerance
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3067,6 +3069,11 @@ CERTIFIED_TOOL_NAMES = {
     # ——58 班，未注公差查询面（与 fit_tolerance 注出公差面互补），
     # 纯 Python 零 NX 流量）
     "nx_query_general_tolerance",
+    # 未注形位公差查询（GB/T 1184-1996 内嵌表1直线度平面度/表2垂直
+    # 度/表3对称度/表4圆跳动——59 班，general_tolerance 的形位姊妹
+    # 面（GB/T 1804 管未注尺寸公差、GB/T 1184 管未注形位公差，图样
+    # 标注成对出现），纯 Python 零 NX 流量）
+    "nx_query_geo_tolerance",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7996,6 +8003,73 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return GeneralToleranceResult(**result)
+
+    @mcp.tool()
+    async def nx_query_geo_tolerance(
+        size: float = 0.0, table: int = 1, tol_class: str = "K"
+    ) -> GeoToleranceResult:
+        """Look up one GB/T 1184-1996 untoleranced geometrical-
+        tolerance cell for a basic length + tolerance class (未注形位
+        公差查询, shift 59) - the pure-Python sibling of
+        nx_query_general_tolerance: GB/T 1804 governs untoleranced
+        DIMENSIONS, GB/T 1184 the untoleranced GEOMETRY; the two
+        markings "GB/T 1804-m" + "GB/T 1184-K" appear together near
+        the title block of shop drawings. ZERO NX traffic: works
+        without NX running and never touches the bridge.
+
+        The question it answers: the drawing marks GB/T 1184-K and the
+        process/inspection engineer asks "this face carries no
+        flatness callout - what does the standard allow?"; or "the
+        bore is untoleranced for perpendicularity, shorter leg 80 mm
+        - how much?"; or "no runout callout on this journal - what
+        does class K permit?" - the numbers BEFORE quoting/inspecting
+        a part.
+
+        table= picks the standard's table (1 直线度和平面度, default;
+        2 垂直度; 3 对称度; 4 圆跳动). size= is the basic length the
+        table headers call 基本长度, semantics per table: table=1 the
+        line length for straightness / the longer side (or the round
+        surface's diameter) for flatness; table=2 the SHORTER side of
+        the right angle (longer side is the datum); table=3 the
+        measured (shorter) feature's length; table=4 needs NO size -
+        circular runout (radial/axial/any direction) is a single
+        value per class (H 0.1 / K 0.2 / L 0.5), and a size passed
+        with table=4 is explicitly rejected rather than silently
+        ignored. tol_class= is H/K/L (default K - the class the
+        common marking GB/T 1184-K states).
+
+        ⚠ zone semantics, unlike GB/T 1804's symmetric deviations:
+        value_mm is the tolerance-ZONE width (two-plane distance for
+        flatness/straightness/perpendicularity/symmetry, max
+        indicator movement for runout) - no upper/lower limit pair is
+        fabricated. The whole class row is echoed (row_mm /
+        row_display) so the answer stays self-documenting; 表3's
+        merged cells (H=0.5 across ALL four segments, K=0.6 across
+        ≤100 and >100~300) are arbitrated by the official print's
+        ruling lines (pixel-verified on two independent scans) and
+        pinned in tests. GB/T 1184-1996 is a cell-exact eqv adoption
+        of ISO 2768-2:1989 - no modification points (cross-family
+        identity pinned in tests, unlike GB/T 1804 表2). The standard's
+        rule-based items ride along in notes: circularity = the
+        diameter tolerance but never more than the radial runout
+        value (5.1.2), cylindricity unspecified (5.1.3), parallelism
+        = the size tolerance or the larger flatness/straightness
+        value (5.2.1), coaxiality unspecified with runout as the
+        extreme case (5.2.4), line/profile/position/angularity/total
+        runout controlled by other tolerances (第4章). Sizes outside
+        >0~3000 mm raise NX_GEO_TOL_NOT_IN_TABLE naming the envelope;
+        bad table/class, size<=0, or size with table=4 raise
+        NX_BAD_TOOL_PARAMS. This tool informs the process/inspection
+        sheet - the actual part geometry is modeled/annotated by
+        NX."""
+        try:
+            result = query_geo_tolerance(
+                float(size), int(table), str(tol_class or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return GeoToleranceResult(**result)
 
     @mcp.tool()
     async def nx_list_threads(base_dir: str = "") -> ThreadListResult:

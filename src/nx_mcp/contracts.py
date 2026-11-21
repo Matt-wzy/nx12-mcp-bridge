@@ -1605,6 +1605,57 @@ class GeneralToleranceResult(BaseModel):
     message: str = ""
 
 
+class GeoToleranceResult(BaseModel):
+    """Result of nx_query_geo_tolerance: one GB/T 1184-1996
+    untoleranced-geometrical-tolerance cell for a basic length +
+    tolerance class (未注形位公差查询, shift 59) - the pure-Python
+    sibling of nx_query_general_tolerance (GB/T 1804 governs the
+    untoleranced DIMENSIONS, GB/T 1184 the untoleranced GEOMETRY;
+    the two markings "GB/T 1804-m" + "GB/T 1184-K" appear together
+    on shop drawings). ZERO NX traffic: works without NX running.
+
+    table= picks the standard's table (1 straightness+flatness with
+    the 6-segment basic-length row, 2 perpendicularity by the SHORTER
+    leg of the right angle, 3 symmetry by the measured (shorter)
+    feature length, 4 circular runout - size-independent). size= is
+    that basic length in mm; table=4 takes no size (explicitly
+    rejected when given - the standard's runout row is a single
+    value per class). tol_class= is H/K/L (default K - the class the
+    common marking GB/T 1184-K states).
+
+    ⚠ zone semantics, unlike GB/T 1804's symmetric deviations:
+    value_mm is the tolerance-ZONE width (distance between the two
+    planes of a flatness zone, diametral zone of a symmetry run,
+    max indicator reading for runout) - upper/lower limit pairs are
+    intentionally absent, never fabricated. The whole class row is
+    echoed (row_mm / row_display) so the answer stays
+    self-documenting; 表3's merged cells (H=0.5 across all four
+    segments, K=0.6 across ≤100 and >100~300) are arbitrated by the
+    official print's ruling lines (pixel-verified) and pinned in
+    tests. GB/T 1184-1996 is a cell-exact eqv adoption of ISO
+    2768-2:1989 - no modification points (pinned as a cross-family
+    identity test, unlike GB/T 1804 表2). Sizes outside >0~3000 mm
+    raise NX_GEO_TOL_NOT_IN_TABLE; bad table/class or size<=0 raise
+    NX_BAD_TOOL_PARAMS. This tool informs the process/inspection
+    sheet - the actual geometry is modeled/annotated by NX."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    table: int = 1
+    table_cn: str = ""
+    query_size: float | None = None
+    tol_class: str = ""
+    class_cn: str = ""
+    segment: str | None = None
+    value_mm: float = 0.0
+    value_display: str = ""
+    row_display: dict[str, str] = Field(default_factory=dict)
+    row_mm: dict[str, float] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽

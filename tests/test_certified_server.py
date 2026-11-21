@@ -7274,3 +7274,121 @@ async def test_query_general_tolerance_envelopes():
                                         {"size": 0.0})
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 未注形位公差查询 (nx_query_geo_tolerance, shift 59) --------------------
+
+@pytest.mark.asyncio
+async def test_query_geo_tolerance_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；size=200 缺省 K 级表1
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 200.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 1 and sc["table_cn"] == "直线度和平面度"
+    assert sc["segment"] == ">100~300"
+    assert sc["tol_class"] == "K" and sc["class_cn"] == "K 级"
+    # 公差带宽度语义：单值，无 ±极限尺寸对
+    assert sc["value_mm"] == 0.4 and sc["value_display"] == "0.4"
+    assert sc["row_mm"] == {"H": 0.2, "K": 0.4, "L": 0.8}
+    assert "GB/T 1184-K" in "\n".join(sc["notes"])
+    assert "公差带宽度" in sc["message"]
+    assert "GB/T 1184-1996" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_geo_tolerance_sym_merged_contract():
+    # 表3 对称度合并格（官方分格线像素钉死）：K 级 >100~300 → 0.6
+    # （与 ≤100 共值合并格）；H 全段 0.5
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 200.0, "table": 3})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 3 and sc["table_cn"] == "对称度"
+    assert sc["segment"] == ">100~300"
+    assert sc["value_mm"] == 0.6
+    assert sc["row_mm"] == {"H": 0.5, "K": 0.6, "L": 1.0}
+    joined = "\n".join(sc["notes"])
+    assert "合并格" in joined and "跨" in joined
+
+
+@pytest.mark.asyncio
+async def test_query_geo_tolerance_runout_contract():
+    # 表4 圆跳动：无 size（缺省 0.0 不触发拒绝）——K 级 0.2 与长度无关
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"table": 4})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 4 and sc["table_cn"] == "圆跳动"
+    assert sc["query_size"] is None and sc["segment"] is None
+    assert sc["value_mm"] == 0.2
+    assert sc["row_mm"] == {"H": 0.1, "K": 0.2, "L": 0.5}
+    assert "与基本长度无关" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_geo_tolerance_envelopes():
+    # 覆盖外 / 坏等级 / 表4+size / size<=0 / 坏表号 五面信封，全过桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 3500.0})
+    assert result.is_error is True
+    assert "NX_GEO_TOL_NOT_IN_TABLE" in result.content[0].text
+    assert "3000" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 80.0, "tol_class": "x"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 50.0, "table": 4})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "与基本长度无关" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 0.0, "table": 2})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_geo_tolerance",
+                                        {"size": 80.0, "table": 9})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "圆跳动" in result.content[0].text
