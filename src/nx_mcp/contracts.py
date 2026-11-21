@@ -1337,6 +1337,57 @@ class CenterHoleQueryResult(BaseModel):
     message: str = ""
 
 
+class ReliefGrooveColumn(BaseModel):
+    """One selectable column of a GB/T 6403.5-2008 relief-groove table.
+
+    表1 (回转面及端面): the nine b1 columns are the selectable variants -
+    each entry carries the column's own b1/b2/h/r; the d range it applies
+    to rides in seg_text. 表2~表5: one entry per selected row, with b/h/r
+    (b1/b2 stay 0 - those tables have no b1/b2 split)."""
+    model_config = ConfigDict(extra="forbid")
+
+    index: int = 0
+    seg_text: str = ""
+    b1_mm: float = 0.0
+    b2_mm: float = 0.0
+    h_mm: float = 0.0
+    r_mm: float = 0.0
+    b_mm: float = 0.0
+
+
+class ReliefGrooveQueryResult(BaseModel):
+    """Result of nx_query_relief_groove: one GB/T 6403.5-2008
+    grinding-wheel relief groove selection (砂轮越程槽查询, shift 56) -
+    pure-Python sibling of nx_query_center_hole (zero NX traffic, works
+    without NX running).
+
+    table= picks the standard's table (1 回转面及端面 default / 2 平面 /
+    3 V形 / 4 燕尾导轨 / 5 矩形导轨). table=1 takes kind= A磨外圆 /
+    B磨内圆 / C磨外端面 / D磨内端面 / E磨外圆及端面 / F磨内圆及端面
+    (the 图1 a~f types) and d= the workpiece diameter - ANY positive d
+    resolves (the four d ranges tile the axis), returning ALL columns of
+    the segment (2.3 条: one groove spec may serve several diameters;
+    2.4 条: large diameters may take a smaller spec - picking within the
+    segment is the process engineer's call). 表2/表3 select by groove
+    width b (exact nominal 2/3/4/5); 表4/表5 select by guide-rail height
+    H (表4: ≤5 range + exact series 6~80; 表5: exact series 8~100) -
+    non-nominals raise NX_RELIEF_GROOVE_NOT_IN_TABLE instead of
+    guessing."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    table: int = 1
+    table_cn: str = ""
+    query_kind: str = ""
+    kind_cn: str = ""
+    query_d: float = 0.0
+    d_segment: str = ""
+    columns: list[ReliefGrooveColumn] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 

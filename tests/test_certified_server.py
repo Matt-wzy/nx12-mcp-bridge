@@ -6760,3 +6760,107 @@ async def test_query_center_hole_bad_kind_envelope():
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
     for letter in ("A", "B", "C", "R"):
         assert letter in result.content[0].text
+
+
+# ---- 砂轮越程槽查询 (nx_query_relief_groove, shift 56) ---------------------
+
+@pytest.mark.asyncio
+async def test_query_relief_groove_contract_zero_traffic():
+    # 纯 Python 查表（fit/thread/keyway/center_hole 查询同款）：桥零调用，
+    # NX 不在运行也可用；表1 d=25 落 >10~50 段、段内 2 列全回
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_relief_groove", {"d": 25.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 1 and sc["table_cn"] == "回转面及端面"
+    assert sc["query_kind"] == "A" and sc["kind_cn"] == "磨外圆"
+    assert sc["d_segment"] == ">10~50"
+    cols = sc["columns"]
+    assert len(cols) == 2
+    assert (cols[0]["index"], cols[0]["b1_mm"], cols[0]["h_mm"],
+            cols[0]["r_mm"], cols[0]["b2_mm"]) == (4, 2.0, 0.3, 0.8, 4.0)
+    assert (cols[1]["index"], cols[1]["b1_mm"], cols[1]["h_mm"],
+            cols[1]["r_mm"]) == (5, 3.0, 0.4, 1.0)
+    assert "r≤3h" in "".join(sc["notes"])
+    assert "GB/T 6403.5-2008" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_relief_groove_t4_guide_rail_contract():
+    # 表4 燕尾导轨：H=12 落 10~16 组，b=h=3、r=1.0（b/h 同值同跨双源钉死）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_relief_groove", {"d": 12.0, "table": 4})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table"] == 4 and sc["table_cn"] == "燕尾导轨"
+    assert sc["d_segment"] == "10~16"
+    col = sc["columns"][0]
+    assert (col["b_mm"], col["h_mm"], col["r_mm"]) == (3.0, 3.0, 1.0)
+    assert "α=30°~60°" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_relief_groove_not_in_table_envelope():
+    # 表5 H 非系列值显式拒绝（绝不硬造），消息点名系列
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_relief_groove", {"d": 45.0, "table": 5})
+
+    assert result.is_error is True
+    assert "NX_RELIEF_GROOVE_NOT_IN_TABLE" in result.content[0].text
+    assert "8, 10, 12" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_relief_groove_bad_params_envelope():
+    # kind= 只属于表1；非法 table 点名五张表；坏 kind 点名 A~F 六字母
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_relief_groove", {"d": 3.0, "table": 2, "kind": "B"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "kind" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_relief_groove", {"d": 25.0, "table": 6})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    for name in ("回转面及端面", "平面", "V形", "燕尾导轨", "矩形导轨"):
+        assert name in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_relief_groove", {"d": 25.0, "kind": "X"})
+    assert result.is_error is True
+    for letter in ("A", "B", "C", "D", "E", "F"):
+        assert letter in result.content[0].text

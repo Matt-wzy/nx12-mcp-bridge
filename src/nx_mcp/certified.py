@@ -102,6 +102,8 @@ from nx_mcp.contracts import (
     FitQueryResult,
     CenterHoleColumn,
     CenterHoleQueryResult,
+    ReliefGrooveColumn,
+    ReliefGrooveQueryResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -109,6 +111,7 @@ from nx_mcp.contracts import (
 from nx_mcp.fit_tables import FitQueryError, query_fit
 from nx_mcp.keyway_tables import query_keyway
 from nx_mcp.center_hole_tables import query_center_hole
+from nx_mcp.relief_groove_tables import query_relief_groove
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3035,6 +3038,9 @@ CERTIFIED_TOOL_NAMES = {
     # 中心孔查询（GB/T 145-2001 内嵌参考表 A/B/C/R 四型，GB/T 4459.5
     # 标注对——55 班，纯 Python 零 NX 流量）
     "nx_query_center_hole",
+    # 砂轮越程槽查询（GB/T 6403.5-2008 内嵌参考表五张，图1 a~f 六型式
+    # ——56 班，轴工艺结构查询套装收口件，纯 Python 零 NX 流量）
+    "nx_query_relief_groove",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7637,6 +7643,79 @@ def create_certified_server(
             marking=result["marking"],
             notes=result["notes"],
             d_list=result["d_list"],
+            coverage=result["coverage"],
+            message=result["message"],
+        )
+
+    @mcp.tool()
+    async def nx_query_relief_groove(
+        d: float, table: int = 1, kind: str = "A"
+    ) -> ReliefGrooveQueryResult:
+        """Look up one GB/T 6403.5-2008 grinding-wheel relief groove
+        selection (砂轮越程槽查询, shift 56) - the pure-Python closure of
+        the shaft-process query suite (nx_query_fit_tolerance /
+        nx_query_keyway / nx_query_center_hole / this). ZERO NX traffic:
+        works without NX running and never touches the bridge.
+
+        The question it answers: "the Ø25 shaft gets a grinding pass -
+        how wide/deep is the relief groove on the cylinder (or the
+        shoulder face, or the combined L-groove), what bottom radius,
+        and which groove spec applies to a Ø80 journal on the same
+        part?" - the numbers a 工艺工程师 needs BEFORE planning the
+        grinding op (or to sanity-check a drawing).
+
+        table= picks the standard's table:
+          - 1 (default) 回转面及端面: d= is the workpiece diameter in mm
+            (shaft for A/C/E, bore for B/D/F); kind= picks the 图1 type:
+            "A" 磨外圆 (default, groove width b1) / "B" 磨内圆 (width b2)
+            / "C" 磨外端面 / "D" 磨内端面 (axial width b1, radial depth
+            h) / "E" 磨外圆及端面 (both legs b1) / "F" 磨内圆及端面
+            (cylinder leg b2, face leg b1). The four d ranges (≤10 /
+            >10~50 / >50~100 / >100) tile every positive d, and the
+            segment's ALL columns come back (2~3 candidates): 2.3 条
+            allows one spec for several diameters, 2.4 条 allows large
+            diameters to take a smaller spec - picking within the
+            segment is the engineer's call.
+          - 2 平面: d= is the groove width b (exact nominal 2/3/4/5)
+            -> r, depth H=0.5~1.0 (figure note).
+          - 3 V形: d= is b (exact nominal 2/3/4/5) -> h, r.
+          - 4 燕尾导轨: d= is the guide-rail height H (0<H≤5 as a range,
+            else exact series 6/8/10/12/16/20/25/32/40/50/63/80)
+            -> b=h, r; 燕尾斜角 α=30°~60°.
+          - 5 矩形导轨: d= is H (exact series 8/10/12/16/20/25/32/40/
+            50/63/80/100) -> b, h, r (groove flank 45°).
+        kind= only applies to table=1 (A~F, case-insensitive).
+
+        The data is triple-sourced (official 2008 standard PDF scan with
+        per-cell pixel-verified spans + mechtool.cn 1986 full-text HTML
+        colspans + ml21.com colspans; archives in work/tmp_relief/). Two
+        transcription defects were arbitrated: the scanned reprint drops
+        the ">" glyphs in 表1's d row (pinned back per the two HTML
+        sources + range-tiling logic - ≤10 / >10~50 / >50~100 / >100),
+        and ml21's d row spuriously excludes the b1=0.6 column from
+        ≤10 (pinned to INCLUDE it per the official cell borders +
+        mechtool colspan). Notes 1/2 (no sharp corners; r≤3h) and
+        clauses 2.3/2.4/2.5 ride along. Non-nominal b/H (表2~表5) raises
+        NX_RELIEF_GROOVE_NOT_IN_TABLE naming the series instead of
+        guessing. This tool informs the process sheet - the groove
+        itself is modeled/annotated by NX (nx_create_note /
+        nx_create_dimension / sketch-extrude or revolve)."""
+        try:
+            result = query_relief_groove(int(table), float(d), str(kind or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return ReliefGrooveQueryResult(
+            status=result["status"],
+            table=result["table"],
+            table_cn=result["table_cn"],
+            query_kind=result["query_kind"],
+            kind_cn=result["kind_cn"],
+            query_d=result["query_d"],
+            d_segment=result["d_segment"],
+            columns=[ReliefGrooveColumn(**c) for c in result["columns"]],
+            notes=result["notes"],
             coverage=result["coverage"],
             message=result["message"],
         )
