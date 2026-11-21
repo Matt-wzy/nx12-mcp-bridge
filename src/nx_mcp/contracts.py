@@ -1453,6 +1453,94 @@ class WoodruffQueryResult(BaseModel):
     message: str = ""
 
 
+class ThreadRunoutRow(BaseModel):
+    """One GB/T 3-1997 run-out/shoulder row (收尾 x / 肩距 a, shift 57).
+
+    external 表1: x 一般/短的 + a 一般/长的/短的 (five values);
+    internal 表3: X 一般/短的 + A 一般/长的 (a_short stays 0 - the
+    internal table has no 短的 shoulder column)."""
+    model_config = ConfigDict(extra="forbid")
+
+    x_general_mm: float = 0.0
+    x_short_mm: float = 0.0
+    a_general_mm: float = 0.0
+    a_long_mm: float = 0.0
+    a_short_mm: float = 0.0
+
+
+class ThreadUndercutRow(BaseModel):
+    """One GB/T 3-1997 undercut row (退刀槽, shift 57).
+
+    Column names follow each table's own figure (列名按各型自己的型式图
+    回显不摊平, center_hole discipline): external 表2 fills g2_max (槽宽
+    上限 ≈3P) / g1_min (槽宽下限) / dg_expr ("d-3" style tabulated
+    expression) / dg_offset / r (槽底圆角); internal 表4 fills
+    G1_general / G1_short (槽宽 =4P/=2P) / Dg_expr ("D+0.3"/"D+0.5")
+    / R. The unused side's fields stay 0/""."""
+    model_config = ConfigDict(extra="forbid")
+
+    g2_max_mm: float = 0.0
+    g1_min_mm: float = 0.0
+    dg_expr: str = ""
+    dg_offset_mm: float = 0.0
+    r_mm: float = 0.0
+    G1_general_mm: float = 0.0
+    G1_short_mm: float = 0.0
+    Dg_expr: str = ""
+    Dg_offset_mm: float = 0.0
+    R_mm: float = 0.0
+
+
+class ThreadUndercutResolved(BaseModel):
+    """The resolved undercut diameter with its tolerance band (shift 57).
+
+    external: dg = nominal - dg_offset, band h13 (nominal > 3mm) / h12
+    (nominal <= 3mm) - the code selection rides on the thread nominal
+    per 表2 注2, the IT band width is DERIVED at the resolved diameter
+    via fit_tables (GB/T 1800.1 single source, never transcribed).
+    internal: Dg = nominal + Dg_offset, band H13."""
+    model_config = ConfigDict(extra="forbid")
+
+    diameter_mm: float = 0.0
+    tol_code: str = ""
+    es_um: float = 0.0
+    ei_um: float = 0.0
+    upper_mm: float = 0.0
+    lower_mm: float = 0.0
+    segment: str = ""
+    source: str = ""
+
+
+class ThreadUndercutQueryResult(BaseModel):
+    """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
+    undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽
+    查询, shift 57) - pure-Python sibling of nx_query_relief_groove
+    (zero NX traffic, works without NX running).
+
+    pitch= is the exact-nominal thread pitch P in mm (1e-6 window, no
+    fuzzy); side= picks external (表1+表2, default) or internal (表3+
+    表4). Pitches below the undercut tables' start (表2 self P=0.25,
+    表4 self P=0.5) return the runout row with undercut=null plus an
+    explicit note - never a fabricated groove. nominal= (thread
+    nominal d/D, optional) resolves the actual undercut diameter with
+    its derived tolerance band. Non-nominal pitch raises
+    NX_THREAD_UNDERCUT_NOT_IN_TABLE naming the series instead of
+    guessing."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    side: Literal["external", "internal"] = "external"
+    side_cn: str = ""
+    query_pitch: float = 0.0
+    nominal: float = 0.0
+    runout: ThreadRunoutRow = Field(default_factory=ThreadRunoutRow)
+    undercut: ThreadUndercutRow | None = None
+    resolved: ThreadUndercutResolved | None = None
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class StockListRow(BaseModel):
     """One body's blank-stock spec row of nx_export_stock_list (下料清单).
 

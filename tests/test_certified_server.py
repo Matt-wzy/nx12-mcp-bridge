@@ -6953,3 +6953,141 @@ async def test_query_woodruff_bad_b_envelope():
 
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 螺纹收尾/肩距/退刀槽查询 (nx_query_thread_undercut, shift 57) ----------
+
+@pytest.mark.asyncio
+async def test_query_thread_undercut_contract_zero_traffic():
+    # 纯 Python 查表（fit/keyway/center_hole/relief/woodruff 查询同款）：
+    # 桥零调用，NX 不在运行也可用；外螺纹 P=2 nominal=30 全字段钉值
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut",
+            {"pitch": 2.0, "side": "external", "nominal": 30.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["side"] == "external" and sc["side_cn"] == "外螺纹"
+    assert sc["query_pitch"] == 2.0 and sc["nominal"] == 30.0
+    run = sc["runout"]
+    assert (run["x_general_mm"], run["x_short_mm"], run["a_general_mm"],
+            run["a_long_mm"], run["a_short_mm"]) == (5.0, 2.5, 6.0, 8.0, 4.0)
+    u = sc["undercut"]
+    assert (u["g2_max_mm"], u["g1_min_mm"], u["dg_expr"],
+            u["dg_offset_mm"], u["r_mm"]) == (6.0, 3.4, "d-3", 3.0, 1.0)
+    rv = sc["resolved"]
+    assert (rv["diameter_mm"], rv["tol_code"], rv["es_um"], rv["ei_um"],
+            rv["upper_mm"], rv["lower_mm"]) == (27.0, "h13", 0.0, -330.0,
+                                                27.0, 26.67)
+    assert "α 不应小于 30°" in "".join(sc["notes"])
+    assert "GB/T 3-1997" in sc["message"] and "dg=27 h13" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_thread_undercut_internal_contract():
+    # 内螺纹 P=2 nominal=20：G1 一般/短的 + Dg=D+0.5 + H13 +330/0
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut",
+            {"pitch": 2.0, "side": "internal", "nominal": 20.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["side"] == "internal" and sc["side_cn"] == "内螺纹"
+    run = sc["runout"]
+    assert (run["x_general_mm"], run["x_short_mm"], run["a_general_mm"],
+            run["a_long_mm"], run["a_short_mm"]) == (8.0, 4.0, 10.0, 16.0, 0.0)
+    u = sc["undercut"]
+    assert (u["G1_general_mm"], u["G1_short_mm"], u["Dg_expr"],
+            u["R_mm"]) == (8.0, 4.0, "D+0.5", 1.0)
+    rv = sc["resolved"]
+    assert (rv["diameter_mm"], rv["tol_code"], rv["es_um"], rv["ei_um"],
+            rv["upper_mm"], rv["lower_mm"]) == (20.5, "H13", 330.0, 0.0,
+                                                20.83, 20.5)
+    assert "120°" in "".join(sc["notes"])
+    assert "Dg=20.5 H13" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_thread_undercut_p020_no_undercut_contract():
+    # P=0.2 在表2 无行（表2 自 0.25 起）：runout 照回 + undercut=null +
+    # notes 点名（不硬造）；resolved 亦为 null
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut", {"pitch": 0.2})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["runout"]["x_general_mm"] == 0.5
+    assert sc["undercut"] is None and sc["resolved"] is None
+    assert any("表2" in n and "0.25" in n for n in sc["notes"])
+
+
+@pytest.mark.asyncio
+async def test_query_thread_undercut_not_in_table_envelope():
+    # 螺距非公称（1.1）显式拒绝（绝不硬造），消息点名系列
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut", {"pitch": 1.1})
+
+    assert result.is_error is True
+    assert "NX_THREAD_UNDERCUT_NOT_IN_TABLE" in result.content[0].text
+    assert "0.2" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_thread_undercut_bad_params_envelope():
+    # side 非法点名两合法值；pitch<=0 拒绝；nominal 超 IT 包络拒绝
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut", {"pitch": 2.0, "side": "foo"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "external" in result.content[0].text
+    assert "internal" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut", {"pitch": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "nx_query_thread_undercut",
+            {"pitch": 2.0, "nominal": 600.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "0~500" in result.content[0].text

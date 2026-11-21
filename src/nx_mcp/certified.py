@@ -106,6 +106,10 @@ from nx_mcp.contracts import (
     ReliefGrooveQueryResult,
     WoodruffRow,
     WoodruffQueryResult,
+    ThreadRunoutRow,
+    ThreadUndercutRow,
+    ThreadUndercutResolved,
+    ThreadUndercutQueryResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -115,6 +119,7 @@ from nx_mcp.keyway_tables import query_keyway
 from nx_mcp.center_hole_tables import query_center_hole
 from nx_mcp.relief_groove_tables import query_relief_groove
 from nx_mcp.woodruff_tables import query_woodruff
+from nx_mcp.thread_undercut_tables import query_thread_undercut
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3047,6 +3052,9 @@ CERTIFIED_TOOL_NAMES = {
     # 半圆键（月牙键）键槽查询（GB/T 1098-2003/1099.1-2003 内嵌参考表
     # 16 行——56 班，键槽查询姊妹面，纯 Python 零 NX 流量）
     "nx_query_woodruff",
+    # 螺纹收尾/肩距/退刀槽查询（GB/T 3-1997 内嵌参考表四张——57 班，
+    # 越程槽姊妹件/车螺纹工序查询面，纯 Python 零 NX 流量）
+    "nx_query_thread_undercut",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -7783,6 +7791,77 @@ def create_certified_server(
             query_b=result["query_b"],
             b_list=result["b_list"],
             rows=[WoodruffRow(**r) for r in result["rows"]],
+            notes=result["notes"],
+            coverage=result["coverage"],
+            message=result["message"],
+        )
+
+    @mcp.tool()
+    async def nx_query_thread_undercut(
+        pitch: float, side: str = "external", nominal: float = 0.0
+    ) -> ThreadUndercutQueryResult:
+        """Look up the GB/T 3-1997 thread run-out + undercut row pair for
+        one exact-nominal pitch (螺纹收尾/肩距/退刀槽查询, shift 57) -
+        the pure-Python sibling of nx_query_relief_groove. ZERO NX
+        traffic: works without NX running and never touches the bridge.
+
+        The question it answers: "before turning the M30x2 thread - how
+        wide is the undercut, what diameter does the groove bottom get
+        turned to (and which tolerance code), what bottom radius, how
+        long is the thread run-out and the shoulder?" - the numbers a
+        工艺工程师 needs BEFORE planning the turning/tapping op (or to
+        sanity-check a drawing).
+
+        pitch= is the EXACT nominal thread pitch P in mm (1e-6 window,
+        no fuzzy). side= picks the table pair:
+          - "external" (default) 表1 收尾/肩距 (x 一般/短的 + a 一般/
+            长的/短的) + 表2 退刀槽 (g2 max width ~3P / g1 min width /
+            groove diameter dg=d-offset / bottom radius r);
+          - "internal" 表3 收尾/肩距 (X 一般/短的 + A 一般/长的 - the
+            internal table has no 短的 shoulder) + 表4 退刀槽 (G1 一般/
+            短的 width / groove diameter Dg=D+0.3 (P<=0.8) or D+0.5
+            (P>=1) / radius R).
+        nominal= (optional, thread nominal diameter d/D in mm) resolves
+        the actual groove diameter and its tolerance band: external dg
+        carries h13 (d>3mm) / h12 (d<=3mm) per 表2 注2 - the code
+        selection rides on the thread nominal, the band width is
+        DERIVED from GB/T 1800.1 at the resolved diameter via
+        fit_tables (never transcribed); internal Dg carries H13.
+
+        The data is triple-sourced (official GB/T 3-1997 standard scan
+        as the primary source + 164580 + finesz HTML tables; archives
+        in work/tmp_threadrelief/). Tables 2/3/4 agree cell-for-cell
+        across all three; 表1's P=1.75 runout is the one dispute - both
+        HTML sources print 1.3 (shared transcription chain) while the
+        official scan pins 4.3 at 600dpi (consistent with the ~2.5P
+        reference) - two HTML sources agreeing is NOT correctness, the
+        official original arbitrates. 表2's P=5.5 g2=17.5 (breaking the
+        ~3P pattern at 16.5) is the standard's own quirk, transcribed
+        as printed. Pitches below the undercut tables' start (表2 self
+        P=0.25, 表4 self P=0.5) return the runout row with
+        undercut=null plus an explicit note - never a fabricated
+        groove. Non-nominal pitch raises NX_THREAD_UNDERCUT_NOT_IN_TABLE
+        naming the series instead of guessing. This tool informs the
+        process sheet - the groove itself is modeled by NX (sketch +
+        nx_extrude subtract / nx_create_symb_thread)."""
+        try:
+            result = query_thread_undercut(
+                float(pitch), str(side or ""), float(nominal))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return ThreadUndercutQueryResult(
+            status=result["status"],
+            side=result["side"],
+            side_cn=result["side_cn"],
+            query_pitch=result["query_pitch"],
+            nominal=result["nominal"],
+            runout=ThreadRunoutRow(**result["runout"]),
+            undercut=(ThreadUndercutRow(**result["undercut"])
+                      if result["undercut"] is not None else None),
+            resolved=(ThreadUndercutResolved(**result["resolved"])
+                      if result["resolved"] is not None else None),
             notes=result["notes"],
             coverage=result["coverage"],
             message=result["message"],
