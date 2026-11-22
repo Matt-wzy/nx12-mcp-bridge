@@ -1694,6 +1694,78 @@ class CounterboreResult(BaseModel):
     message: str = ""
 
 
+class CountersinkResult(BaseModel):
+    """Result of nx_query_countersink: one GB/T 152.2-2014 countersink
+    row for an exact-nominal size (沉头螺钉用沉孔查询, shift 60) - the
+    pure-Python query face for 90° countersunk-screw holes (zero NX
+    traffic, works without NX running).
+
+    nominal= is the 公称规格 in mm (1.6~10, exact-nominal 1e-6 window,
+    never fuzzy); one row covers BOTH the M countersunk/raised screw
+    and the ST self-tapping thread sharing that size (thread_m /
+    thread_st echo which, either may be null). The row carries
+    dh_min/dh_max (通孔 min=nominal per GB/T 5277 medium assembly
+    H13, max pinned derivable as min + IT13 band) and Dc_min/Dc_max
+    (沉孔口径 - the 2014 edition gives a toleranced RANGE, unlike the
+    1988 d2(H13) single value) plus t_approx (锪孔深度近似值).
+    90°±1° countersink angle and the drawing's coaxiality frame
+    (◎ φIT12|A - countersink coaxial with the through hole) ride in
+    the notes; the marking is 沉孔 GB/T 152.2-<nominal>. The 2014
+    edition CANCELLED M12/M14/M16/M20 (official foreword) - sizes
+    outside 1.6~10 raise NX_COUNTERSINK_NOT_IN_TABLE naming the
+    series; never a fabricated 1988 value. nominal<=0 raises
+    NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    nominal: float = 0.0
+    thread_m: str | None = None
+    thread_st: str | None = None
+    dh_min_mm: float = 0.0
+    dh_max_mm: float = 0.0
+    dc_min_mm: float = 0.0
+    dc_max_mm: float = 0.0
+    t_approx_mm: float = 0.0
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
+class SpotfaceResult(BaseModel):
+    """Result of nx_query_spotface: one GB/T 152.4-1988 hex-bolt/nut
+    spot-face row for an exact-nominal thread size (六角头螺栓和六角
+    螺母用沉孔查询, shift 60) - the pure-Python query face for
+    spotting/through-hole drilling under hex bolts and nuts (zero NX
+    traffic, works without NX running).
+
+    nominal= is the thread M size in mm (1.6~64, exact-nominal 1e-6
+    window, never fuzzy). The row carries d2 (锪平直径, spot-face
+    diameter, band H15), d1 (通孔直径 - cell-exact GB/T 5277 medium
+    assembly series, H13) and d3 - the diameter the standard's figure
+    marks between the spot face and the through hole with NO verbal
+    definition; d3 is "—" below M12 and comes back null with an
+    explicit note - never a fabricated value. This standard has NO
+    numeric t column (spot-face depth is a process guarantee - the
+    transcribed table note says a flat annulus perpendicular to the
+    through-hole axis is all that is required). Values are arbitrated
+    from two independent handbook transcriptions (cell-for-cell) plus
+    structural identities: d1 == GB/T 5277 medium (28/28),
+    d3 == the shift-59b official-arbitrated 152.3 values at shared
+    sizes, d2 >= hex across-flats everywhere. Non-nominal sizes raise
+    NX_SPOTFACE_NOT_IN_TABLE naming the series; nominal<=0 raises
+    NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    nominal: float = 0.0
+    d2_mm: float = 0.0
+    d3_mm: float | None = None
+    d1_mm: float = 0.0
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽

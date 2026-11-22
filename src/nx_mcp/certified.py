@@ -115,6 +115,8 @@ from nx_mcp.contracts import (
     GeneralToleranceResult,
     GeoToleranceResult,
     CounterboreResult,
+    CountersinkResult,
+    SpotfaceResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -129,6 +131,8 @@ from nx_mcp.spline_tables import query_spline
 from nx_mcp.general_tolerance_tables import query_general_tolerance
 from nx_mcp.geo_tolerance_tables import query_geo_tolerance
 from nx_mcp.counterbore_tables import query_counterbore
+from nx_mcp.countersink_tables import query_countersink
+from nx_mcp.spotface_tables import query_spotface
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3081,6 +3085,14 @@ CERTIFIED_TOOL_NAMES = {
     # （openstd 官方确认现行；152.2 现行为 2014 版留 v2），纯
     # Python 零 NX 流量）
     "nx_query_counterbore",
+    # 沉头螺钉用沉孔查询（GB/T 152.2-2014 官方原件内嵌表1 11 行，
+    # dh/Dc 双列 min~max+t≈，M/ST 同行共用——60 班，90° 锥口钻/锪
+    # 查询面，纯 Python 零 NX 流量）
+    "nx_query_countersink",
+    # 六角头螺栓和六角螺母用沉孔查询（GB/T 152.4-1988 内嵌 28 规格
+    # d2(H15)/d3/d1(H13)——60 班，锪平+过孔查询面，openstd 确认
+    # 88 现行，双转录+三重结构恒等式仲裁，纯 Python 零 NX 流量）
+    "nx_query_spotface",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8120,6 +8132,96 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return CounterboreResult(**result)
+
+    @mcp.tool()
+    async def nx_query_countersink(nominal: float) -> CountersinkResult:
+        """Look up one GB/T 152.2-2014 countersink row for an exact
+        nominal size (沉头螺钉用沉孔查询, shift 60) - the pure-Python
+        query face for 90° countersunk-screw holes (zero NX traffic,
+        works without NX running).
+
+        The question it answers: the part carries an M4 countersunk
+        screw and the process engineer asks "how big is the 90°
+        countersink mouth, how deep, and what drill for the through
+        hole?" - the numbers BEFORE programming the drilling/spoting
+        op.
+
+        nominal= is the 公称规格 in mm - pass 4 for the M4 row
+        (exact-nominal, 1e-6 window, never fuzzy). One row covers
+        BOTH the countersunk/raised screw thread (M) and the
+        self-tapping thread (ST) sharing that size - thread_m /
+        thread_st echo which specs the row serves (either may be
+        null; e.g. 5.5 is ST5.5 only). The row carries dh_min/dh_max
+        (通孔: min = the nominal, the GB/T 5277 medium-assembly series
+        H13; max is pinned derivable as min + IT13 band) and
+        Dc_min/Dc_max (沉孔口径: the 2014 edition gives a toleranced
+        RANGE - unlike the 1988 d2(H13) single value) plus
+        t_approx_mm (锪孔深度近似值). 90°±1° countersink angle and the
+        figure's coaxiality frame (◎ φIT12|A - the countersink must
+        be coaxial with the through hole, datum A) ride in the notes;
+        the marking per clause 4 is 沉孔 GB/T 152.2-<nominal>.
+
+        ⚠ the 2014 edition CANCELLED M12/M14/M16/M20 (official
+        foreword - "取消 M12、M14、M16 和 M20，增加 5.5 mm 的规格")
+        and moved wood-screw countersinks to GB/T 152.5 - sizes
+        outside 1.6~10 raise NX_COUNTERSINK_NOT_IN_TABLE naming the
+        series and the cancellation (never a fabricated 1988 value;
+        follow the drawing/company spec for larger countersinks);
+        nominal<=0 raises NX_BAD_TOOL_PARAMS. This tool informs the
+        process sheet - the actual holes are modeled/annotated by
+        NX."""
+        try:
+            result = query_countersink(float(nominal))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return CountersinkResult(**result)
+
+    @mcp.tool()
+    async def nx_query_spotface(nominal: float) -> SpotfaceResult:
+        """Look up one GB/T 152.4-1988 hex-bolt/nut spot-face row for
+        an exact-nominal thread size (六角头螺栓和六角螺母用沉孔查询,
+        shift 60) - the pure-Python query face for spotting and
+        through-hole drilling under hex bolts and nuts (zero NX
+        traffic, works without NX running).
+
+        The question it answers: the fixture plate carries an M12 hex
+        bolt / nut and the process engineer asks "how big do I spot
+        face (锪平), what drill for the through hole?" - the numbers
+        BEFORE programming the op.
+
+        nominal= is the thread M size in mm - pass 12 for M12
+        (exact-nominal, 1e-6 window, never fuzzy). The row carries
+        d2 = 锪平直径 (spot-face diameter for the bolt head / nut
+        bearing surface, band H15), d1 = 通孔直径 (cell-exact GB/T
+        5277 medium-assembly series, H13 - the drill size) and d3 -
+        the diameter the standard's figure marks between the spot
+        face and the through hole, with NO verbal definition in the
+        standard; d3 prints as "—" below M12 and comes back null with
+        an explicit note - never a fabricated value. This standard
+        has NO numeric t column: the spot-face depth is a process
+        guarantee (transcribed table note: just produce a flat
+        annulus perpendicular to the through-hole axis) - unlike
+        152.3's cylindrical-head counterbore where t is dimensioned.
+
+        openstd confirms GB/T 152.4-1988 is the CURRENT edition (the
+        AI-summary claim of a "152.4-2020" was checked and proven
+        wrong); the values are arbitrated from two independent
+        handbook transcriptions agreeing cell-for-cell plus
+        structural identities (d1 == GB/T 5277 medium 28/28, d3 ==
+        the official-arbitrated 152.3 values at shared sizes, d2 >=
+        hex across-flats everywhere). Sizes outside M1.6~M64 raise
+        NX_SPOTFACE_NOT_IN_TABLE naming the series; nominal<=0 raises
+        NX_BAD_TOOL_PARAMS. This tool informs the process sheet - the
+        actual holes are modeled/annotated by NX."""
+        try:
+            result = query_spotface(float(nominal))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return SpotfaceResult(**result)
 
     @mcp.tool()
     async def nx_list_threads(base_dir: str = "") -> ThreadListResult:

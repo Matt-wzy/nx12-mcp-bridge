@@ -7493,3 +7493,119 @@ async def test_query_counterbore_envelopes():
                                         {"nominal": 0.0})
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 沉头螺钉用沉孔查询 (nx_query_countersink, shift 60) ---------------------
+
+@pytest.mark.asyncio
+async def test_query_countersink_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；公称 4 全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_countersink",
+                                        {"nominal": 4.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["nominal"] == 4.0
+    assert sc["thread_m"] == "M4" and sc["thread_st"] == "ST4.2"
+    assert sc["dh_min_mm"] == 4.50 and sc["dh_max_mm"] == 4.68
+    assert sc["dc_min_mm"] == 9.4 and sc["dc_max_mm"] == 9.6
+    assert sc["t_approx_mm"] == 2.55
+    joined = "\n".join(sc["notes"])
+    assert "90°±1°" in joined and "φIT12" in joined
+    assert "沉孔 GB/T 152.2-4" in joined
+    assert "GB/T 152.2-2014" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_countersink_st_only_and_cancelled():
+    # 5.5 行仅 ST（注b 规格照录）；M12 → 2014 取消规格 NOT_IN_TABLE
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_countersink",
+                                        {"nominal": 5.5})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["thread_m"] is None and sc["thread_st"] == "ST5.5"
+    assert sc["dh_min_mm"] == 6.00 and sc["t_approx_mm"] == 2.88
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_countersink",
+                                        {"nominal": 12.0})
+    assert result.is_error is True
+    assert "NX_COUNTERSINK_NOT_IN_TABLE" in result.content[0].text
+    assert "cancelled" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_countersink",
+                                        {"nominal": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 六角头螺栓螺母用沉孔查询 (nx_query_spotface, shift 60) -------------------
+
+@pytest.mark.asyncio
+async def test_query_spotface_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；M12 全字段（d3 有值）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spotface",
+                                        {"nominal": 12.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["nominal"] == 12.0
+    assert sc["d2_mm"] == 26.0 and sc["d3_mm"] == 16.0
+    assert sc["d1_mm"] == 13.5
+    joined = "\n".join(sc["notes"])
+    assert "H15" in joined and "H13" in joined
+    assert "无数值 t 列" in joined
+    assert "GB/T 152.4-1988" in sc["message"] and "d2=26" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_spotface_envelopes():
+    # 覆盖外 / d3 置空行 / nominal<=0 三面信封，全过桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spotface",
+                                        {"nominal": 3.5})
+    assert result.is_error is True
+    assert "NX_SPOTFACE_NOT_IN_TABLE" in result.content[0].text
+    assert "GB/T 152.4-1988" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spotface",
+                                        {"nominal": 66.0})
+    assert result.is_error is True
+    assert "NX_SPOTFACE_NOT_IN_TABLE" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_spotface",
+                                        {"nominal": -12.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
