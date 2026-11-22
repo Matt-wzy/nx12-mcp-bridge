@@ -7609,3 +7609,58 @@ async def test_query_spotface_envelopes():
                                         {"nominal": -12.0})
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 通孔查询 (nx_query_clearance_hole, shift 60) ----------------------------
+
+@pytest.mark.asyncio
+async def test_query_clearance_hole_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；M6 缺省中档全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_clearance_hole",
+                                        {"nominal": 6.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["nominal"] == 6.0
+    assert sc["fit"] == "medium" and sc["fit_cn"] == "中等装配（H13）"
+    assert sc["dh_mm"] == 6.6
+    assert sc["row_mm"] == {"fine": 6.4, "medium": 6.6, "coarse": 7}
+    joined = "\n".join(sc["notes"])
+    assert "ISO 273:1979" in joined and "H12" in joined
+    assert "GB/T 5277-1985" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_clearance_hole_envelopes():
+    # fit 非法 / M9 缺系列 / nominal<=0 三面信封，全过桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_clearance_hole",
+                                        {"nominal": 6.0, "fit": "x"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_clearance_hole",
+                                        {"nominal": 9.0})
+    assert result.is_error is True
+    assert "NX_CLEARANCE_HOLE_NOT_IN_TABLE" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_clearance_hole",
+                                        {"nominal": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

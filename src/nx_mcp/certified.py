@@ -117,6 +117,7 @@ from nx_mcp.contracts import (
     CounterboreResult,
     CountersinkResult,
     SpotfaceResult,
+    ClearanceHoleResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -133,6 +134,7 @@ from nx_mcp.geo_tolerance_tables import query_geo_tolerance
 from nx_mcp.counterbore_tables import query_counterbore
 from nx_mcp.countersink_tables import query_countersink
 from nx_mcp.spotface_tables import query_spotface
+from nx_mcp.clearance_hole_tables import query_clearance_hole
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3093,6 +3095,10 @@ CERTIFIED_TOOL_NAMES = {
     # d2(H15)/d3/d1(H13)——60 班，锪平+过孔查询面，openstd 确认
     # 88 现行，双转录+三重结构恒等式仲裁，纯 Python 零 NX 流量）
     "nx_query_spotface",
+    # 通孔查询（GB/T 5277-1985 内嵌 51 规格三档装配 H12/H13/H14——
+    # 60 班，过孔钻头选择面（152 系列各 d1 列的地基），纯 Python
+    # 零 NX 流量）
+    "nx_query_clearance_hole",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8222,6 +8228,42 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return SpotfaceResult(**result)
+
+    @mcp.tool()
+    async def nx_query_clearance_hole(
+        nominal: float, fit: str = "medium"
+    ) -> ClearanceHoleResult:
+        """Look up one GB/T 5277-1985 clearance-hole row for an exact
+        nominal thread size + assembly fit (螺栓和螺钉通孔查询, shift
+        60) - the pure-Python drill-selection face for plain through
+        holes (zero NX traffic, works without NX running).
+
+        The question it answers: the drawing shows a plain through
+        hole for an M6 bolt with no fit note and the process engineer
+        asks "what drill? and how does fine/medium/coarse change
+        that?" - the foundation face under every counterbore tool
+        (the d1 column of GB/T 152.2/152.3/152.4 IS this standard's
+        medium series).
+
+        nominal= is the thread M size in mm (M1~M150, exact-nominal
+        1e-6 window, never fuzzy). fit= picks the assembly class:
+        fine (精装配 H12, precision locating or reamed holes),
+        medium (中等装配 H13, default - the shop standard), coarse
+        (粗装配 H14, rough cast/forged holes or punched scrap). The
+        row carries dh_mm (the drill size for the chosen fit) and the
+        whole three-fit row_mm for context. Sizes outside M1~M150
+        (note: M9 is not in the thread series) raise
+        NX_CLEARANCE_HOLE_NOT_IN_TABLE naming the series; bad fit or
+        nominal<=0 raise NX_BAD_TOOL_PARAMS. This tool informs the
+        process sheet - the actual holes are modeled/annotated by
+        NX."""
+        try:
+            result = query_clearance_hole(float(nominal), str(fit or ""))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return ClearanceHoleResult(**result)
 
     @mcp.tool()
     async def nx_list_threads(base_dir: str = "") -> ThreadListResult:

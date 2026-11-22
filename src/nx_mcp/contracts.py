@@ -1766,6 +1766,35 @@ class SpotfaceResult(BaseModel):
     message: str = ""
 
 
+class ClearanceHoleResult(BaseModel):
+    """Result of nx_query_clearance_hole: one GB/T 5277-1985
+    clearance-hole row for an exact-nominal thread size + assembly fit
+    (螺栓和螺钉通孔查询, shift 60) - the pure-Python drill-selection
+    face for plain through holes (zero NX traffic, works without NX
+    running).
+
+    nominal= is the thread M size in mm (M1~M150, exact-nominal 1e-6
+    window, never fuzzy); fit= picks the assembly class - fine (精装配
+    H12, precision locating / reamed), medium (中等装配 H13, the
+    default and the shop standard - every counterbore/spotface
+    standard's d1 column IS this series) or coarse (粗装配 H14, rough
+    cast/forged holes). The row carries dh_mm (the drill size for the
+    chosen fit) plus the whole three-fit row_mm for context.
+    Non-nominal sizes raise NX_CLEARANCE_HOLE_NOT_IN_TABLE naming the
+    series; bad fit or nominal<=0 raise NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    nominal: float = 0.0
+    fit: str = ""
+    fit_cn: str = ""
+    dh_mm: float = 0.0
+    row_mm: dict[str, float] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽
