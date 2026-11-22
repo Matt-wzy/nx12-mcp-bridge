@@ -1795,6 +1795,66 @@ class ClearanceHoleResult(BaseModel):
     message: str = ""
 
 
+class TapDrillRow(BaseModel):
+    """One GB/T 20330-2006 row: a (nominal, pitch) pair with the
+    internal-thread minor-diameter limits (5H/6H/7H per GB/T 197 -
+    cells the standard prints as "—" come back null) and the
+    recommended tap drill."""
+    model_config = ConfigDict(extra="forbid")
+
+    pitch: float = 0.0
+    minor_5h_max: float | None = None
+    minor_6h_max: float | None = None
+    minor_7h_max: float | None = None
+    minor_min: float = 0.0
+    drill_mm: float = 0.0
+    table: int = 1
+    series_cn: str = ""
+
+
+class TapDrillResult(BaseModel):
+    """Result of nx_query_tap_drill: GB/T 20330-2006 tap-drill row(s)
+    for a thread nominal + optional pitch (攻丝前钻孔用麻花钻查询,
+    shift 61) - the pure-Python query face for tapping prep (zero NX
+    traffic, works without NX running; the national-recommendation
+    cross-check face for nx_list_threads' NX-table tap_drill column).
+
+    nominal= is the thread 公称直径 in mm (M1~M56); pitch= is the
+    exact thread pitch in mm (optional - omit it, or pass 0, to list
+    EVERY pitch row the standard carries for that nominal, coarse
+    first). Each row carries the minor-diameter band per tolerance
+    grade (minor_5h_max / minor_6h_max / minor_7h_max / minor_min -
+    the drill must land the hole's minor diameter inside the grade
+    the drawing specifies; grade deltas TD1 depend only on pitch,
+    pinned as a structural identity test) and drill_mm (the
+    recommended tap drill - nominally ≈ d - P per the scope clause).
+
+    The standard covers 表1 粗牙 (37 rows, M1~M56) and 表2 细牙
+    (91 rows, M2.5~M52); 表3~表6 (UNC/UNF inch and 55° pipe threads)
+    are out of v1 scope and named in notes. Values are arbitrated:
+    the official scan (bzxz preview, 5 pages) pins 表1 and 表2's
+    first page cell-for-cell against the transcription; the 小径
+    columns are additionally locked by two identities across all 128
+    rows (D1 min == round(D - 1.0825317·P, 3); max - min == TD1 with
+    per-pitch uniqueness - which caught and arbitrated two single-
+    cell transcription typos, M38×1.5 5Hmax=36.612 and M48×3
+    6Hmax=45.252); the drill column is cross-checked against two
+    manufacturer quick-reference tables (plus JIS-lineage spot
+    checks). Out-of-table pairs raise NX_TAP_DRILL_NOT_IN_TABLE
+    naming the envelope; nominal<=0 or negative pitch raise
+    NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    nominal: float = 0.0
+    query_pitch: float | None = None
+    rows: list[TapDrillRow] = Field(default_factory=list)
+    count: int = 0
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class ThreadUndercutQueryResult(BaseModel):
     """Result of nx_query_thread_undercut: one GB/T 3-1997 run-out +
     undercut row pair for an exact-nominal pitch (螺纹收尾/肩距/退刀槽

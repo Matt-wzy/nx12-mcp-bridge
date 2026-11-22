@@ -118,6 +118,7 @@ from nx_mcp.contracts import (
     CountersinkResult,
     SpotfaceResult,
     ClearanceHoleResult,
+    TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
     WcsFrameResult,
@@ -135,6 +136,7 @@ from nx_mcp.counterbore_tables import query_counterbore
 from nx_mcp.countersink_tables import query_countersink
 from nx_mcp.spotface_tables import query_spotface
 from nx_mcp.clearance_hole_tables import query_clearance_hole
+from nx_mcp.tap_drill_tables import query_tap_drill
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3099,6 +3101,11 @@ CERTIFIED_TOOL_NAMES = {
     # 60 班，过孔钻头选择面（152 系列各 d1 列的地基），纯 Python
     # 零 NX 流量）
     "nx_query_clearance_hole",
+    # 攻丝前钻孔用麻花钻查询（GB/T 20330-2006 内嵌表1 粗牙 37 行+
+    # 表2 细牙 91 行，5H/6H/7H 小径带+推荐钻径——61 班，攻丝底孔
+    # 查询面（nx_list_threads tap_drill 的国标对账面），纯 Python
+    # 零 NX 流量）
+    "nx_query_tap_drill",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8264,6 +8271,56 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return ClearanceHoleResult(**result)
+
+    @mcp.tool()
+    async def nx_query_tap_drill(
+        nominal: float, pitch: float = 0.0
+    ) -> TapDrillResult:
+        """Look up GB/T 20330-2006 tap-drill row(s) for a thread
+        nominal + optional exact pitch (攻丝前钻孔用麻花钻查询, shift
+        61) - the pure-Python query face for tapping prep (zero NX
+        traffic, works without NX running; the national-recommendation
+        cross-check face for nx_list_threads' NX-table tap_drill
+        column).
+
+        The question it answers: the process sheet has an M6 tapped
+        hole ("底孔钻多大？") or an M10×1.25 fine thread ("细牙底孔
+        呢？") - the drill BEFORE tapping, with the internal-thread
+        minor-diameter band that justifies it.
+
+        nominal= is the thread 公称直径 in mm (M1~M56). pitch= is the
+        exact thread pitch in mm - omit it (or pass 0) to list EVERY
+        pitch row the standard carries for that nominal (coarse
+        first; e.g. M6 → 1.0 coarse + 0.75 fine). Each row carries
+        minor_5h_max / minor_6h_max / minor_7h_max / minor_min (the
+        internal-thread minor-diameter limits per GB/T 197 tolerance
+        grade - "—" cells come back null; the drill must land the
+        hole's minor diameter inside the grade the drawing
+        specifies, 5H strictest → 7H loosest) and drill_mm (the
+        recommended tap drill - nominally ≈ d - P per the scope
+        clause; grade deltas TD1 depend only on pitch, pinned as a
+        structural identity test). The standard covers 表1 粗牙
+        (37 rows M1~M56) and 表2 细牙 (91 rows M2.5~M52); 表3~表6
+        (UNC/UNF inch + 55° pipe threads GB/T 7306.1/7307) are out
+        of v1 scope and named in notes. Values are arbitrated: the
+        official scan pins 表1 + 表2's first page cell-for-cell; the
+        小径 columns are locked across all 128 rows by two identities
+        (D1 min == round(D - 1.0825317·P, 3); max-min == TD1 with
+        per-pitch uniqueness - which caught two transcription typos,
+        arbitrated as M38×1.5 5Hmax=36.612 / M48×3 6Hmax=45.252); the
+        drill column is cross-checked against two manufacturer
+        quick-reference tables and JIS-lineage spot checks.
+        Out-of-table pairs raise NX_TAP_DRILL_NOT_IN_TABLE naming the
+        envelope; nominal<=0 or negative pitch raise
+        NX_BAD_TOOL_PARAMS. This tool informs the process sheet - the
+        actual holes are modeled/annotated by NX."""
+        try:
+            result = query_tap_drill(float(nominal), float(pitch))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return TapDrillResult(**result)
 
     @mcp.tool()
     async def nx_list_threads(base_dir: str = "") -> ThreadListResult:

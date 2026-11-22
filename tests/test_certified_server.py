@@ -7664,3 +7664,69 @@ async def test_query_clearance_hole_envelopes():
                                         {"nominal": 0.0})
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 攻丝底孔查询 (nx_query_tap_drill, shift 61) -----------------------------
+
+@pytest.mark.asyncio
+async def test_query_tap_drill_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；M6×1 粗牙全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_tap_drill",
+                                        {"nominal": 6.0, "pitch": 1.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["count"] == 1 and sc["query_pitch"] == 1.0
+    row = sc["rows"][0]
+    assert (row["pitch"], row["drill_mm"], row["table"],
+            row["series_cn"]) == (1.0, 5.0, 1, "粗牙")
+    assert (row["minor_5h_max"], row["minor_6h_max"], row["minor_7h_max"],
+            row["minor_min"]) == (5.107, 5.153, 5.217, 4.917)
+    assert "GB/T 197" in "\n".join(sc["notes"])
+    assert "5 mm" in sc["message"]
+    assert sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_tap_drill_multi_pitch_and_envelopes():
+    # 不带 pitch → M10 四个螺距行粗牙在前；M60 出包络；坏参数信封
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_tap_drill",
+                                        {"nominal": 10.0})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["count"] == 4
+    assert [r["pitch"] for r in sc["rows"]] == [1.5, 1.25, 1.0, 0.75]
+    assert sc["rows"][0]["drill_mm"] == 8.5
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_tap_drill",
+                                        {"nominal": 60.0})
+    assert result.is_error is True
+    assert "NX_TAP_DRILL_NOT_IN_TABLE" in result.content[0].text
+    assert "GB/T 20330-2006" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_tap_drill",
+                                        {"nominal": 6.0, "pitch": 0.5})
+    assert result.is_error is True
+    assert "NX_TAP_DRILL_NOT_IN_TABLE" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_tap_drill",
+                                        {"nominal": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
