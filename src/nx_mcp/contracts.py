@@ -1829,6 +1829,38 @@ class ClearanceHoleResult(BaseModel):
     message: str = ""
 
 
+class RivetHoleResult(BaseModel):
+    """Result of nx_query_rivet_hole: one GB/T 152.1-1988 rivet
+    clearance-hole row for an exact-nominal rivet size + assembly
+    column (铆钉用通孔查询, shift 63) - the pure-Python drill-selection
+    face for rivet holes (zero NX traffic, works without NX running;
+    the last piece of the GB/T 152 family).
+
+    nominal= is the 铆钉公称直径 in mm (0.6~36, exact-nominal 1e-6
+    window, never fuzzy); fit= picks the column - fine (精装配,
+    default, covers d=0.6~16) or coarse (粗装配, covers d=10~36).
+    ⚠ the standard carries exactly these TWO columns - there is NO
+    medium column (unlike GB/T 5277's three-fit bolt-hole row) and
+    fit='medium' raises NX_BAD_TOOL_PARAMS naming the two columns.
+    The row carries d0_mm (钉孔直径, the drill size for the chosen
+    column). The standard prints no tolerance band on d0 (unlike
+    5277's H12/H13/H14) - none is fabricated. Series sizes outside
+    the chosen column's coverage (fine at d>=18, coarse at d<10) and
+    non-series nominals raise NX_RIVET_HOLE_NOT_IN_TABLE naming the
+    coverage split - never an interpolation, never a borrowed 5277
+    value. nominal<=0 raises NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    nominal: float = 0.0
+    fit: str = ""
+    fit_cn: str = ""
+    d0_mm: float = 0.0
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class TapDrillRow(BaseModel):
     """One GB/T 20330-2006 row: a (nominal, pitch) pair with the
     internal-thread minor-diameter limits (5H/6H/7H per GB/T 197 -

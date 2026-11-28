@@ -119,6 +119,7 @@ from nx_mcp.contracts import (
     WoodScrewCountersinkResult,
     SpotfaceResult,
     ClearanceHoleResult,
+    RivetHoleResult,
     TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
@@ -139,6 +140,7 @@ from nx_mcp.wood_screw_countersink_tables import query_wood_screw_countersink
 from nx_mcp.spotface_tables import query_spotface
 from nx_mcp.clearance_hole_tables import query_clearance_hole
 from nx_mcp.tap_drill_tables import query_tap_drill
+from nx_mcp.rivet_hole_tables import query_rivet_hole
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3112,6 +3114,11 @@ CERTIFIED_TOOL_NAMES = {
     # 查询面（nx_list_threads tap_drill 的国标对账面），纯 Python
     # 零 NX 流量）
     "nx_query_tap_drill",
+    # 铆钉用通孔查询（GB/T 152.1-1988 内嵌精装配 19 行+粗装配 11 行
+    # ——63 班，铆接钉孔钻头选择面（152 系列五件收口，openstd 官方
+    # 确认现行；仅精/粗两档无中等装配——medium 显式拒绝防串档），
+    # 纯 Python 零 NX 流量）
+    "nx_query_rivet_hole",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8240,6 +8247,52 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return WoodScrewCountersinkResult(**result)
+
+    @mcp.tool()
+    async def nx_query_rivet_hole(
+        nominal: float, fit: str = "fine"
+    ) -> RivetHoleResult:
+        """Look up one GB/T 152.1-1988 rivet clearance-hole row for an
+        exact-nominal rivet size + assembly column (铆钉用通孔查询,
+        shift 63) - the pure-Python drill-selection face for riveting
+        prep (zero NX traffic, works without NX running; the LAST
+        piece of the GB/T 152 family, openstd confirms the 1988
+        edition is current, replacing GB 152-1976).
+
+        The question it answers: the bracket carries a d6 rivet and
+        the process engineer asks "钉孔钻多大？粗装配呢?" - the drill
+        numbers BEFORE programming the riveting op.
+
+        nominal= is the 铆钉公称直径 in mm (0.6~36, exact-nominal
+        1e-6 window, never fuzzy); fit= picks the column - fine
+        (精装配, the default, covers d=0.6~16, 19 rows) or coarse
+        (粗装配, covers d=10~36, 11 rows). ⚠ the standard carries
+        exactly these TWO columns - there is NO medium column (unlike
+        GB/T 5277's three-fit bolt-hole row); fit='medium' raises
+        NX_BAD_TOOL_PARAMS naming the two columns so a 5277 habit
+        cannot silently pick a wrong fit. The row carries d0_mm (钉孔
+        直径 - per the table's own header note, d0 must exceed the
+        rivet nominal so the rivet passes; no tolerance band is
+        printed on d0 in this standard, so none is fabricated).
+        Notes ride the original clauses: 钻孔 preferred over 冲孔
+        (note 1 - punched holes carry hardened cracks, unimportant
+        joints only; punch-then-drill with a 3~5mm allowance is the
+        economical middle way) and d<8 is 精装配-only (note 2; the
+        coarse column starts at d=10). Series sizes outside the
+        chosen column (fine at d>=18, coarse at d<10) and non-series
+        nominals (1.8/9/40) raise NX_RIVET_HOLE_NOT_IN_TABLE naming
+        the coverage split - never an interpolation and never a
+        borrowed GB/T 5277 bolt-hole value (a rivet hole is NOT a
+        bolt hole). nominal<=0 raises NX_BAD_TOOL_PARAMS. This tool
+        informs the process sheet - the actual holes are modeled/
+        annotated by NX."""
+        try:
+            result = query_rivet_hole(float(nominal), str(fit))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return RivetHoleResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:

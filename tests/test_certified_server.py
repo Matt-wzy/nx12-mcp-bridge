@@ -7613,6 +7613,85 @@ async def test_query_wood_screw_countersink_envelopes():
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
 
 
+# ---- 铆钉用通孔查询 (nx_query_rivet_hole, shift 63) --------------------------
+
+@pytest.mark.asyncio
+async def test_query_rivet_hole_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；d=6 缺省精装配全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_rivet_hole",
+                                        {"nominal": 6.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["nominal"] == 6.0
+    assert sc["fit"] == "fine" and sc["fit_cn"] == "精装配"
+    assert sc["d0_mm"] == 6.2
+    joined = "\n".join(sc["notes"])
+    assert "大于铆钉公称直径" in joined and "3~5mm" in joined
+    assert "无公差带标注" in joined
+    assert "GB/T 152.1-1988" in sc["message"]
+    assert "26" in sc["coverage"]
+
+    # 粗装配档 + 同规格另一档回显（d=12 两档都有值）
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_rivet_hole",
+                                        {"nominal": 12.0, "fit": "coarse"})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["d0_mm"] == 13.0
+    assert "精装配列 d0=12.4" in sc["message"]
+
+
+@pytest.mark.asyncio
+async def test_query_rivet_hole_envelopes():
+    # 四面信封：档位无值 / 出表（绝不借 5277/插值）/ medium 显式拒绝 /
+    # nominal<=0；桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    # 系列规格但所选档印空（精装配 d≥18 / 粗装配 d<10）
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_rivet_hole",
+                                        {"nominal": 20.0, "fit": "fine"})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_RIVET_HOLE_NOT_IN_TABLE" in text
+    assert "not a 0" in text
+
+    # 出两档系列
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_rivet_hole",
+                                        {"nominal": 9.0})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_RIVET_HOLE_NOT_IN_TABLE" in text
+    assert "5277" in text and "interpolate" in text
+
+    # medium 显式拒绝（152.1 无中等装配列——防 5277 串档）
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_rivet_hole",
+                                        {"nominal": 6.0, "fit": "medium"})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+    assert "NO" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_rivet_hole",
+                                        {"nominal": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
 # ---- 六角头螺栓螺母用沉孔查询 (nx_query_spotface, shift 60) -------------------
 
 @pytest.mark.asyncio
