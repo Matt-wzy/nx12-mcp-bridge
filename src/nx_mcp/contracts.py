@@ -1861,6 +1861,59 @@ class RivetHoleResult(BaseModel):
     message: str = ""
 
 
+class CenterDrillResult(BaseModel):
+    """Result of nx_query_center_drill: one GB/T 6078 centre-drill row
+    (A/B/R) for an exact-nominal center-hole diameter (中心钻查询,
+    shift 64) - the pure-Python tool-selection face companion to
+    nx_query_center_hole (GB/T 145 hole side). Zero NX traffic, works
+    without NX running.
+
+    d= is the 中心孔直径 the drawing marks before the slash (e.g. 2.5
+    for A2.5/8.5; exact-nominal 1e-6 window, never fuzzy); kind= picks
+    the drill form - A 不带护锥 (default, d=0.50~10.00 incl. bracketed
+    0.50/0.63/0.80 rows), B 带护锥 (d=1.00~10.00) or R 弧形
+    (d=1.00~10.00). GB/T 6078 has NO C-type centre drill (C 型带螺纹
+    中心孔 is drilled+ tapped, see nx_query_center_hole C 型) - other
+    kinds raise NX_BAD_TOOL_PARAMS. The row carries the columns as the
+    standard prints them per form: shank d1 (h9) and overall length l
+    (±2/±3 by row block) everywhere; d2 (k12, the 60° cone's large end
+    = GB/T 145 A 型 D value) only for B; r max/min (arc radius range =
+    GB/T 145 R 型 r columns) only for R. point_len_tol is None for R
+    (the table prints no deviation column there). Cutting data rides
+    the GB/T 6078.4-1998 表2 performance-test values (1998 edition,
+    labelled as such): feed_mm_per_rev is null where the standard says
+    手动 (d<=2.00 rows). Current edition is GB/T 6078-2016 (openstd);
+    the 2016 full text is not publicly readable (adopted-standard
+    copyright wall), so values are pinned to the three 1998 official
+    originals with a cross-checked continuity chain (DIN 333-1986
+    shared rows, HMCT current catalog, TITEX table - see module
+    docstring). Non-series d raises NX_CENTER_DRILL_NOT_IN_TABLE -
+    never an interpolation. d<=0 raises NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    kind: str = "A"
+    kind_cn: str = ""
+    d_mm: float = 0.0
+    shank_dia_mm: float = 0.0
+    d2_mm: float | None = None
+    overall_len_mm: float = 0.0
+    overall_len_tol: str = ""
+    point_len_mm: float = 0.0
+    point_len_tol: str | None = None
+    r_max_mm: float | None = None
+    r_min_mm: float | None = None
+    bracketed: bool = False
+    marking: str = ""
+    feed_mm_per_rev: float | None = None
+    feed_manual: bool = False
+    test_drill_depth_mm: float | None = None
+    cutting_note: str = ""
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class TapDrillRow(BaseModel):
     """One GB/T 20330-2006 row: a (nominal, pitch) pair with the
     internal-thread minor-diameter limits (5H/6H/7H per GB/T 197 -

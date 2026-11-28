@@ -120,6 +120,7 @@ from nx_mcp.contracts import (
     SpotfaceResult,
     ClearanceHoleResult,
     RivetHoleResult,
+    CenterDrillResult,
     TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
@@ -141,6 +142,7 @@ from nx_mcp.spotface_tables import query_spotface
 from nx_mcp.clearance_hole_tables import query_clearance_hole
 from nx_mcp.tap_drill_tables import query_tap_drill
 from nx_mcp.rivet_hole_tables import query_rivet_hole
+from nx_mcp.center_drill_tables import query_center_drill
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3119,6 +3121,12 @@ CERTIFIED_TOOL_NAMES = {
     # 确认现行；仅精/粗两档无中等装配——medium 显式拒绝防串档），
     # 纯 Python 零 NX 流量）
     "nx_query_rivet_hole",
+    # 中心钻查询（GB/T 6078 内嵌 A 型 14 行+B 型 11 行+R 型 11 行
+    # ——64 班，打中心孔工序的选刀面（nx_query_center_hole 的刀具
+    # 侧姊妹件；现行版 6078-2016 采标版权墙不可公开核读，数值按
+    # 1998 三部分官方原件钉死+DIN 333/哈量/TITEX 连续性证据链），
+    # 纯 Python 零 NX 流量）
+    "nx_query_center_drill",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8293,6 +8301,63 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return RivetHoleResult(**result)
+
+    @mcp.tool()
+    async def nx_query_center_drill(
+        d: float, kind: str = "A"
+    ) -> CenterDrillResult:
+        """Look up one GB/T 6078 centre-drill row (A/B/R) for an
+        exact-nominal center-hole diameter (中心钻查询, shift 64) - the
+        pure-Python tool-selection face companion to
+        nx_query_center_hole (zero NX traffic, works without NX
+        running).
+
+        The question it answers: the drawing marks a A2.5/8.5 center
+        hole and the process engineer asks "which centre drill? how
+        big is the shank, overall length, the marking, the cutting
+        data?" - the numbers BEFORE programming the centre-drilling
+        op.
+
+        d= is the 中心孔直径 the drawing marks before the slash (2.5
+        for A2.5/8.5; exact-nominal 1e-6 window, never fuzzy); kind=
+        picks the drill form - A 不带护锥 (default, d=0.50~10.00 incl.
+        the bracketed 0.50/0.63/0.80 rows 括号内尺寸尽量不采用), B
+        带护锥 (d=1.00~10.00) or R 弧形 (d=1.00~10.00). GB/T 6078 has
+        NO C-type centre drill (C 型带螺纹中心孔 is drilled+tapped,
+        see nx_query_center_hole C 型) - any other kind raises
+        NX_BAD_TOOL_PARAMS naming A/B/R.
+
+        Columns ride the row exactly as each form prints them: shank
+        d1 (h9) and overall length l (±2/±3 by row block - A/R split
+        at 3.15/4.00, B at 2.00/2.50) everywhere; d2 (k12, the 60°
+        cone large end == the GB/T 145 A 型 D column) only for B; r
+        max/min (arc radius range == the GB/T 145 R 型 r columns) only
+        for R; point_len_tol is null for R (no deviation column
+        there). Cutting data rides the GB/T 6078.4-1998 表2
+        performance values (1998 edition, labelled as such; 试坯 45
+        钢, 8~10 m/min, feed 手动 for d<=2.00 so feed_mm_per_rev is
+        null there).
+
+        Current edition: GB/T 6078-2016 (openstd-confirmed, replacing
+        the 1998 four parts); the 2016 full text is NOT publicly
+        readable (adopted-standard copyright wall on openstd), so the
+        values are pinned to the three 1998 official originals with
+        the continuity chain documented in the module (DIN 333-1986
+        shared rows identical, HMCT current catalog identical, TITEX
+        table identical). Non-series d raises
+        NX_CENTER_DRILL_NOT_IN_TABLE naming the per-kind coverage
+        (B/R start at 1.00; if d matches an A-row bracketed size the
+        error says so) - never an interpolation, and GB has no d=12.5
+        row that DIN carries. d<=0 raises NX_BAD_TOOL_PARAMS. This
+        tool informs the process sheet - the actual holes are
+        modeled/annotated by NX."""
+        try:
+            result = query_center_drill(float(d), str(kind))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return CenterDrillResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:

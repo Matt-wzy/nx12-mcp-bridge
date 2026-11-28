@@ -7692,6 +7692,106 @@ async def test_query_rivet_hole_envelopes():
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
 
 
+# ---- 中心钻查询 (nx_query_center_drill, shift 64) -----------------------------
+
+@pytest.mark.asyncio
+async def test_query_center_drill_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；A 型 d=2.5 全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 2.5})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["kind"] == "A" and sc["d_mm"] == 2.5
+    assert sc["shank_dia_mm"] == 6.3
+    assert sc["overall_len_mm"] == 45.0 and sc["overall_len_tol"] == "±2"
+    assert sc["point_len_mm"] == 3.1 and sc["point_len_tol"] == "+1/0"
+    assert sc["marking"] == "中心钻 A2.5/6.3"
+    assert sc["feed_mm_per_rev"] == 0.03
+    assert sc["test_drill_depth_mm"] == 5.5
+    joined = "\n".join(sc["notes"])
+    assert "GB/T 6078-2016" in joined and "1998" in joined
+    assert "DIN 333-1986" in joined
+    assert "GB/T 6078 A 中心钻" in sc["message"]
+    assert "36 行" in sc["coverage"]
+
+    # B 型档（d2/r 列按型回显）+ 切削字段（d=1.0 手动档）
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 3.15, "kind": "B"})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["shank_dia_mm"] == 11.2 and sc["d2_mm"] == 6.7
+    assert sc["test_drill_depth_mm"] == 8.0
+    assert "中心钻 B3.15/11.2" in sc["message"]
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 1.0})
+    sc = result.structured_content
+    assert sc["feed_mm_per_rev"] is None and sc["feed_manual"] is True
+    assert sc["test_drill_depth_mm"] == 2.3
+
+
+@pytest.mark.asyncio
+async def test_query_center_drill_envelopes():
+    # 五面信封：B 型查 A 独有行（kind 提示）/ 出系列（DIN 12.5 不采）/
+    # kind=C 显式拒绝 / d<=0 / 非系列绝不插值；桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    # B 型无 0.80 行（A 型括号行独有）——错误点名 kind=A 可查
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 0.8, "kind": "B"})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_CENTER_DRILL_NOT_IN_TABLE" in text
+    assert "kind=A" in text
+
+    # 出系列 + DIN 差异点名
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 12.5})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_CENTER_DRILL_NOT_IN_TABLE" in text
+    assert "DIN" in text
+
+    # 非系列间隙绝不插值
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 2.51})
+    assert result.is_error is True
+    assert "NX_CENTER_DRILL_NOT_IN_TABLE" in result.content[0].text
+
+    # GB/T 6078 无 C 型中心钻——kind=C 显式拒绝并指路 nx_query_center_hole
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 2.5, "kind": "C"})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text
+    assert "C" in text and "center_hole" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_center_drill",
+                                        {"d": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
 # ---- 六角头螺栓螺母用沉孔查询 (nx_query_spotface, shift 60) -------------------
 
 @pytest.mark.asyncio
