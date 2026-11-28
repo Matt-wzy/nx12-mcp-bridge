@@ -7792,6 +7792,112 @@ async def test_query_center_drill_envelopes():
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
 
 
+# ---- 材料牌号查询 (nx_query_material, shift 65) -------------------------------
+
+@pytest.mark.asyncio
+async def test_query_material_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；45 全字段 + 65Mn
+    # 高锰档 + 08Al 变体（脚注 b 可空下限）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "45"})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["grade"] == "45" and sc["uni_code"] == "U20452"
+    assert (sc["c_min_pct"], sc["c_max_pct"]) == (0.42, 0.50)
+    assert (sc["mn_min_pct"], sc["mn_max_pct"]) == (0.50, 0.80)
+    assert (sc["normalize_temp_c"], sc["quench_temp_c"],
+            sc["temper_temp_c"]) == (850, 840, 600)
+    assert sc["quench_medium"] == "水淬"
+    assert sc["tensile_min_mpa"] == 600 and sc["yield_min_mpa"] == 355
+    assert sc["elongation_min_pct"] == 16 and sc["reduction_min_pct"] == 40
+    assert sc["impact_ku2_min_j"] == 39
+    assert sc["hbw_untreated_max"] == 229 and sc["hbw_annealed_max"] == 197
+    joined = "\n".join(sc["notes"])
+    assert "GB/T 699-2015" in joined and "R_p0.2" in joined
+    assert "±30℃" in joined
+    assert "GB/T 699-2015 优质碳素结构钢 45（U20452）" in sc["message"]
+    assert "28 牌号" in sc["coverage"]
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "65mn"})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["grade"] == "65Mn"
+    assert sc["mn_min_pct"] == 0.90 and sc["mn_max_pct"] == 1.20
+    assert sc["tensile_min_mpa"] == 735
+    assert sc["quench_temp_c"] is None and sc["quench_medium"] is None
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "08Al"})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["al_variant"] is True
+    assert sc["c_min_pct"] is None and sc["c_max_pct"] == 0.11
+    assert (sc["al_min_pct"], sc["al_max_pct"]) == (0.020, 0.070)
+    assert sc["tensile_min_mpa"] == 325  # 表2 无 08Al 行，按 08 行
+
+
+@pytest.mark.asyncio
+async def test_query_material_envelopes():
+    # 五面信封：沸腾钢 F（2015 取消）/ A/E 质量后缀（冶金质量分类
+    # 取消）/ 合金钢指路 3077 / 弹簧钢指路 1222 / 出表绝不插值 /
+    # 空牌号 BAD_PARAMS；桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "08F"})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_MATERIAL_NOT_IN_TABLE" in text and "沸腾钢" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "45A"})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_MATERIAL_NOT_IN_TABLE" in text
+    assert "冶金质量" in text and "45 本身可查" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "40Cr"})
+    assert result.is_error is True
+    assert "GB/T 3077" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "60Si2Mn"})
+    assert result.is_error is True
+    assert "GB/T 1222" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "44"})
+    assert result.is_error is True
+    assert "NX_MATERIAL_NOT_IN_TABLE" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_material",
+                                        {"grade": "  "})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
 # ---- 六角头螺栓螺母用沉孔查询 (nx_query_spotface, shift 60) -------------------
 
 @pytest.mark.asyncio

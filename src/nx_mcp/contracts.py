@@ -1914,6 +1914,79 @@ class CenterDrillResult(BaseModel):
     message: str = ""
 
 
+class MaterialResult(BaseModel):
+    """Result of nx_query_material: one GB/T 699-2015 grade row (表1
+    化学成分 + 表2 力学性能) for an exact 牌号 (材料牌号查询, shift 65)
+    - the first material-face query tool (previously the material side
+    only had density mapping in the stock list). Zero NX traffic, works
+    without NX running.
+
+    grade= is the 牌号 (e.g. "45", "45Mn", "65Mn"; case-insensitive,
+    whitespace-stripped). "08Al" is accepted as the Al-killed variant
+    of grade 08 (表1 footnote b: C/Mn lower bounds become unbounded,
+    Mn <=0.45, Si <=0.03, total Al 0.020~0.070 - al_variant=True with
+    the nullable *_min_pct fields and al_min/al_max_pct riding the
+    footnote); 表2 has no 08Al row so the mechanical block echoes the
+    08 row and says so. The row carries composition ranges exactly as
+    表1 prints them (P/S 0.035, Ni 0.30, Cu 0.25 uniform; Cr 0.10 for
+    08 / 0.15 for 10 / 0.25 elsewhere) plus the 表2 block: 推荐热处理
+    (正火/淬火/回火 temps, null where the standard prints "—";
+    quench_medium follows footnote c - 油淬 for 75/80/85, 水淬 for the
+    other quenched rows), 力学性能 minimums (Rm/R_eL/A/Z/KU2 - the 2015
+    column renamed from 屈服点 σs to 下屈服强度 R_eL, R_p0.2 allowed
+    when yielding is not pronounced) and the delivery hardness maximums
+    (未热处理/退火 HBW, 退火 null for the low-carbon rows). Grade 75
+    carries uni_code_note because the original prints U20702 (same as
+    grade 70; the GB/T 17616 series value would be U20752) - recorded
+    as printed, never "corrected". Current edition GB/T 699-2015
+    (official-scan double-read + machine reconciliation against an
+    independent 表1 transcription and the 1999 handbook/original;
+    documented 1999->2015 diffs frozen: F 沸腾钢 grades and the A/E
+    quality suffixes are gone, grade 55 lost its 淬火/回火 suggestion,
+    the oil-quench footnote moved 70->75). Out-of-table grades raise
+    NX_MATERIAL_NOT_IN_TABLE naming why (F suffix dropped, A/E
+    suffixes dropped, alloy grades -> GB/T 3077 / spring -> GB/T 1222
+    / tool -> GB/T 1298 / Q -> GB/T 700 / Y -> GB/T 8731); an empty
+    grade raises NX_BAD_TOOL_PARAMS. Never an interpolation."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    standard: str = "GB/T 699-2015"
+    standard_cn: str = "优质碳素结构钢"
+    grade: str = ""
+    uni_code: str = ""
+    uni_code_note: str | None = None
+    al_variant: bool = False
+    al_min_pct: float | None = None
+    al_max_pct: float | None = None
+    c_min_pct: float | None = None
+    c_max_pct: float = 0.0
+    si_min_pct: float | None = None
+    si_max_pct: float = 0.0
+    mn_min_pct: float | None = None
+    mn_max_pct: float = 0.0
+    p_max_pct: float = 0.035
+    s_max_pct: float = 0.035
+    cr_max_pct: float = 0.25
+    ni_max_pct: float = 0.30
+    cu_max_pct: float = 0.25
+    sample_blank: str = "25"
+    normalize_temp_c: int | None = None
+    quench_temp_c: int | None = None
+    temper_temp_c: int | None = None
+    quench_medium: str | None = None
+    tensile_min_mpa: int = 0
+    yield_min_mpa: int = 0
+    elongation_min_pct: int = 0
+    reduction_min_pct: int = 0
+    impact_ku2_min_j: int | None = None
+    hbw_untreated_max: int = 0
+    hbw_annealed_max: int | None = None
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class TapDrillRow(BaseModel):
     """One GB/T 20330-2006 row: a (nominal, pitch) pair with the
     internal-thread minor-diameter limits (5H/6H/7H per GB/T 197 -

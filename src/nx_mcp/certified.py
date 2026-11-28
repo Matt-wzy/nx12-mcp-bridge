@@ -121,6 +121,7 @@ from nx_mcp.contracts import (
     ClearanceHoleResult,
     RivetHoleResult,
     CenterDrillResult,
+    MaterialResult,
     TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
@@ -143,6 +144,7 @@ from nx_mcp.clearance_hole_tables import query_clearance_hole
 from nx_mcp.tap_drill_tables import query_tap_drill
 from nx_mcp.rivet_hole_tables import query_rivet_hole
 from nx_mcp.center_drill_tables import query_center_drill
+from nx_mcp.material_tables import query_material
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3127,6 +3129,13 @@ CERTIFIED_TOOL_NAMES = {
     # 1998 三部分官方原件钉死+DIN 333/哈量/TITEX 连续性证据链），
     # 纯 Python 零 NX 流量）
     "nx_query_center_drill",
+    # 材料牌号查询（GB/T 699-2015 内嵌表1 28 牌号化学成分+表2 28 行
+    # 力学性能——65 班，材料面第一个查询工具（此前材料侧只有下料清单
+    # 的材质密度映射，无牌号查询面）：'45 钢调质规范多少、交货/调质
+    # 硬度多少、成分对不对？'。现行版官方扫描双份对读+机器对账
+    # （finesz 表1+jlcfa 1999 连续性+1999 原件表3，647 checks），纯
+    # Python 零 NX 流量）
+    "nx_query_material",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8358,6 +8367,63 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return CenterDrillResult(**result)
+
+    @mcp.tool()
+    async def nx_query_material(grade: str) -> MaterialResult:
+        """Look up one GB/T 699-2015 grade row (材料牌号查询, shift 65) -
+        表1 化学成分 + 表2 力学性能 for an exact 牌号 (zero NX traffic,
+        works without NX running; the first material-face query tool -
+        the question every process engineer asks on a new part: "45 钢
+        棒料成分对不对？调质规范给多少？交货硬度多少？σb/σs 保多少？").
+
+        grade= is the 牌号, e.g. "45", "45Mn", "65Mn" (case-insensitive,
+        whitespace-stripped). "08Al" is accepted as the Al-killed
+        variant of grade 08 (表1 footnote b: C/Mn lower bounds become
+        unbounded, Mn<=0.45, Si<=0.03, total Al 0.020~0.070;
+        al_variant=True; 表2 has no 08Al row so the mechanical block
+        echoes the 08 row and says so).
+
+        The response carries composition ranges exactly as 表1 prints
+        them (Si 0.17~0.37, P/S <=0.035, Ni <=0.30, Cu <=0.25 uniform;
+        Cr <=0.25 except 08 <=0.10 / 10 <=0.15) and the 表2 block:
+        推荐热处理 (正火/淬火/回火 temps, null where the standard prints
+        "—"; quench_medium 油淬 for 75/80/85 else 水淬 per footnote c),
+        力学性能 minimums Rm/R_eL/A/Z/KU2 (2015 renamed 屈服点 σs to
+        下屈服强度 R_eL; R_p0.2 allowed when yielding is not
+        pronounced; KU2 only for the 25~50/25Mn~50Mn rows) and delivery
+        hardness maxima 未热处理/退火 HBW (退火 null for the low-carbon
+        rows). Notes ride the 2015 clauses (footnote c temperature
+        adjustment ±30/±20/±50, footnote a hot-worked Cu<=0.20, 6.4.2
+        impact scope, 6.4.4 25~60 Rm-20MPa relaxation, <=80mm scope).
+
+        Current edition GB/T 699-2015 (2016-11-01, replacing
+        GB/T 699-1999): values pinned to two independent official-scan
+        copies and machine-reconciled (independent 表1 transcription
+        identical; 1999 handbook page and the 1999 original 表3
+        identical cell-for-cell except frozen version diffs - the F
+        沸腾钢 grades and the A/E quality suffixes are GONE in 2015,
+        grade 55 lost its 820/600 淬火/回火 suggestion, the oil-quench
+        footnote moved 70->75). Grade 75 records the original's own
+        misprint U20702 (=grade 70's code; series value would be
+        U20752) in uni_code_note as printed - never corrected; 75/80
+        share Rm 1080 as printed (not a transcription error).
+
+        Out-of-table grades raise NX_MATERIAL_NOT_IN_TABLE naming WHY:
+        08F/10F/15F/20F -> 沸腾钢 dropped in 2015 (query 08/10/15
+        instead); 45A/45E -> 冶金质量分类 dropped (A/E is a 1999
+        concept, P/S<=0.030/0.025); 40Cr/42CrMo/20CrMnTi -> GB/T 3077
+        (not embedded); 60Si2Mn -> GB/T 1222; T8 -> GB/T 1298; Q235 ->
+        GB/T 700; Y45 -> GB/T 8731; series gaps are never interpolated.
+        An empty grade raises NX_BAD_TOOL_PARAMS. This tool informs
+        the process sheet - procurement and heat-treatment planning
+        happen outside NX."""
+        try:
+            result = query_material(str(grade))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return MaterialResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:
