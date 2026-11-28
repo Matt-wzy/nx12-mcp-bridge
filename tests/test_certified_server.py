@@ -7555,6 +7555,64 @@ async def test_query_countersink_st_only_and_cancelled():
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
 
 
+# ---- 沉头木螺钉用沉孔查询 (nx_query_wood_screw_countersink, shift 62) --------
+
+@pytest.mark.asyncio
+async def test_query_wood_screw_countersink_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；公称 5 全字段
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_wood_screw_countersink",
+                                        {"nominal": 5.0})
+
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success" and sc["nominal"] == 5.0
+    assert sc["d1_min_mm"] == 5.5 and sc["d1_max_mm"] == 5.68
+    assert sc["dc_min_mm"] == 11.2 and sc["dc_max_mm"] == 11.47
+    assert sc["t_approx_mm"] == 3.0
+    joined = "\n".join(sc["notes"])
+    assert "90°±1°" in joined and "φIT12|A" in joined
+    assert "沉孔 GB/T 152.5-<公称规格>" in joined
+    assert "GB/T 152.5-2014" in sc["message"]
+    assert "13" in sc["coverage"]
+
+
+@pytest.mark.asyncio
+async def test_query_wood_screw_countersink_envelopes():
+    # 三面信封：出表（绝不搬 1988/插值）+ 非正公称；桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_wood_screw_countersink",
+                                        {"nominal": 1.6})
+    assert result.is_error is False
+    assert result.structured_content["d1_min_mm"] == 1.8
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_wood_screw_countersink",
+                                        {"nominal": 1.8})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_WOOD_SCREW_COUNTERSINK_NOT_IN_TABLE" in text
+    assert "1988" in text and "interpolate" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_wood_screw_countersink",
+                                        {"nominal": 0.0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
 # ---- 六角头螺栓螺母用沉孔查询 (nx_query_spotface, shift 60) -------------------
 
 @pytest.mark.asyncio

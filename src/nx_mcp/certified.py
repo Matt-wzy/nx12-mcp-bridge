@@ -116,6 +116,7 @@ from nx_mcp.contracts import (
     GeoToleranceResult,
     CounterboreResult,
     CountersinkResult,
+    WoodScrewCountersinkResult,
     SpotfaceResult,
     ClearanceHoleResult,
     TapDrillResult,
@@ -134,6 +135,7 @@ from nx_mcp.general_tolerance_tables import query_general_tolerance
 from nx_mcp.geo_tolerance_tables import query_geo_tolerance
 from nx_mcp.counterbore_tables import query_counterbore
 from nx_mcp.countersink_tables import query_countersink
+from nx_mcp.wood_screw_countersink_tables import query_wood_screw_countersink
 from nx_mcp.spotface_tables import query_spotface
 from nx_mcp.clearance_hole_tables import query_clearance_hole
 from nx_mcp.tap_drill_tables import query_tap_drill
@@ -3093,6 +3095,10 @@ CERTIFIED_TOOL_NAMES = {
     # dh/Dc 双列 min~max+t≈，M/ST 同行共用——60 班，90° 锥口钻/锪
     # 查询面，纯 Python 零 NX 流量）
     "nx_query_countersink",
+    # 沉头木螺钉用沉孔查询（GB/T 152.5-2014 官方原件内嵌表1 13 行，
+    # d1/Dc 双列 min~max+t≈——62 班沉孔家族最后一块，152.2-2014
+    # 前言分出的木螺钉件，纯 Python 零 NX 流量）
+    "nx_query_wood_screw_countersink",
     # 六角头螺栓和六角螺母用沉孔查询（GB/T 152.4-1988 内嵌 28 规格
     # d2(H15)/d3/d1(H13)——60 班，锪平+过孔查询面，openstd 确认
     # 88 现行，双转录+三重结构恒等式仲裁，纯 Python 零 NX 流量）
@@ -8190,6 +8196,50 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return CountersinkResult(**result)
+
+    @mcp.tool()
+    async def nx_query_wood_screw_countersink(
+        nominal: float
+    ) -> WoodScrewCountersinkResult:
+        """Look up one GB/T 152.5-2014 wood-screw countersink row for an
+        exact nominal size (沉头木螺钉用沉孔查询, shift 62) - the
+        pure-Python query face for wood-screw 90° countersunk holes
+        (zero NX traffic, works without NX running).
+
+        The question it answers: the part carries a countersunk wood
+        screw of nominal d=5 and the process engineer asks "锥口锪多大、
+        锪多深、底孔钻多大?" - the drill/countersink numbers BEFORE
+        programming the op.
+
+        nominal= is the 木螺钉公称规格 in mm (13 exact sizes
+        1.6/2/2.5/3/3.5/4/4.5/5/5.5/6/7/8/10; 1e-6 window, never
+        fuzzy). The row carries d1_min/d1_max (通孔: min=公称, the
+        GB/T 5277 medium-assembly series for the 12 overlapping sizes,
+        H13 band per the table footnote; the wood-screw-specific 5.5
+        row's d1=6.0 is transcribed verbatim - 5277 has no M5.5) and
+        dc_min/dc_max (沉孔大端口径: the 2014 edition gives a toleranced
+        RANGE, unlike GB/T 152.2-1988's d2(H13) single value) plus
+        t_approx (锪孔深度近似值). The 90°±1° cone angle and the
+        figure's coaxiality frame (◎ φIT12|A - countersink coaxial
+        with the through hole, datum A) ride in notes; the marking per
+        clause 3 is 沉孔 GB/T 152.5-<nominal>, drawing per figure 2.
+
+        GB/T 152.5-2014 (published 2014-06-24, effective 2015-03-01,
+        2022 review: still current) PARTIALLY REPLACES GB/T 152.2-1988
+        and took over the wood-screw rows from the 152 family; the
+        13 official 表1 rows are embedded from the 国标电子书库 scan.
+        Sizes outside the series (e.g. 1.8 or 12) raise
+        NX_WOOD_SCREW_COUNTERSINK_NOT_IN_TABLE naming the series - never
+        a fabricated 1988 value and never an interpolation; nominal<=0
+        raises NX_BAD_TOOL_PARAMS. This tool informs the process sheet -
+        the actual holes are modeled/annotated by NX."""
+        try:
+            result = query_wood_screw_countersink(float(nominal))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return WoodScrewCountersinkResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:

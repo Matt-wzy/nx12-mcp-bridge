@@ -46,6 +46,7 @@ __all__ = [
     "TableResult",
     "ToolSuccess",
     "Vector3D",
+    "WoodScrewCountersinkResult",
 ]
 
 
@@ -1723,6 +1724,39 @@ class CountersinkResult(BaseModel):
     thread_st: str | None = None
     dh_min_mm: float = 0.0
     dh_max_mm: float = 0.0
+    dc_min_mm: float = 0.0
+    dc_max_mm: float = 0.0
+    t_approx_mm: float = 0.0
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
+class WoodScrewCountersinkResult(BaseModel):
+    """Result of nx_query_wood_screw_countersink: one GB/T 152.5-2014
+    countersink row for a wood-screw nominal (沉头木螺钉用沉孔查询,
+    shift 62) - the pure-Python query face for 90° wood-screw
+    countersunk holes (zero NX traffic, works without NX running).
+
+    nominal= is the 木螺钉公称规格 in mm (13 exact sizes 1.6~10, 1e-6
+    window, never fuzzy). The row carries d1_min/d1_max (通孔 min=公称
+    per GB/T 5277 medium assembly where the size overlaps, H13 band)
+    and dc_min/dc_max (沉孔大端口径 - the 2014 edition gives a
+    toleranced RANGE like GB/T 152.2-2014, unlike the 1988 d2(H13)
+    single value) plus t_approx (锪孔深度近似值). The 90°±1° cone angle
+    and the drawing's coaxiality frame (◎ φIT12|A) ride in notes; the
+    marking is 沉孔 GB/T 152.5-<nominal>. GB/T 152.5-2014 partially
+    replaces GB/T 152.2-1988 (wood-screw rows moved out of 152.2);
+    sizes outside the 13-size series raise
+    NX_WOOD_SCREW_COUNTERSINK_NOT_IN_TABLE naming the series and never
+    borrowing a 1988 value or interpolating. nominal<=0 raises
+    NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    nominal: float = 0.0
+    d1_min_mm: float = 0.0
+    d1_max_mm: float = 0.0
     dc_min_mm: float = 0.0
     dc_max_mm: float = 0.0
     t_approx_mm: float = 0.0
