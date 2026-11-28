@@ -88,6 +88,13 @@
   恒定的支架/托架件 → **单一连续闭合草图（直线+圆弧）→ 一次 `nx_extrude`
   形成主体 → 剖视减料 → 孔 → Fillet/Chamfer**。禁止拆成多个局部实体后
   Unite。若两实体仅单点/单线/零面积接触，**禁止依赖 Unite 形成主体**。
+- **轴套/盘盖回转体（按零件类型与 Profile-First 互斥触发）**：Gate A 确认单一
+  轴线 → XZ/YZ 半剖面闭合折线（Ø→r 显式换算）→ `nx_revolve(360°)` 主体 →
+  后续 subtract 键槽/横孔。`nx_revolve` **仅 create**（无 revolved cut）；主体为
+  NX type 16 解析圆柱面（带解析轴），禁止逐段 `nx_extrude` + `nx_unite` 得到
+  type 20 Swept 拉伸侧壁（无解析轴，符号螺纹宿主被拒、轴类装配约束失效）；
+  `nx_create_slot` / `nx_create_datum_plane` / `nx_create_groove` / revolved cut /
+  真螺纹均不在 32 certified tools 内，禁止写入 plan。
 - **对称耳板/侧板**：建一侧 → `nx_mirror` → 与主体一次性 `nx_unite`。
 - **环形法兰**：同草图双同心圆（Ø外/Ø内）→ `nx_extrude`（区域模式出环）。
 - **薄壁壳体**：独立圆柱/主体 → `nx_list_faces` 按 centroid/normal 确认开面 →
