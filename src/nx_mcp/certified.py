@@ -122,6 +122,7 @@ from nx_mcp.contracts import (
     RivetHoleResult,
     CenterDrillResult,
     MaterialResult,
+    AlloyMaterialResult,
     TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
@@ -145,6 +146,7 @@ from nx_mcp.tap_drill_tables import query_tap_drill
 from nx_mcp.rivet_hole_tables import query_rivet_hole
 from nx_mcp.center_drill_tables import query_center_drill
 from nx_mcp.material_tables import query_material
+from nx_mcp.alloy_tables import query_alloy_material
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3136,6 +3138,13 @@ CERTIFIED_TOOL_NAMES = {
     # （finesz 表1+jlcfa 1999 连续性+1999 原件表3，647 checks），纯
     # Python 零 NX 流量）
     "nx_query_material",
+    # 合金结构钢查询（GB/T 3077-2015 内嵌表1 86 基础牌号化学成分+表2 三档
+    # 质量等级限值+表3 力学性能 89 行——66 班，合金钢查询面（65 班 699
+    # nx_query_material 的合金姊妹件）：'40Cr 调质保多少？42CrMo 淬回火
+    # 规范？20CrMnTi 心部强度？A/E 级 P/S 多少？'。官方扫描逐页目检+三源
+    # 机器对账（材数库 103 页独立转录+jlcfa 1999 连续性，11 处版本变化
+    # 钉住），纯 Python 零 NX 流量）
+    "nx_query_alloy_material",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8424,6 +8433,63 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return MaterialResult(**result)
+
+    @mcp.tool()
+    async def nx_query_alloy_material(grade: str,
+                                      quality: str = "quality") -> AlloyMaterialResult:
+        """Look up one GB/T 3077-2015 grade row (合金结构钢查询, shift 66) -
+        表1 化学成分 + 表2 质量等级限值 + 表3 力学性能 for an exact 牌号
+        (zero NX traffic, works without NX running; the alloy-sister of
+        nx_query_material/GB/T 699 - the alloy structural steel face:
+        "40Cr 调质后强度硬度保多少？42CrMo 油淬几度回火几度？20CrMnTi
+        渗碳后心部强度多少？这批料 P/S 超不超 A 级？").
+
+        grade= is the 牌号, e.g. "40Cr", "42CrMo", "40CrNiMo", "20CrMnTi"
+        (case-insensitive, whitespace-stripped). "40CrA"/"42CrMoE" are
+        accepted as the A (高级优质, P/S<=0.020) / E (特级优质,
+        P<=0.020/S<=0.010) ordering variants per the 表1 footnote (any
+        grade may be ordered with the A/E suffix; composition identical,
+        only the 表2 quality-class limits differ). quality= selects the
+        class for plain grades ("quality" default 优质 P/S<=0.030, "a",
+        "e"); a suffix plus a conflicting quality= raises
+        NX_BAD_TOOL_PARAMS. "38CrMoAl" (ends in "Al") and "25MnTiBRE"
+        (ends in "RE") are exact grades, never parsed as variants.
+
+        The response mirrors the standard's structure: composition
+        ranges exactly as 表1 prints them ("—" -> null, never a
+        residual limit; residual cu/cr/ni/mo maxima ride the 表2
+        quality class), P/S per class, and mech_blocks = the 表3 rows
+        (multi-row grades as printed: 20Mn2 one block with two quench
+        variants 850+200/880+440; 35CrMnSi two blocks - the isothermal
+        route 加热到880℃于280~310℃等温淬火 in isothermal_note plus the
+        950/890 oil route, same mechanics; 40CrNi2Mo two blocks -
+        正火890+850油淬+560~580空回 and the 试样 220℃两次回火 block with
+        its own higher-strength row). Grades 30Cr2Ni2Mo/30Cr2Ni4Mo both
+        print 统一数字代号 A50300 in the original - recorded as printed
+        in uni_code_note, never corrected.
+
+        Current edition GB/T 3077-2015 (official-scan page-by-page read
+        + three-source machine reconciliation: independent caishuku
+        transcription identical after adjudication; the 1999 handbook
+        table pins 11 real 1999->2015 changes - P/S tightened
+        0.035/0.025/0.015 -> 0.030/0.020/0.010, residual Cr/Ni/Mo
+        columns added, sigma renamed to Rm/R_eL/A/Z/KU2, B range
+        0.0005~0.0035 -> 0.0008~0.0035, 14 new grades, 18CrNiMnMoA
+        renamed 18CrMnNiMo). Out-of-table grades raise
+        NX_ALLOY_NOT_IN_TABLE naming WHY: 45/65Mn/Q235 -> GB/T 699
+        (nx_query_material) / GB/T 700, 60Si2Mn -> GB/T 1222, T8 ->
+        GB/T 1298, Y45 -> GB/T 8731; series gaps (41Cr, 43Cr,
+        40CrNiMoV) are never interpolated. Empty grade /
+        suffix-quality conflict raises NX_BAD_TOOL_PARAMS. This tool
+        informs the process sheet - procurement and heat-treatment
+        planning happen outside NX."""
+        try:
+            result = query_alloy_material(str(grade), str(quality))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return AlloyMaterialResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:

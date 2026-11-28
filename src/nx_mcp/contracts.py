@@ -1987,6 +1987,120 @@ class MaterialResult(BaseModel):
     message: str = ""
 
 
+class AlloyHTVariant(BaseModel):
+    """One 推荐的热处理制度 variant (表3 淬火/回火列). first/second quench
+    temps as printed; 第二次淬火 may be a range (15Cr 770~820 渗碳
+    第二次淬火) - second_quench_range rides the range, never an
+    interpolation. 40CrNi2Mo rows carry normalize_temp_c=890 (第1次淬火
+    列印「正火 890」) + quench 850; the 35CrMnSi first row is the
+    isothermal route (加热到 880℃ 于 280℃~310℃ 等温淬火) in
+    isothermal_note with no temp fields; 40CrNi2Mo row B carries
+    temper_note=两次回火."""
+    model_config = ConfigDict(extra="forbid")
+
+    first_quench_c: int | None = None
+    second_quench_c: int | None = None
+    second_quench_range: str | None = None
+    normalize_temp_c: int | None = None
+    isothermal_note: str | None = None
+    quench_medium: str | None = None
+    temper_temp_c: int | None = None
+    temper_temp_range: str | None = None
+    temper_medium: str | None = None
+    temper_note: str | None = None
+
+
+class AlloyMechBlock(BaseModel):
+    """One 表3 力学性能 row: 试样毛坯尺寸 (25 / 15 / "试样") + its 热处理
+    variants + minimums Rm/R_eL/A/Z/KU2 (R_eL null where the original
+    prints "—", e.g. 20SiMn2MoV) + delivery HBW max (退火或高温回火
+    状态). 20Mn2 has one block with two quench variants; 35CrMnSi and
+    40CrNi2Mo have two blocks as printed."""
+    model_config = ConfigDict(extra="forbid")
+
+    sample_blank: str = "25"
+    heat_treatment: list[AlloyHTVariant] = Field(default_factory=list)
+    tensile_min_mpa: int = 0
+    yield_min_mpa: int | None = None
+    elongation_min_pct: int = 0
+    reduction_min_pct: int = 0
+    impact_ku2_min_j: int | None = None
+    hbw_annealed_max: int = 0
+
+
+class AlloyMaterialResult(BaseModel):
+    """Result of nx_query_alloy_material: one GB/T 3077-2015 牌号
+    (表1 化学成分 + 表2 质量等级限值 + 表3 力学性能, shift 66) - the
+    alloy-sister of nx_query_material (GB/T 699). Zero NX traffic.
+
+    grade= is the 牌号 ("40Cr"/"42CrMo"/"20CrMnTi"; case-insensitive).
+    "40CrA"/"42CrMoE" are accepted as the A (高级优质 P,S<=0.020) / E
+    (特级优质 P<=0.020, S<=0.010) ordering variants - composition
+    identical to the base grade, only the 表2 quality-class limits
+    (p/s/residual cu/cr/ni/mo) differ; quality= selects the class for
+    plain grades (default 优质). 38CrMoAl (ends in "Al") and 25MnTiBRE
+    (ends in "RE") are exact grades, never parsed as variants. 表1
+    prints 86 base grades (序号 1~86); grades 77/78 (30Cr2Ni2Mo and
+    30Cr2Ni4Mo) both print 统一数字代号 A50300 in the original -
+    recorded as printed in uni_code_note, never corrected. mech_blocks
+    mirror the 表3 rows exactly (multi-row grades as printed). Current
+    edition 2015: P/S tightened vs 1999 (0.035/0.025/0.015 ->
+    0.030/0.020/0.010), residual Cr/Ni/Mo columns added, sigma names
+    renamed to Rm/R_eL/A/Z/KU2, B range 0.0005~0.0035 -> 0.0008~0.0035,
+    14 new grades (25MnB...40CrNi2Mo), 18CrNiMnMoA renamed
+    18CrMnNiMo. Out-of-table grades raise NX_ALLOY_NOT_IN_TABLE naming
+    why (carbon -> GB/T 699 nx_query_material / GB/T 700, spring ->
+    GB/T 1222, tool -> GB/T 1298, free-cutting -> GB/T 8731; series
+    gaps never interpolated); empty grade or a suffix/quality=
+    conflict raises NX_BAD_TOOL_PARAMS."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    standard: str = "GB/T 3077-2015"
+    standard_cn: str = "合金结构钢"
+    grade: str = ""
+    base_grade: str = ""
+    quality_suffix: str | None = None
+    quality_class: Literal["quality", "a", "e"] = "quality"
+    quality_class_cn: str = ""
+    uni_code: str = ""
+    uni_code_note: str | None = None
+    group: str = ""
+    seq: int = 0
+    c_min_pct: float | None = None
+    c_max_pct: float | None = None
+    si_min_pct: float | None = None
+    si_max_pct: float | None = None
+    mn_min_pct: float | None = None
+    mn_max_pct: float | None = None
+    cr_min_pct: float | None = None
+    cr_max_pct: float | None = None
+    mo_min_pct: float | None = None
+    mo_max_pct: float | None = None
+    ni_min_pct: float | None = None
+    ni_max_pct: float | None = None
+    w_min_pct: float | None = None
+    w_max_pct: float | None = None
+    b_min_pct: float | None = None
+    b_max_pct: float | None = None
+    al_min_pct: float | None = None
+    al_max_pct: float | None = None
+    ti_min_pct: float | None = None
+    ti_max_pct: float | None = None
+    v_min_pct: float | None = None
+    v_max_pct: float | None = None
+    p_max_pct: float = 0.030
+    s_max_pct: float = 0.030
+    residual_cu_max_pct: float = 0.30
+    residual_cr_max_pct: float = 0.30
+    residual_ni_max_pct: float = 0.30
+    residual_mo_max_pct: float = 0.10
+    mech_blocks: list[AlloyMechBlock] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""
+
+
 class TapDrillRow(BaseModel):
     """One GB/T 20330-2006 row: a (nominal, pitch) pair with the
     internal-thread minor-diameter limits (5H/6H/7H per GB/T 197 -
