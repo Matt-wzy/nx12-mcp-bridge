@@ -2850,3 +2850,54 @@ class HardnessConvertResult(BaseModel):
     notes: list[str] = Field(default_factory=list)
     coverage: str = ""
     message: str = ""
+
+
+class RoughnessResult(BaseModel):
+    """Result of nx_query_roughness: one GB/T 1031-2009 series row (表面
+    粗糙度参数系列, shift 68) - the pure-Python query face for the
+    process/inspection card's most-annotated parameter (zero NX traffic,
+    works without NX running).
+
+    param= Ra (表1 第一系列 14 值 + 表A.1 补充 28 值, μm) / Rz (表2 17 +
+    表A.2 32, μm) / Rsm (表3 12 + 表A.3 26, mm, 附录A 孤印 0.023 照录) /
+    rmr (表4 10%~90%) / lr (表5 0.08~25 mm) / c (4.8 条 Rz 百分数 5%~90%).
+    mode='series' (value omitted) echoes the full preferred/supplementary
+    listing; mode='lookup' hits exactly one printed value (printed_value
+    keeps the original print string, series=preferred/supplementary) and
+    carries lr_mm/ln_mm/band_label per 表6/表7 for Ra/Rz (ln=5×lr; beyond
+    the printed bands - Ra>80, Rz>320 - they come back null with an
+    explicit note, never extended). A non-series value raises
+    NX_ROUGHNESS_NOT_IN_SERIES naming the nearest printed value per
+    series (nearest_* fields) - the discrete series is never snapped,
+    interpolated or fabricated. Old-drawing Rz (1995 十点高度 semantics)
+    must not be read as the 2009 Rz (轮廓最大高度) - the semantic
+    redefinition is pinned in notes."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    standard: str = "GB/T 1031-2009"
+    standard_cn: str = ""
+    param: str = ""
+    param_cn: str = ""
+    unit: str = ""
+    mode: Literal["lookup", "series"] = "series"
+    requested_value: float | None = None
+    value: float | None = None
+    printed_value: str | None = None
+    series: Literal["preferred", "supplementary", "single"] | None = None
+    series_cn: str | None = None
+    series_table: str | None = None
+    lr_mm: float | None = None
+    ln_mm: float | None = None
+    band_label: str | None = None
+    nearest_preferred: float | None = None
+    nearest_preferred_printed: str | None = None
+    nearest_supplementary: float | None = None
+    nearest_supplementary_printed: str | None = None
+    preferred_series: list[float] = Field(default_factory=list)
+    preferred_printed: list[str] = Field(default_factory=list)
+    supplementary_series: list[float] = Field(default_factory=list)
+    supplementary_printed: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""

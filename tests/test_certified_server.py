@@ -8345,3 +8345,108 @@ async def test_query_hardness_convert_envelopes():
                                          "scale": "HRB", "value": 0})
     assert result.is_error is True
     assert "NX_BAD_TOOL_PARAMS" in result.content[0].text
+
+
+# ---- 表面粗糙度参数系列查询 (nx_query_roughness, shift 68) -----------------
+
+@pytest.mark.asyncio
+async def test_query_roughness_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；Ra 1.6 全字段
+    # （表6 档 lr/ln）+ Rsm 0.023 孤印 + 清单模式
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "Ra", "value": 1.6})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["standard"] == "GB/T 1031-2009"
+    assert sc["param"] == "Ra" and sc["mode"] == "lookup"
+    assert sc["value"] == 1.6 and sc["printed_value"] == "1.6"
+    assert sc["series"] == "preferred" and sc["series_cn"] == "第一系列"
+    assert sc["series_table"] == "表1"
+    assert (sc["lr_mm"], sc["ln_mm"], sc["band_label"]) == (
+        0.8, 4.0, ">0.1~2.0")
+    assert len(sc["preferred_series"]) == 14
+    assert len(sc["supplementary_series"]) == 28
+    assert any("Ry 改为 Rz" in n for n in sc["notes"])
+    assert "0.023" in sc["coverage"]
+    assert sc["message"].startswith("按表 6")
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "Rsm", "value": 0.023})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["series"] == "supplementary" and sc["series_table"] == "表A.3"
+    assert sc["printed_value"] == "0.023"
+    assert sc["lr_mm"] is None  # Rsm 无表6/表7 对应
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "Rz", "value": 800})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["series"] == "preferred"
+    assert sc["lr_mm"] is None and sc["ln_mm"] is None
+    assert "本标准未给出" in sc["message"] and "GB/T 10610" in sc["message"]
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness", {"param": "c"})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["mode"] == "series"
+    assert len(sc["preferred_series"]) == 12
+    assert sc["preferred_series"][0] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_query_roughness_envelopes():
+    # 信封：param 不识别（旧代号 Ry 点名语义重定义）/非系列值点名最近/
+    # 超档拒绝是命中不是错/percent 越界——桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "Ry", "value": 3.2})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text and "Rz" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "Ra", "value": 2.4})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_ROUGHNESS_NOT_IN_SERIES" in text
+    assert "1.6" in text and "2.5" in text  # 两个系列各点名最近印出值
+    assert "绝不吸附" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "rmr", "value": 45})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_ROUGHNESS_NOT_IN_SERIES" in text and "表4" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "c", "value": 150})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text and "百分数" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_roughness",
+                                        {"param": "Ra", "value": 0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

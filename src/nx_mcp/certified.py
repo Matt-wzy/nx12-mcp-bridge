@@ -124,6 +124,7 @@ from nx_mcp.contracts import (
     MaterialResult,
     AlloyMaterialResult,
     HardnessConvertResult,
+    RoughnessResult,
     TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
@@ -149,6 +150,7 @@ from nx_mcp.center_drill_tables import query_center_drill
 from nx_mcp.material_tables import query_material
 from nx_mcp.alloy_tables import query_alloy_material
 from nx_mcp.hardness_tables import query_hardness_convert
+from nx_mcp.roughness_tables import query_roughness
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3156,6 +3158,10 @@ CERTIFIED_TOOL_NAMES = {
     # 性裁决（work_evidence/gbt1172/），吸附印出值绝不插值，纯
     # Python 零 NX 流量）
     "nx_query_hardness_convert",
+    # 表面粗糙度参数系列查询（68 班）：Ra/Rz/Rsm 第一系列+补充系列
+    # /Rmr(c)/取样长度/截面高度百分数 + 表6/表7 取样长度对应，纯
+    # Python 零 NX 流量，两份独立官方扫描逐格对账
+    "nx_query_roughness",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8562,6 +8568,65 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return HardnessConvertResult(**result)
+
+    @mcp.tool()
+    async def nx_query_roughness(param: str,
+                                 value: float | None = None) -> RoughnessResult:
+        """Look up one GB/T 1031-2009 surface-roughness parameter series
+        row (表面粗糙度参数系列查询, shift 68) - the pure-Python query
+        face for the process/inspection card's most-annotated parameter
+        (zero NX traffic, works without NX running; the annotation side
+        nx_create_roughness draws the symbol on the sheet, this answers
+        "这个数能不能标、标了按什么取样长度评定": "Ra 3.2 的取样长度/
+        评定长度多少？Ra 2.4 能不能标？Rz 50 按哪档取样长度？Rmr(c) 45
+        在不在系列里？").
+
+        param= selects the parameter: "Ra" = 轮廓的算术平均偏差 (表1
+        第一系列 14 值 0.012~100 μm + 表A.1 补充系列 28 值 0.008~80 μm),
+        "Rz" = 轮廓的最大高度 (表2 第一系列 17 值 0.025~1600 μm + 表A.2
+        补充系列 32 值 0.032~1250 μm), "Rsm" = 轮廓单元的平均宽度 (表3
+        第一系列 12 值 0.006~12.5 mm + 表A.3 补充系列 26 值 0.002~10.0
+        mm, 附录A 孤印 0.023 - 0.020 与 0.040 之间印 0.023 不是 0.025,
+        两份独立官方扫描同印, 照录不"修"), "rmr" = 轮廓的支承长度率
+        Rmr(c) (表4 系列 10%~90% 共 11 值), "lr" = 取样长度 (表5 系列
+        0.08~25 mm 共 6 值), "c" = 轮廓截面高度 c 的 Rz 百分数 (4.8 条
+        系列 5%~90% 共 12 值). value= omitted returns the full series
+        listing (mode=series).
+
+        value= is a DESIGN-TIME series value, not a continuous reading:
+        an exact hit echoes printed_value (原版印刷字符串, e.g. 0.010/
+        2.0/0.0125) with series=preferred/supplementary (第一系列/补充
+        系列, 4.3 条推荐优先 Ra, 6.6 条才选补充系列); Ra/Rz hits also
+        return the recommended lr/ln and band label per 表6/表7 (ln=5×lr,
+        5.2 条 - 按表选用时 lr 标注可省略). Out-of-band hits (Ra>80,
+        Rz>320: beyond 表7's last band >50~320) return lr/ln null with
+        an explicit "本标准未给出" note. A miss raises
+        NX_ROUGHNESS_NOT_IN_SERIES naming the nearest printed value in
+        each series and the gap - the discrete series is never snapped,
+        interpolated or fabricated (67 班 hardness snap is the
+        continuous-reading face; this is the discrete pick-a-value face,
+        deliberately different).
+
+        Current edition GB/T 1031-2009 (openstd std_list confirms
+        current; replaces GB/T 1031-1995). 语义重定义课 (60 班):
+        per GB/T 3505-2009 the 2009 edition renamed Ry->Rz, Sm->Rsm and
+        sampling length l->lr - an old drawing's Rz (十点高度, obsolete)
+        must NOT be read as the new Rz (轮廓最大高度); the series values
+        themselves are unchanged across the edition. Data arbitrated
+        from TWO independent digitizations of the official original
+        (foodmate clean scan + 标准分享网 watermarked scan) agreeing
+        cell-for-cell, zero disputes (evidence work_evidence/gbt1031/,
+        错易格 450dpi 放大钉死: A.3 的 0.023, 表3 的 0.0125, 表6/表7
+        首档 ≥, 表7 末档 >50~320). Selection guidance (哪道工序标多大)
+        is outside this standard - annotation follows GB/T 131,
+        evaluation rules GB/T 10610."""
+        try:
+            result = query_roughness(str(param), value)
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return RoughnessResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:
