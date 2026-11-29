@@ -8218,3 +8218,130 @@ async def test_query_alloy_material_envelopes():
     sc = result.structured_content
     assert sc["quality_suffix"] is None
     assert (sc["al_min_pct"], sc["al_max_pct"]) == (0.70, 1.10)
+
+
+# ---- 硬度及强度换算查询 (nx_query_hardness_convert, shift 67) -------------
+
+@pytest.mark.asyncio
+async def test_query_hardness_convert_contract_zero_traffic():
+    # 纯 Python 查表（查询面家族同款）：桥零调用；表1 HRC 55.0 全字段
+    # + 表2 HRB 60.0 + 吸附回显（44.8→45.0）
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HRC", "value": 55.0})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["status"] == "success"
+    assert sc["standard"] == "GB/T 1172-1999"
+    assert sc["table"] == "carbon_alloy" and sc["main_scale"] == "HRC"
+    assert sc["main_value"] == 55.0
+    assert (sc["hra"], sc["hr15n"], sc["hr30n"], sc["hr45n"]) == (
+        78.5, 88.4, 73.1, 60.5)
+    assert sc["hv"] == 596 and sc["hbs"] is None and sc["hbw"] == 585
+    blocks = {b["family"]: b for b in sc["sigma_blocks"]}
+    assert sorted(blocks) == ["crmnsi", "crni", "crv", "ultra"]
+    assert blocks["crni"]["family_cn"] == "铬镍钢"
+    assert blocks["crni"]["sigma_mpa"] == 2058
+    assert blocks["ultra"]["sigma_mpa"] == 2090
+    assert sc["snap_note"] == ""
+    assert any("本表不包括低碳钢" in n for n in sc["notes"])
+    assert "97 行" in sc["coverage"]
+    assert "拉伸" in sc["message"]
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "low_carbon",
+                                         "scale": "HRB", "value": 60.0})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["table_cn"] == "表2 低碳钢"
+    assert (sc["hr15t"], sc["hr30t"], sc["hr45t"]) == (80.4, 56.1, 30.4)
+    assert (sc["hv"], sc["hbs10"], sc["hbs30"]) == (105, 102, None)
+    assert sc["sigma_mpa"] == 375
+    assert sc["sigma_blocks"] == []
+    assert sc["hra"] is None  # 表1 列在表2 响应里回 null（模型默认）
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HRC", "value": 44.8})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["requested_value"] == 44.8
+    assert sc["matched_value"] == 45.0 and sc["main_value"] == 45.0
+    assert "吸附" in sc["snap_note"] and "绝不插值" in sc["snap_note"]
+
+    async with Client(server) as client:
+        # 布氏读数入口：图纸标 ~HB220 的常见问法（HBS 列）
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HBS", "value": 225})
+    assert result.is_error is False
+    sc = result.structured_content
+    assert sc["main_value"] == 20.0
+    assert (sc["hv"], sc["hbs"]) == (226, 225)
+
+
+@pytest.mark.asyncio
+async def test_query_hardness_convert_envelopes():
+    # 信封：table 非法 / 跨族标尺点名正确表 / 裸 HB 歧义 / 超区间
+    # NX_HARDNESS_NOT_IN_TABLE / value 非正——桥零调用
+    class BoomBridge:
+        async def call(self, method: str, params: dict):
+            raise AssertionError("bridge must not be called")
+
+    server = create_server(BoomBridge())
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "stainless",
+                                         "scale": "HRC", "value": 40.0})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text and "low_carbon" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HRB", "value": 90.0})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text and "low_carbon" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HB", "value": 230.0})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_BAD_TOOL_PARAMS" in text and "HBS" in text and "HBW" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HBW", "value": 300.0})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "NX_HARDNESS_NOT_IN_TABLE" in text
+    assert "印出区间" in text and "绝不外推" in text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "carbon_alloy",
+                                         "scale": "HRC", "value": 68.3})
+    assert result.is_error is True
+    assert "NX_HARDNESS_NOT_IN_TABLE" in result.content[0].text
+
+    async with Client(server) as client:
+        result = await client.call_tool("nx_query_hardness_convert",
+                                        {"table": "low_carbon",
+                                         "scale": "HRB", "value": 0})
+    assert result.is_error is True
+    assert "NX_BAD_TOOL_PARAMS" in result.content[0].text

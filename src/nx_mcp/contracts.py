@@ -2779,3 +2779,74 @@ class OpImagesResult(BaseModel):
     images: list[OpImageRow] = Field(default_factory=list)
     total: int = 0
     message: str = ""
+
+
+class HardnessSigmaBlock(BaseModel):
+    """One GB/T 1172-1999 表1 σb steel-family cell: the family key +
+    中文名 + the 换算抗拉强度 (N/mm²) the standard prints at this row.
+    Families whose column prints 「—」 at this hardness are omitted
+    (never interpolated), so the block list is the row's exactly-printed
+    strength face across 碳钢/铬钢/铬钒钢/铬镍钢/铬钼钢/铬镍钼钢/
+    铬锰硅钢/超高强度钢/不锈钢."""
+    model_config = ConfigDict(extra="forbid")
+
+    family: str = ""
+    family_cn: str = ""
+    sigma_mpa: float | None = None
+
+
+class HardnessConvertResult(BaseModel):
+    """Result of nx_query_hardness_convert: one GB/T 1172-1999 row
+    (黑色金属硬度及强度换算, shift 67) - the pure-Python query face for
+    hardness-to-strength conversion at the heat-treatment / inspection
+    process-card bench (zero NX traffic, works without NX running).
+
+    table='carbon_alloy' returns the 表1 row (main scale HRC 20.0~68.0
+    step 0.5, 97 rows x 8 hardness columns + σb split across 9 steel
+    families as the standard prints them); table='low_carbon' returns
+    the 表2 row (main scale HRB 60.0~100.0, 81 rows x HR15T/HR30T/
+    HR45T/HV + the two 布氏 F/D² columns 10/30 handed over at 82.5/83.0
+    + single σb). Cells the standard prints as 「—」 (column not
+    covered there: HR15N/30N/45N end at HRC 65.0, HBS ends at 47.0,
+    HBW starts at 40.0, family columns start/end unevenly) come back
+    null - never interpolated.
+
+    value= snaps to the nearest PRINTED value of the requested column
+    (Rockwell-class tolerance 0.25, integer-column tolerance 5): an
+    exact hit leaves snap_note empty, a snap echoes requested_value vs
+    matched_value and states the never-interpolate policy in snap_note.
+    Out-of-column readings raise NX_HARDNESS_NOT_IN_TABLE naming the
+    printed range and the nearest endpoint; wrong-family scales raise
+    NX_BAD_TOOL_PARAMS pointing at the right table=."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success"] = "success"
+    standard: str = "GB/T 1172-1999"
+    standard_cn: str = "黑色金属硬度及强度换算值"
+    table: str = ""
+    table_cn: str = ""
+    main_scale: str = ""
+    main_value: float = 0.0
+    requested_scale: str = ""
+    requested_value: float = 0.0
+    matched_scale: str = ""
+    matched_value: float = 0.0
+    snap_note: str = ""
+    hra: float | None = None
+    hr15n: float | None = None
+    hr30n: float | None = None
+    hr45n: float | None = None
+    hv: float | None = None
+    hbs: float | None = None
+    hbw: float | None = None
+    sigma_blocks: list[HardnessSigmaBlock] = Field(default_factory=list)
+    hrb: float | None = None
+    hr15t: float | None = None
+    hr30t: float | None = None
+    hr45t: float | None = None
+    hbs10: float | None = None
+    hbs30: float | None = None
+    sigma_mpa: float | None = None
+    notes: list[str] = Field(default_factory=list)
+    coverage: str = ""
+    message: str = ""

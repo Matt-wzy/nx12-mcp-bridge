@@ -123,6 +123,7 @@ from nx_mcp.contracts import (
     CenterDrillResult,
     MaterialResult,
     AlloyMaterialResult,
+    HardnessConvertResult,
     TapDrillResult,
     KeywayQueryResult,
     KeywayZone,
@@ -147,6 +148,7 @@ from nx_mcp.rivet_hole_tables import query_rivet_hole
 from nx_mcp.center_drill_tables import query_center_drill
 from nx_mcp.material_tables import query_material
 from nx_mcp.alloy_tables import query_alloy_material
+from nx_mcp.hardness_tables import query_hardness_convert
 from nx_mcp.workspace import Workspace, WorkspaceViolation
 
 
@@ -3145,6 +3147,15 @@ CERTIFIED_TOOL_NAMES = {
     # 机器对账（材数库 103 页独立转录+jlcfa 1999 连续性，11 处版本变化
     # 钉住），纯 Python 零 NX 流量）
     "nx_query_alloy_material",
+    # 硬度及强度换算查询（GB/T 1172-1999 内嵌表1 碳钢及合金钢 97 行
+    # HRC 20~68×硬度 8 列+σb 9 族列 + 表2 低碳钢 81 行 HRB 60~100——
+    # 67 班，热处理/检验工序卡第一查询面（材料面管"这牌号该多硬"，
+    # 本工具管"测出来这个值折算是什么"）：'图纸标 220~250HB 车间该打
+    # 多少 HRC？HRC 45.5 折 HV/σb 多少？'。openstd 确认 1999 现行
+    # （摘要讹传的 2017 不存在），三源 2297 格对账 5 处工件 2:1+单调
+    # 性裁决（work_evidence/gbt1172/），吸附印出值绝不插值，纯
+    # Python 零 NX 流量）
+    "nx_query_hardness_convert",
     "nx_create_radius_dimension",
     "nx_delete_annotation",
     "nx_export_pdf",
@@ -8490,6 +8501,67 @@ def create_certified_server(
             raise MCPToolError(
                 json.dumps(err.as_dict(), ensure_ascii=False)) from exc
         return AlloyMaterialResult(**result)
+
+    @mcp.tool()
+    async def nx_query_hardness_convert(table: str, scale: str,
+                                        value: float) -> HardnessConvertResult:
+        """Look up one GB/T 1172-1999 conversion row (硬度及强度换算查询,
+        shift 67) - the pure-Python query face for hardness-to-strength
+        conversion at the heat-treatment / inspection bench (zero NX
+        traffic, works without NX running; the "measured" sister of
+        nx_query_material/nx_query_alloy_material: those answer "how
+        hard should this grade be", this answers "what does this
+        measured reading convert to": "图纸标 220~250HB，车间只有洛氏
+        计该打多少 HRC？HRC 45.5 折 HV/σb 多少？这批 42CrMo 调质后
+        HRC 48 折抗拉强度多少？").
+
+        table= selects the standard's table: "carbon_alloy" = 表1 碳钢
+        及合金钢 (main scale HRC 20.0~68.0 step 0.5, 97 rows: HRA/
+        HR15N/HR30N/HR45N/HV/HBS/HBW + σb N/mm² split across 9 steel
+        families 碳钢/铬钢/铬钒钢/铬镍钢/铬钼钢/铬镍钼钢/铬锰硅钢/
+        超高强度钢/不锈钢 as sigma_blocks), "low_carbon" = 表2 低碳钢
+        (main scale HRB 60.0~100.0, 81 rows: HR15T/HR30T/HR45T/HV +
+        布氏两列 F/D²=10 / F/D²=30 handed over at 82.5/83.0 + single
+        sigma_mpa). 表1's footnote excludes low-carbon steel; 表2 is
+        the low-carbon complement - the two are complementary faces.
+
+        scale= is the measured reading's scale (表1: HRC/HRA/HR15N/
+        HR30N/HR45N/HV/HBS/HBW; 表2: HRB/HR15T/HR30T/HR45T/HV/HBS10/
+        HBS30; a bare "HB" raises NX_BAD_TOOL_PARAMS asking for HBS or
+        HBW - the standard prints both; 表1/表2 cross-family scales
+        name the right table=). value= hits the printed value exactly
+        when possible; otherwise it snaps to the nearest PRINTED value
+        of that column (Rockwell-class tolerance 0.25, integer-column
+        tolerance 5) with requested_value/matched_value/snap_note
+        echoing the snap - the standard is a printed table, values are
+        never interpolated or extrapolated. Cells printed 「—」 (column
+        not covered: 表面洛氏三列止于 HRC 65.0, HBS 20.0~47.0, HBW
+        40.0~60.5 with an overlap 40.0~47.0 where both print their own
+        values, family columns start/end unevenly) come back null.
+
+        Current edition GB/T 1172-1999 (openstd std_list confirms
+        current; the "GB/T 1172-2017" some search summaries claim does
+        not exist). Data arbitrated across three independent
+        transcriptions (164580/易紧通, jlcfa/嘉立创FA机械设计手册,
+        caishuku/材数库 + 时代仪器) - 2297 cells, 5 artifacts
+        adjudicated 2:1 with monotonicity/column-endpoint structural
+        identities (HRC 31.5 HRA=66.1, HRC 59.5 HR30N=76.9, HRC 55.0
+        铬镍钢 σb=2058, HRB 95.0/95.5 rows as printed by 164580/jlcfa
+        against a swapped transcription). Readings outside a column's
+        printed range raise NX_HARDNESS_NOT_IN_TABLE naming the range
+        and the nearest printed endpoint. σb is a reference conversion
+        (footnote: precise values need a tensile test); ASTM E140/DIN
+        50150/SAE J417 are different systems and are never mixed in.
+        This tool informs the process/inspection sheet - acceptance
+        testing happens outside NX."""
+        try:
+            result = query_hardness_convert(str(table), str(scale),
+                                            float(value))
+        except FitQueryError as exc:
+            err = NXToolError(exc.code, exc.message)
+            raise MCPToolError(
+                json.dumps(err.as_dict(), ensure_ascii=False)) from exc
+        return HardnessConvertResult(**result)
 
     @mcp.tool()
     async def nx_query_spotface(nominal: float) -> SpotfaceResult:
