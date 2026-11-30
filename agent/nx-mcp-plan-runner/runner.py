@@ -1363,7 +1363,11 @@ def build_executable_plan(plan: dict) -> dict:
         # 3) register this op's own producers (results become live for later ops)
         if tool == "nx_create_sketch":
             sk_live.append(i)
-        elif tool == "nx_extrude" and args.get("operation", "create") == "create":
+        elif (tool == "nx_extrude" and args.get("operation", "create") == "create") \
+                or tool == "nx_revolve":
+            # A create-extrude and a revolve both produce a new solid body.
+            # nx_revolve has no subtract semantics in the certified tool set,
+            # so registering it here is safe; bind_body() uses field "body".
             bd_live.append(i)
         elif tool == "nx_mirror":
             bd_live.append(i)
@@ -4927,14 +4931,34 @@ def match_hole_census(expected: list[dict], holes: list[dict], tol: float,
 
 
 def expected_bbox_spans(drawing: dict) -> tuple[dict, list[str]]:
-    """Drawing overall_dimensions -> {axis: span}; axes with no value are errors."""
-    dims = (drawing or {}).get("overall_dimensions") or {}
+    """Drawing overall_dimensions -> {axis: span}; axes with no value are errors.
+
+    Gate A freezes X/Y/Z extents as ``length_x`` / ``width_y`` / ``height_z``;
+    legacy drawings may still use ``length`` / ``width`` / ``height``.  Prefer
+    the Gate A keys, fall back to the aliases, and keep the bbox family
+    ``unverified`` (via a blocked family) whenever any axis is missing.
+    """
+    raw_dims = (drawing or {}).get("overall_dimensions")
+    dims = raw_dims if isinstance(raw_dims, dict) else {}
     errors: list[str] = []
     spans: dict[str, float] = {}
-    for key, axis in (("length", "x"), ("width", "y"), ("height", "z")):
-        v = _num(dims.get(key))
+
+    def first_number(*keys: str) -> float | None:
+        for key in keys:
+            value = _num(dims.get(key))
+            if value is not None:
+                return value
+        return None
+
+    for axis, keys in (
+        ("x", ("length_x", "length")),
+        ("y", ("width_y", "width")),
+        ("z", ("height_z", "height")),
+    ):
+        v = first_number(*keys)
         if v is None:
-            errors.append(f"drawing overall_dimensions.{key} missing; bbox family unverified")
+            accepted = " / ".join(f"overall_dimensions.{key}" for key in keys)
+            errors.append(f"drawing {accepted} missing; bbox family unverified")
         else:
             spans[axis] = v
     return spans, errors

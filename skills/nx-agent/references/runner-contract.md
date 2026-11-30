@@ -60,6 +60,7 @@
 - 产出者注册规则：
   - `nx_create_sketch` → 注册未绑定 sketch；字段 `object`。
   - `nx_extrude(operation=create)` → 注册新 body；字段 `body`。
+  - `nx_revolve` → 注册新 body；字段 `body`（仅 create 语义，无 subtract）。
   - `nx_mirror` / `nx_unite` → 注册新 body；字段 `object`（桥接适配响应字段）。
   - `nx_linear_pattern` / `nx_circular_pattern` → 注册 count-1 个副本；字段 `objects`（按序绑定副本）。
   - `nx_extrude(operation=subtract)` 不注册产出者。
